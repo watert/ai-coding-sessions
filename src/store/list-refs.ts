@@ -26,6 +26,7 @@ import path from 'path';
 import { listCursorSessions, initCursorDb } from '../sources/cursor-code';
 import { listPiSessionRefs } from '../sources/pi-code';
 import { listDshSessionRefs } from '../sources/dsh-code';
+import { listMmxSessionRefs } from '../sources/mmx-code';
 import { initOpencodeDb } from '../sources/opencode';
 import type { SourceId } from './schema';
 import { ALL_SOURCES } from './schema';
@@ -58,6 +59,7 @@ const SEMANTICS: Partial<Record<SourceId, string>> = {
   cursor: 'composerHeaders lastUpdatedAt; activity prefers bubbles',
   pi: 'jsonl mtime:size (cwd-slug/*.jsonl + sidecar <stem>/<runId>/run-N/session.jsonl + forks/*.jsonl)',
   dsh: 'session.vN.jsonl(.zstd) mtime:size (highest generation per session dir)',
+  mmx: 'messages.jsonl mtime:size (v2/sessions/<Y>/<M>/<D>/<dir>/manifest.json)',
 };
 
 export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]> {
@@ -191,6 +193,17 @@ async function listRefsForSource(source: SourceId): Promise<SessionRef[]> {
         dirty_mark: s.dirtyMark,
         time_updated: s.updatedAt || 0,
         title: s.title,
+        dirty_semantics: sem,
+      }));
+    }
+    case 'mmx': {
+      const list = await listMmxSessionRefs();
+      return list.map((s) => ({
+        source,
+        session_id: s.sessionId,
+        dirty_mark: s.dirtyMark,
+        time_updated: s.updatedAt || 0,
+        title: s.firstUserText,
         dirty_semantics: sem,
       }));
     }

@@ -12,6 +12,7 @@ import {
   createCursorFixture,
   createPiFixture,
   createDshFixture,
+  createMmxFixture,
 } from './__fixtures__/sources';
 import { listClaudeCodeSessions } from './claude-code';
 import { convertClaudeSession } from './claude-source';
@@ -31,6 +32,8 @@ import { listPiCodeSessions, getPiSession } from './pi-code';
 import { convertPiSession, getPiSessionDetail } from './pi-source';
 import { listDshSessions } from './dsh-code';
 import { convertDshSession, getDshSessionDetail } from './dsh-source';
+import { listMmxCodeSessions } from './mmx-code';
+import { convertMmxSession, getMmxSessionDetail } from './mmx-source';
 
 function withEnv(patch: Record<string, string | undefined>, fn: () => Promise<void> | void) {
   const prev: Record<string, string | undefined> = {};
@@ -202,6 +205,42 @@ describe('source fixtures list+convert', () => {
       const tools = detail!.messages.flatMap((m) => m.parts || []).filter((p: any) => p.type === 'tool');
       expect(tools).toHaveLength(1);
       expect((tools[0] as any).state.output).toContain('README.md');
+    });
+  });
+
+  test('mmx', async () => {
+    const fx = createMmxFixture();
+    await withEnv({ MINIMAX_DATA_DIR: fx.root }, async () => {
+      const list = await listMmxCodeSessions();
+      expect(list.some((s) => s.sessionId === fx.sessionId)).toBe(true);
+      const sess = list.find((s) => s.sessionId === fx.sessionId)!;
+      const info = await convertMmxSession(sess);
+      expect(info.id).toBe(fx.sessionId);
+      expect(info.source).toBe('mmx');
+      // canonicalTextRange 剪掉 agent-context 注入，title 只取真实输入
+      expect(info.title).toBe('hello mmx fixture');
+      // cwd 从 agent-context 的 YOUR WORKSPACE DIRECTORY 提取
+      expect(info.directory).toBe(fx.cwd);
+      expect(info.total_user_messages).toBe(1);
+      expect(info.total_tool_calls).toBe(1);
+      expect(info.total_tool_calls_failed).toBe(0);
+      expect(info.models_used).toContain('MiniMax-M3');
+      expect(info.usage_source).toBe('real');
+      expect(info.total_input).toBe(140);
+      expect(info.total_output).toBe(28);
+      expect(info.total_cache_read).toBe(140);
+      // mmx totalTokens = input + output + cacheRead
+      expect(info.total_tokens).toBe(308);
+      expect(info.session_status).toBe('done');
+      const detail = await getMmxSessionDetail(fx.sessionId);
+      expect(detail?.messages.length).toBeGreaterThanOrEqual(3);
+      const tools = detail!.messages.flatMap((m) => m.parts || []).filter((p: any) => p.type === 'tool');
+      expect(tools).toHaveLength(1);
+      expect((tools[0] as any).state.output).toContain('README.md');
+      expect((tools[0] as any).state.status).toBe('completed');
+      // 首条 user 消息的 text part 不含注入串
+      const firstUser = detail!.messages.find((m) => m.info.role === 'user')!;
+      expect((firstUser.parts[0] as any).text).toBe('hello mmx fixture');
     });
   });
 });

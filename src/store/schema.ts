@@ -112,7 +112,8 @@ export type SourceId =
   | 'workbuddy'
   | 'cursor'
   | 'pi'
-  | 'dsh';
+  | 'dsh'
+  | 'mmx';
 
 export const ALL_SOURCES: SourceId[] = [
   'claude',
@@ -125,6 +126,7 @@ export const ALL_SOURCES: SourceId[] = [
   'cursor',
   'pi',
   'dsh',
+  'mmx',
 ];
 
 export function isSourceId(s: string): s is SourceId {

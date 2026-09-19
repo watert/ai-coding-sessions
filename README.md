@@ -257,12 +257,13 @@ Typical baseline on a real machine (Sep 2026, ~850 cached sessions): total run <
 | `pi` | `~/.pi/agent/sessions/*.jsonl` | Real usage/cost; pi-subagents sidecar children (`parent_id` / `spawn_group_id`) |
 | `cursor` | Cursor Desktop `state.vscdb` + `~/.cursor/projects/*/agent-transcripts` | See **Cursor limits** below |
 | `dsh` | `~/.dsh/sessions/` JSONL / `.jsonl.zstd` | Real usage; stream TTFT; subagent `parentSession`; Bun decompresses concatenated zstd frames |
+| `mmx` | `~/.minimax/v2/sessions/<Y>/<M>/<D>/<dir>/` `manifest.json` + `messages.jsonl` | Real usage; title trimmed to the real input via `canonicalTextRange`; cwd from `agent-context`'s `YOUR WORKSPACE DIRECTORY` |
 
 Missing source dirs are skipped with a warning (other sources still work).
 
 > ⚠️ **Upstream dsh is in "developer preview"; DeepSeek states that breaking changes are coming** (facts snapshot: 2026-09-15; upstream `0.1.5-rc.2`). Its session format generation will bump — when `dsh` parsing starts failing or dropping fields, first check the generation in upstream `docs/session-format-status.zh.md` before patching field guesses.
 
-Env overrides (subset): `CLAUDE_CONFIG_DIR`, `KIMI_DATA_DIR`, `CODEX_HOME`, `GROK_HOME` / `GROK_SESSIONS_DIR`, `ZCODE_HOME` / `ZCODE_DB_PATH`, `WORKBUDDY_HOME`, `CURSOR_HOME`, `CURSOR_APP_DATA`, `CURSOR_STATE_DB`, `DSH_HOME` (upstream) / `DSH_SESSIONS_DIR` (ACS-side override, not read by upstream). Full table in skill `references/sources.md`.
+Env overrides (subset): `CLAUDE_CONFIG_DIR`, `KIMI_DATA_DIR`, `CODEX_HOME`, `GROK_HOME` / `GROK_SESSIONS_DIR`, `ZCODE_HOME` / `ZCODE_DB_PATH`, `WORKBUDDY_HOME`, `CURSOR_HOME`, `CURSOR_APP_DATA`, `CURSOR_STATE_DB`, `DSH_HOME` (upstream) / `DSH_SESSIONS_DIR` (ACS-side override, not read by upstream), `MINIMAX_DATA_DIR` (dataDir; `v2/sessions` appended) / `MMX_SESSIONS_DIR` (used directly as sessions root). Full table in skill `references/sources.md`.
 
 ### Cursor limits
 

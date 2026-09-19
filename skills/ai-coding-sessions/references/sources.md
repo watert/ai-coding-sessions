@@ -14,6 +14,7 @@
 | `cursor` | Desktop `state.vscdb`（composerHeaders + bubbleId）+ `~/.cursor/projects/*/agent-transcripts` | `cursor-code.ts` + `cursor-source.ts` |
 | `pi` | `~/.pi/agent/sessions/*.jsonl` + **pi-timing extension** 落盘的 custom entry（TTFT/流式时长，T0/1/2）；**pi-subagents** 子会话在父 jsonl sidecar：`<stem>/<runId>/run-N/session.jsonl`（`parent_id` / `spawn_group_id`）。`<stem>/forks/*.jsonl` 是拷贝父 transcript 的 worker 副本：仍作 child 列出，但 convert **剥 inherited 事件**（否则父 usage 被每个 fork 再计一遍） | `pi-code.ts` + `pi-source.ts`（extension: `extensions/pi-timing.ts`，装到 `~/.pi/agent/extensions/pi-timing.ts`）。运行中插入无显式 flag：tool 循环中 → `insert`，提交时刻落在上一轮窗口 → `queued` |
 | `dsh` | `~/.dsh/sessions/<cwd-slug>/session-<id>/session.vN.jsonl(.zstd)`（取最高 generation；也接受未压缩 `.jsonl`） | `dsh-code.ts` + `dsh-source.ts`。真实 usage（`assistant/message.data.usage`，input 已剔除 cache）；stream `time`/`time0+dt` → TTFT/decode。`user/message.source.kind=user` 才算人话。inbox `next-step`（turn 开着）→ `insert`，`next-turn` → `queued`。`header.parentSession` → `parent_id`；`session/end-seed inherited` 剥 fork 前缀 |
+| `mmx` | `~/.minimax/v2/sessions/<YYYY>/<MM>/<DD>/<HH-mm-ss-SSS>-session_<b64>/`（`manifest.json` + `messages.jsonl`） | `mmx-code.ts` + `mmx-source.ts`。真实 usage（`message.usage`；`totalTokens = input + output + cacheRead`，input 已剔除 cache）。**user 真实输入 = content text 按 `canonicalTextRange` 切片**（`agent-context` / `user_profile_missing` 注入不计，否则 4KB 注入串会当 title）。cwd 取自 `agent-context` 的 `YOUR WORKSPACE DIRECTORY`（`manifest.json` 不带 cwd）。同 `turn_id` 出现第 2 条及以后 user → `insert`。assistant 未落盘完成时刻 → latency/tps 不采样（宁缺勿造）。无 fork / 无 sidecar 子会话；一个 session 目录 = 一个 session |
 
 路径均基于 `os.homedir()` + `path.join`；缺目录时跳过并 warn，其它 source 仍可用。
 
@@ -35,6 +36,8 @@
 | `OPENCODE_DB_PATH` | opencode | 直接指定 `opencode.db`（优先于 `opencode db path`；hermetic 测试用） |
 | `DSH_HOME` | dsh | 上游 DSH 官方开关; 默认 `~/.dsh`, 须在启动前 export |
 | `DSH_SESSIONS_DIR` | dsh | **ACS 侧覆盖位, 上游 DSH 不读**: 直接当 sessions 根(测试/迁库用); 上游的 sessions 根由 profile patch 配置决定 |
+| `MINIMAX_DATA_DIR` | mmx | MiniMax Code 的 dataDir；自动拼 `v2/sessions`（给到 `v2` 或 `sessions` 层级也认），默认 `~/.minimax` |
+| `MMX_SESSIONS_DIR` | mmx | **ACS 侧覆盖位**: 直接当 sessions 根(测试/迁库用) |
 
 测试：`ACS_LIVE_TESTS=1` 才跑依赖本机真实 CLI 数据的冒烟（默认 skip）。各 source list/convert 主路径见 `src/sources/__fixtures__/` + `source-fixtures.test.ts` / `opencode.test.ts`。
 

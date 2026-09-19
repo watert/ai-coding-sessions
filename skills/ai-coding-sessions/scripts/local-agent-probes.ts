@@ -183,6 +183,11 @@ export const AGENT_PROBES: AgentProbe[] = [
     const sess = c.env.DSH_SESSIONS_DIR?.trim();
     return [sess || path.join(home, 'sessions')];
   }, ['DSH_HOME', 'DSH_SESSIONS_DIR']),
+  p('mmx', 'MiniMax Code', 'acs', 'jsonl', '**/messages.jsonl', (c) => {
+    const data = envDir(c, 'MINIMAX_DATA_DIR', '.minimax');
+    const sess = c.env.MMX_SESSIONS_DIR?.trim();
+    return [sess || path.join(data, 'v2', 'sessions')];
+  }, ['MINIMAX_DATA_DIR', 'MMX_SESSIONS_DIR']),
 
   p('cursor-api', 'Cursor usage CSV cache', 'other', 'csv', 'usage*.csv', (c) => [
     path.join(c.xdgConfig, 'tokscale/cursor-cache'),

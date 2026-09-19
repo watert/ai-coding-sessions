@@ -656,4 +656,125 @@ export function createDshFixture(dir?: string) {
   return { root, sessionsRoot, sessDir, jsonlPath, cwd, sessionId };
 }
 
+// ---------- MiniMax Code (mmx) ----------
+/**
+ * v2/sessions/<YYYY>/<MM>/<DD>/<HH-mm-ss-SSS>-session_<b64>/ 最小 fixture。
+ * 覆盖：canonicalTextRange 剪注入、agent-context 取 cwd、toolCall→toolResult 配对、toolUse→stop 状态流转。
+ */
+export function createMmxFixture(dir?: string) {
+  const root = dir || mkFixtureDir('acs-mmx-');
+  const sessionsRoot = path.join(root, 'v2', 'sessions');
+  const cwd = '/tmp/acs-mmx-proj';
+  const sessionId = 'mvs_11112222333344445555666677778888';
+  const t0 = T0;
+  const t1 = T0 + 20;
+  const t2 = T0 + 60;
+  const t3 = T0 + 100;
+
+  const dirName = `12-00-00-000-session_${Buffer.from(sessionId).toString('base64').replace(/=+$/, '')}`;
+  const sessDir = path.join(sessionsRoot, '2026', '07', '15', dirName);
+  const messagesPath = path.join(sessDir, 'messages.jsonl');
+  const manifestPath = path.join(sessDir, 'manifest.json');
+
+  const injected = [
+    '<system-reminder>',
+    '<agent-context>',
+    '  agent: Mavis',
+    `  YOUR WORKSPACE DIRECTORY: ${cwd}`,
+    '</agent-context>',
+    '</system-reminder>',
+    '',
+  ].join('\n');
+  const realPrompt = 'hello mmx fixture';
+
+  writeJson(manifestPath, {
+    schemaVersion: 1,
+    sessionId,
+    createdAtMs: t0,
+    updatedAtMs: t3,
+    source: 'local-runtime',
+    layout: 'v2-final-dated-session',
+    paths: { messages: messagesPath },
+  });
+
+  writeJsonl(messagesPath, [
+    {
+      message_id: 'msg-user-1',
+      turn_id: 'turn-1',
+      message: {
+        role: 'user',
+        content: [{ type: 'text', text: injected + realPrompt }],
+        timestamp: t0,
+        canonicalTextRange: {
+          startOffset: injected.length,
+          endOffset: injected.length + realPrompt.length,
+        },
+      },
+    },
+    {
+      message_id: 'msg-asst-1',
+      turn_id: 'turn-1',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'greet then list dir' },
+          { type: 'text', text: 'hi from mmx' },
+          { type: 'toolCall', id: 'call_mmx_001', name: 'bash', arguments: { command: 'ls /tmp/acs-mmx-proj' } },
+        ],
+        api: 'anthropic-messages',
+        provider: 'minimax',
+        model: 'MiniMax-M3',
+        usage: {
+          input: 100,
+          output: 20,
+          cacheRead: 20,
+          cacheWrite: 0,
+          totalTokens: 140,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'toolUse',
+        timestamp: t1,
+        responseId: 'resp-1',
+      },
+    },
+    {
+      message_id: 'msg-tool-1',
+      turn_id: 'turn-1',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'call_mmx_001',
+        toolName: 'bash',
+        content: [{ type: 'text', text: 'README.md' }],
+        details: { status: 'completed' },
+        isError: false,
+        timestamp: t2,
+      },
+    },
+    {
+      message_id: 'msg-asst-2',
+      turn_id: 'turn-1',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'listed the dir' }],
+        api: 'anthropic-messages',
+        provider: 'minimax',
+        model: 'MiniMax-M3',
+        usage: {
+          input: 40,
+          output: 8,
+          cacheRead: 120,
+          cacheWrite: 0,
+          totalTokens: 168,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'stop',
+        timestamp: t3,
+        responseId: 'resp-2',
+      },
+    },
+  ]);
+
+  return { root, sessionsRoot, sessDir, messagesPath, manifestPath, cwd, sessionId };
+}
+
 export { createOpencodeFixtureDb } from './opencode';

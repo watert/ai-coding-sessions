@@ -49,6 +49,8 @@ import {
 import { convertCursorSession, getCursorSessionDetail } from './cursor-source';
 import { convertDshSession, getDshSessionDetail, listDshSessionsForListing } from './dsh-source';
 import { getDshSessionItemsByIds } from './dsh-code';
+import { convertMmxSession, getMmxSessionDetail, listMmxSessionsForListing } from './mmx-source';
+import { getMmxSessionItemsByIds } from './mmx-code';
 import type { SourceId } from '../store/schema';
 import type {
   UnifiedSessionInfo,
@@ -141,6 +143,7 @@ export async function listSessions(
   let cursorCount = 0;
   let piCount = 0;
   let dshCount = 0;
+  let mmxCount = 0;
 
   const dateRange = { startDate, endDate };
   /** 预筛：last_active >= start（放宽，精确重叠在 convert 后） */
@@ -354,6 +357,20 @@ export async function listSessions(
     }));
   }
 
+  if (source === 'mmx' || source === 'all') {
+    tasks.push((async () => {
+      const mmxSessions = await listMmxSessionsForListing();
+      const filtered = mmxSessions.filter(s => prefilterByLastActive(s.time_updated));
+      const converted = filtered
+        .filter(filterByModels)
+        .filter(filterBySessionOverlap);
+      sessions.push(...converted);
+      mmxCount = converted.length;
+    })().catch(e => {
+      console.warn('[ai-coding-stats] MiniMax Code sessions 获取失败:', e);
+    }));
+  }
+
   await Promise.all(tasks);
 
   // 按时间排序 (最新的在前)
@@ -373,6 +390,7 @@ export async function listSessions(
       cursor: cursorCount,
       pi: piCount,
       dsh: dshCount,
+      mmx: mmxCount,
     },
     lastUpdatedAt: new Date(),
   };
@@ -473,6 +491,8 @@ export async function convertSessionsByIds(
       return withConcurrencyLimit(pick(await listPiSessionRefs()), convertPiSession, 3);
     case 'dsh':
       return withConcurrencyLimit(await getDshSessionItemsByIds(ids), convertDshSession, 3);
+    case 'mmx':
+      return withConcurrencyLimit(await getMmxSessionItemsByIds(ids), convertMmxSession, 3);
     case 'workbuddy': {
       const expanded = await withConcurrencyLimit(
         pick(await listWorkbuddySessions()),
@@ -546,6 +566,8 @@ export async function getSessionDetail(
     return getPiSessionDetail(sessionId);
   } else if (source === 'dsh') {
     return getDshSessionDetail(sessionId);
+  } else if (source === 'mmx') {
+    return getMmxSessionDetail(sessionId);
   } else {
     // OpenCode 直接透传
     const detail = getOpencodeSessionDetail(sessionId);

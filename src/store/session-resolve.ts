@@ -163,6 +163,8 @@ export function sessionIdFromPath(ref: string): string | null {
   if (m) return m[1];
   // ses_ / session_ / DSH session-<uuid>
   if (/^(ses_|session[_-])/i.test(base) && base.length >= 8) return base;
+  // MiniMax Code mvs_<hex>
+  if (/^mvs_/i.test(base) && base.length >= 8) return base;
   // grok-like 019f...
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(base)) {
     return base;
