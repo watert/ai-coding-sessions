@@ -4,6 +4,7 @@
  */
 
 import { execSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import _ from 'lodash';
 import { z } from 'zod';
@@ -13,8 +14,9 @@ import {
   countUserPartsByDay,
 } from '../core';
 import { initSqliteDb, getSqliteDb, closeSqliteDb } from '../lib/sqlite';
+import { resolveHomeDir } from '../lib/home-paths';
 import { ensureModelsDevData, calculateSessionPricing, type SessionPricing } from '../pricing';
-import { buildActivitySpanFromTimingStats } from './usage-by-day';
+import { buildActivitySpanFromTimingStats, type ActivitySpan } from './usage-by-day';
 import { classifyBashCommands, extractBashCommands } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
 import { buildOpenCodeSoftErrorSql } from './tool-error-soft';
@@ -25,6 +27,7 @@ import {
   summarizeTimingLists,
   MAX_DECODE_TPS,
 } from '../lib/timing-stats';
+import { getSessionListV2, getSessionDetailV2, getSessionStatsV2 } from './opencode-v2';
 
 // TTFT / decode TPS 口径与护栏统一在 lib/timing-stats.ts；本文件只做窗口提取
 const MAX_LATENCY_MS = 300_000; // 单步 TTFT 上限 5min
@@ -278,11 +281,14 @@ export type SessionListItem = z.infer<typeof SessionListItemSchema>;
 export { OpenCodeMessageInfoSchema, OpenCodePartSchema, OpenCodeMessageSchema, OpenCodeSessionInfoSchema, OpenCodeSessionExportSchema, SessionListItemSchema, EditDiffsSchema };
 
 /**
- * 获取最新一条 message 的更新时间
+ * 获取最新一条 message 的更新时间（v2 读 session_message）
  */
 export async function checkLastUpdateTime(): Promise<Date> {
   const database = getOpencodeDb();
-  const row = database.prepare("SELECT time_updated FROM message ORDER BY time_updated DESC LIMIT 1").get() as any;
+  const sql = getOpencodeSchemaVersion() === 'v2'
+    ? 'SELECT time_updated FROM session_message ORDER BY time_updated DESC LIMIT 1'
+    : 'SELECT time_updated FROM message ORDER BY time_updated DESC LIMIT 1';
+  const row = database.prepare(sql).get() as any;
   return row ? new Date(row.time_updated) : new Date(0);
 }
 
@@ -290,31 +296,100 @@ export async function checkLastUpdateTime(): Promise<Date> {
 
 /**
  * 获取 opencode 数据库路径。
- * 优先 `OPENCODE_DB_PATH`（hermetic 测试 / 自定义安装）；否则 `opencode db path`。
+ * 三段兜底：`OPENCODE_DB_PATH` env（hermetic 测试 / 自定义安装）→ `opencode debug paths` 的 db 行（v2）
+ * → `opencode db path`（v1 兼容，v2 已删该子命令）→ 默认 `~/.local/share/opencode/opencode.db`。
  */
 export function getOpencodeDbPath(): string {
   const fromEnv = process.env.OPENCODE_DB_PATH?.trim();
   if (fromEnv) return path.resolve(fromEnv);
+  const fromDebugPaths = readDbPathFromDebugPaths();
+  if (fromDebugPaths) return fromDebugPaths;
   try {
-    return execSync('opencode db path', { encoding: 'utf-8' }).trim();
-  } catch (e) {
-    throw new Error(`获取 opencode db path 失败: ${e}`);
+    const legacy = execSync('opencode db path', { encoding: 'utf-8' }).trim();
+    // 老版本 exit=0 只吐 help 文本的情况：必须是真实存在的库文件
+    if (legacy && isFilePath(legacy)) return legacy;
+  } catch {
+    // v2 删除了 `db path` 子命令；落到默认路径
   }
+  return path.join(resolveHomeDir(), '.local/share/opencode/opencode.db');
+}
+
+/** 输出行是否是真实存在的库文件（挡掉 help/usage 文本） */
+function isFilePath(text: string): boolean {
+  if (!text.includes(path.sep) && !text.endsWith('.db')) return false;
+  try {
+    return existsSync(text);
+  } catch {
+    return false;
+  }
+}
+
+/** 解析 `opencode debug paths` 输出里的 `db` 行（v2 唯一可靠的路径来源） */
+function readDbPathFromDebugPaths(): string | undefined {
+  try {
+    const out = execSync('opencode debug paths', { encoding: 'utf-8', timeout: 5000 });
+    for (const line of out.split('\n')) {
+      const m = /^db\s+(.+)$/.exec(line.trim());
+      if (m?.[1]) return m[1].trim();
+    }
+  } catch {
+    // v1 无 debug paths 子命令
+  }
+  return undefined;
+}
+
+/** opencode 存储 schema 版本：v1 写 session/message/part，v2 写 session_v2/session_message */
+export type OpencodeSchemaVersion = 'v1' | 'v2';
+
+let opencodeSchemaVersion: OpencodeSchemaVersion | null = null;
+
+/**
+ * 探测 schema 版本（结果缓存到连接关闭）：**哪张表仍在写入就按哪张读**。
+ * - 只有 `session_v2` → v2；只有 `session` → v1
+ * - 两表共存（v2 升级不删旧表）→ 比 `MAX(time_updated)`：v2 表更新走 v2，v1 表更新走 v1
+ *
+ * 不能只判「session_v2 表存在」：回滚 opencode stable 后 v1 恢复写入而 session_v2 停写，
+ * 单看表存在会继续读停写的表，新会话再次静默丢失。
+ */
+export function getOpencodeSchemaVersion(): OpencodeSchemaVersion {
+  if (opencodeSchemaVersion) return opencodeSchemaVersion;
+  try {
+    const db = getOpencodeDb();
+    const names = new Set(
+      (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_v2', 'session')")
+        .all() as Array<{ name: string }>).map((r) => r.name),
+    );
+    if (!names.has('session_v2')) {
+      opencodeSchemaVersion = 'v1';
+    } else if (!names.has('session')) {
+      opencodeSchemaVersion = 'v2';
+    } else {
+      const maxUpdated = (table: string) =>
+        ((db.prepare(`SELECT MAX(time_updated) AS m FROM ${table}`).get() as any)?.m as number | null) ?? 0;
+      opencodeSchemaVersion = maxUpdated('session_v2') >= maxUpdated('session') ? 'v2' : 'v1';
+    }
+  } catch (e) {
+    console.warn('[opencode] schema 版本探测失败，回落 v1:', e);
+    opencodeSchemaVersion = 'v1';
+  }
+  return opencodeSchemaVersion;
 }
 
 /** 初始化数据库连接 */
 export async function initOpencodeDb(): Promise<void> {
   await initSqliteDb('opencode', getOpencodeDbPath, false);
-  // 创建只读优化索引：加速 session list 的 tool 统计
-  try {
-    const db = getOpencodeDb();
-    db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_part_session_tool_status
-      ON part (session_id, json_extract(data, '$.state.status'))
-      WHERE json_extract(data, '$.type') = 'tool'
-    `);
-  } catch (e) {
-    console.warn('[opencode] 创建优化索引失败:', e);
+  // 创建只读优化索引：加速 session list 的 tool 统计（v1 专用；v2 走 session_message 自带索引）
+  if (getOpencodeSchemaVersion() === 'v1') {
+    try {
+      const db = getOpencodeDb();
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_part_session_tool_status
+        ON part (session_id, json_extract(data, '$.state.status'))
+        WHERE json_extract(data, '$.type') = 'tool'
+      `);
+    } catch (e) {
+      console.warn('[opencode] 创建优化索引失败:', e);
+    }
   }
   // 预加载价格数据，列表成本计算依赖它
   try {
@@ -557,7 +632,7 @@ export function resolveStepTiming(args: {
  * 从消息 parts 提取模型输出时序窗口（detail 内存版，等价 getMessageOutputWindows 的 SQL 版）。
  * @returns firstStart=首个输出 part 开始（decode 起点/TTFT 参考），lastEnd=末个输出 part 结束（纯 decode 终点）
  */
-function pickPartTimingWindow(parts: OpenCodePart[]): { firstStart?: number; lastEnd?: number } {
+export function pickPartTimingWindow(parts: OpenCodePart[]): { firstStart?: number; lastEnd?: number } {
   let firstStart: number | undefined;
   let lastEnd: number | undefined;
   for (const p of parts) {
@@ -578,8 +653,32 @@ function capUserParts(parts: z.infer<typeof TextPartSchema>[]): z.infer<typeof T
 const TASK_SESSION_ID_RE = /<task\s+id="([^"]+)"/;
 
 /**
+ * task tool parts → child session → spawn_group_id(message_id)（内核，v1 查库 / v2 归一化共用）。
+ * 同一 message 下多个 task = 一轮并发。
+ */
+export function computeChildSessionSpawnGroups(taskParts: OpenCodePart[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const part of taskParts) {
+    let childId: string | undefined;
+    const metaSid = (part.state as any)?.metadata?.sessionId;
+    if (typeof metaSid === 'string' && metaSid) {
+      childId = metaSid;
+    } else {
+      const output = (part.state as any)?.output;
+      if (typeof output === 'string') {
+        const m = output.match(TASK_SESSION_ID_RE);
+        if (m?.[1]) childId = m[1];
+      }
+    }
+    if (childId && part.messageID) {
+      map.set(childId, part.messageID);
+    }
+  }
+  return map;
+}
+
+/**
  * 从父 session 的 task tool parts 推导 child session → spawn_group_id(message_id)
- * 同一 message 下多个 task = 一轮并发
  */
 export function getChildSessionSpawnGroups(parentSessionIds: string[]): Map<string, string> {
   const map = new Map<string, string>();
@@ -587,35 +686,27 @@ export function getChildSessionSpawnGroups(parentSessionIds: string[]): Map<stri
   const database = getOpencodeDb();
   const placeholders = parentSessionIds.map(() => '?').join(',');
   const sql = `
-    SELECT message_id, data
+    SELECT id, message_id, session_id, time_created, time_updated, data
     FROM part
     WHERE session_id IN (${placeholders})
       AND json_extract(data, '$.type') = 'tool'
       AND json_extract(data, '$.tool') = 'task'
   `;
-  const rows = database.prepare(sql).all(...parentSessionIds) as Array<{ message_id: string; data: string }>;
+  const rows = database.prepare(sql).all(...parentSessionIds) as any[];
+  const taskParts: OpenCodePart[] = [];
   for (const row of rows) {
-    let childId: string | undefined;
     try {
-      const partData = JSON.parse(row.data);
-      const metaSid = partData?.state?.metadata?.sessionId;
-      if (typeof metaSid === 'string' && metaSid) {
-        childId = metaSid;
-      } else {
-        const output = partData?.state?.output;
-        if (typeof output === 'string') {
-          const m = output.match(TASK_SESSION_ID_RE);
-          if (m?.[1]) childId = m[1];
-        }
-      }
+      taskParts.push({
+        ...JSON.parse(row.data),
+        id: row.id,
+        sessionID: row.session_id,
+        messageID: row.message_id,
+      } as OpenCodePart);
     } catch {
-      // ignore
-    }
-    if (childId && row.message_id) {
-      map.set(childId, row.message_id);
+      // 脏数据忽略
     }
   }
-  return map;
+  return computeChildSessionSpawnGroups(taskParts);
 }
 
 /** 按 session 批量获取 tool parts，compact 模式下供 diff、Bash 和交付物信号复用 */
@@ -643,9 +734,10 @@ function getToolPartsBySession(sessionIds: string[]): OpenCodePart[] {
   });
 }
 
-type SessionUserPartsPayload = {
+export type SessionUserPartsPayload = {
   parts: z.infer<typeof TextPartSchema>[];
-  byDay: Record<string, number>;
+  /** 按日条数（仅 compact 分支产出） */
+  byDay?: Record<string, number>;
 };
 
 /** 按 session 批量获取用户文本 parts，compact 模式下避免加载所有 text parts */
@@ -674,35 +766,70 @@ function getUserTextPartsBySession(sessionIds: string[]): Map<string, SessionUse
     ORDER BY p.time_created ASC
   `;
   const rows = database.prepare(sql).all(...msgIds) as any[];
-  const rawBySession = new Map<string, z.infer<typeof TextPartSchema>[]>();
 
+  // 与 v2 归一化层共用同一内核（去注入 / 去空 / 相邻去重 / 采样）
+  const bySession = new Map<string, OpenCodePart[]>();
   rows.forEach(row => {
     const partData = JSON.parse(row.data);
-    const part: z.infer<typeof TextPartSchema> = {
-      role: 'user',
-      text: stripOpencodeUserPromptInjection(partData.text || ''),
-      tool: partData.tool || '',
-      duration: (row.time_updated || 0) - (row.time_created || 0),
-      startTime: row.time_created || 0,
-      endTime: row.time_updated || 0,
-    };
-    if (!part.text.trim()) return;
-    const list = rawBySession.get(row.session_id) || [];
+    const part: OpenCodePart = {
+      id: row.id,
+      messageID: row.message_id,
+      sessionID: row.session_id,
+      type: 'text',
+      text: partData.text || '',
+      ...(partData.tool ? { tool: partData.tool } : {}),
+      time: { start: row.time_created, end: row.time_updated },
+    } as OpenCodePart;
+    const list = bySession.get(row.session_id) || [];
     list.push(part);
-    rawBySession.set(row.session_id, list);
+    bySession.set(row.session_id, list);
   });
 
-  rawBySession.forEach((parts, sessionId) => {
-    const deduped = parts.filter((r, i) => {
-      const prevText = i > 0 ? parts[i - 1].text : '';
-      return prevText !== r.text;
-    });
-    result.set(sessionId, { parts: capUserParts(deduped), byDay: countUserPartsByDay(deduped) });
+  bySession.forEach((parts, sessionId) => {
+    result.set(sessionId, buildUserPartsPayload(parts, { cap: true, byDay: true }));
   });
   return result;
 }
 
-interface MessageTimingStat {
+/** user 文本 parts 采样结果 */
+export interface UserPartsPayloadOpts {
+  /** 列表预览采样（每日头尾，见 user-part-list-preview）；full 分支不做采样 */
+  cap?: boolean;
+  /** 是否统计按日条数 */
+  byDay?: boolean;
+}
+
+/**
+ * user 文本 parts → 列表用 payload（内核：v1 查库版 / v2 归一化版共用）。
+ * 口径：去 system-reminder 注入 → 丢空文本 → 相邻相同文本去重 →（可选）按日采样 + 按日计数。
+ */
+export function buildUserPartsPayload(
+  parts: OpenCodePart[],
+  opts: UserPartsPayloadOpts = {},
+): SessionUserPartsPayload {
+  const mapped: z.infer<typeof TextPartSchema>[] = [];
+  for (const p of parts) {
+    const text = stripOpencodeUserPromptInjection(String(p.text || ''));
+    if (!text.trim()) continue;
+    const start = p.time?.start || 0;
+    const end = p.time?.end || 0;
+    mapped.push({
+      role: 'user',
+      text,
+      tool: String(p.tool || ''),
+      duration: end - start,
+      startTime: start,
+      endTime: end,
+    });
+  }
+  const deduped = mapped.filter((r, i) => (i > 0 ? mapped[i - 1].text !== r.text : true));
+  return {
+    parts: opts.cap ? capUserParts(deduped) : deduped,
+    ...(opts.byDay ? { byDay: countUserPartsByDay(deduped) } : {}),
+  };
+}
+
+export interface MessageTimingStat {
   messageID: string;
   sessionID: string;
   role: string;
@@ -781,6 +908,177 @@ export function determineSessionStatusFromLastMessage(lastMsg: any): 'in-progres
   return lastMsg.time?.completed ? 'done' : 'in-progress';
 }
 
+// ==================== 公共后处理内核（v1 查库 / v2 归一化共用） ====================
+
+/** 会话状态枚举 */
+export type OpencodeSessionStatus = 'in-progress' | 'done' | 'error' | 'aborted' | 'unknown';
+
+/**
+ * 会话级日期区间 where 子句（v1 session / v2 session_v2 通用，别名固定 s）。
+ * 语义照搬 v1：区间重叠 = `time_updated >= start AND time_created <= end`；无日期 = 全量。
+ * 毫秒时间戳走字面量（调用方已筛过），`YYYY-MM-DD` 走 strftime（本地时区）。
+ */
+export function buildOpencodeWhereClause(
+  startDate?: string,
+  endDate?: string,
+  sessionIds?: string[],
+): string {
+  const startIsTimestamp = isTimestamp(startDate);
+  const endIsTimestamp = isTimestamp(endDate);
+  let whereClause: string;
+
+  if (!startDate && !endDate) {
+    whereClause = '1=1';
+  } else if (startIsTimestamp && !endDate) {
+    whereClause = `s.time_updated >= ${startDate}`;
+  } else if (startIsTimestamp && endIsTimestamp) {
+    whereClause = `s.time_updated >= ${startDate} AND s.time_created <= ${endDate}`;
+  } else if (!startIsTimestamp && endIsTimestamp) {
+    whereClause = `s.time_created <= ${endDate}`;
+  } else if (startDate && !endDate) {
+    whereClause = `s.time_updated >= strftime('%s', '${startDate}') * 1000`;
+  } else if (startDate && endDate) {
+    whereClause = `s.time_updated >= strftime('%s', '${startDate}') * 1000`
+      + ` AND s.time_created <= strftime('%s', '${endDate}', '+1 day', 'start of day') * 1000 - 1`;
+  } else {
+    whereClause = `s.time_created <= strftime('%s', '${endDate}', '+1 day', 'start of day') * 1000 - 1`;
+  }
+
+  // 增量收窄：whereClause 在 CTE 多处复用，统一追加 id 过滤（id 为源侧主键，转义单引号防注入）
+  if (sessionIds && sessionIds.length > 0) {
+    const ids = sessionIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(',');
+    whereClause = `(${whereClause}) AND s.id IN (${ids})`;
+  }
+  return whereClause;
+}
+
+/**
+ * 模型过滤 EXISTS 子句（v1 message / v2 session_message 表名与字段路径不同）。
+ * 命中语义：session 里任意一条 assistant 消息的 modelID 命中即保留。
+ * @param assistantCond assistant 判别条件（v1 走 data.role；v2 的 role 在 type 列上）
+ */
+export function buildOpencodeModelFilterSql(
+  models: string[] | undefined,
+  table: string,
+  modelIdPaths: string[],
+  assistantCond: string = "json_extract(mm.data, '$.role') = 'assistant'",
+): string {
+  if (!models || models.length === 0) return '';
+  const pick = modelIdPaths.map((p) => `json_extract(mm.data, '${p}')`).join(', ');
+  return `AND EXISTS (
+      SELECT 1 FROM ${table} mm
+      WHERE mm.session_id = s.id
+        AND ${assistantCond}
+        AND COALESCE(${pick}) IN (${models.map(() => '?').join(',')})
+    )`;
+}
+
+/** 由 parts 取模型输出窗口（内存版内核，等价 getMessageOutputWindows）。
+ * fallbackDbFirst：无输出类 part 时的整段近似起点（v1 = part 表最早落库时间，v2 = 消息 created） */
+export function buildOutputWindow(parts: OpenCodePart[], fallbackDbFirst?: number): MessageOutputWindow {
+  const { firstStart, lastEnd } = pickPartTimingWindow(parts);
+  return {
+    ...(firstStart !== undefined ? { outStart: firstStart } : {}),
+    ...(lastEnd !== undefined ? { outEnd: lastEnd } : {}),
+    ...(fallbackDbFirst !== undefined ? { dbFirst: fallbackDbFirst } : {}),
+  };
+}
+
+/** 列表行后处理输入 */
+export interface OpencodeListPostInput {
+  /** 该 session 全部 tool parts（diff / bash / 交付物信号来源） */
+  toolParts: OpenCodePart[];
+  /** 已采样去重的 user 文本 parts */
+  userParts: z.infer<typeof TextPartSchema>[];
+  /** 消息元数据（时序/pricing/活跃跨度输入） */
+  timingStats: MessageTimingStat[];
+  /** message_id → 模型输出窗口；缺省消息退化为整段（completed − created） */
+  windows: Map<string, MessageOutputWindow>;
+  sessionCreated?: number;
+  sessionUpdated?: number;
+  /** 状态判定（v1: last_message / checkSessionStatus；v2: determineV2SessionStatus） */
+  resolveStatus: () => OpencodeSessionStatus;
+  /** 交付物信号来源：compact 传 parts+texts，full 传 messages（保持各自口径） */
+  deliverable: {
+    parts?: OpenCodePart[];
+    texts?: z.infer<typeof TextPartSchema>[];
+    messages?: OpenCodeMessage[];
+  };
+  /** 是否附带 bash 复盘信号（v1 仅 compact 分支有） */
+  withBashSignals?: boolean;
+  /** 是否附带 usage_by_day / span_days（v1 仅 compact 分支有） */
+  withActivity?: boolean;
+  /** timingStats 为空时的定价兜底（v1 compact 为 {usd:0,cny:0}） */
+  emptyPricing?: SessionPricing;
+}
+
+/** 列表行后处理结果 */
+export interface OpencodeListPostResult {
+  timing: ReturnType<typeof summarizeTimingLists>;
+  editDiffs: ReturnType<typeof calculateEditDiffs>;
+  bashSignals?: ReturnType<typeof classifyBashCommands>;
+  deliverableSignals: ReturnType<typeof inferDeliverableSignals>;
+  pricing: SessionPricing;
+  sessionStatus: OpencodeSessionStatus;
+  activity?: ActivitySpan;
+  lastActiveIso: string;
+}
+
+/**
+ * 会话级后处理（共用内核）：timing 列表 / diff / bash / 交付物 / 状态 / 成本 / 活跃跨度。
+ * 口径：全部 assistant 消息采样（见 lib/timing-stats.ts），勿按 user 轮次只取首条。
+ */
+export function buildOpencodeListPost(input: OpencodeListPostInput): OpencodeListPostResult {
+  const { toolParts, timingStats, windows } = input;
+
+  const timingLists = createTimingLists();
+  const sortedStats = timingStats
+    .filter(s => s.role)
+    .sort((a, b) => a.created - b.created);
+
+  for (const msg of sortedStats) {
+    if (msg.role !== 'assistant') continue;
+    const { ttftMs, decodeMs } = resolveStepTiming({
+      created: msg.created,
+      completed: msg.completed,
+      window: windows.get(msg.messageID),
+    });
+    pushAssistantTimingSample(timingLists, {
+      latencyMs: ttftMs,
+      outputTokens: msg.output + msg.reasoning,
+      decodeDurationMs: decodeMs,
+      inputTokens: ttftMs ? msg.input : 0,
+    });
+  }
+
+  const pricingInputs = sortedStats
+    .filter(s => s.modelID)
+    .map(s => ({
+      providerID: s.providerID,
+      modelID: s.modelID!,
+      tokens: { input: s.input, output: s.output, cacheRead: s.cacheRead, cacheWrite: s.cacheWrite },
+    }));
+
+  const fallbackLast = input.sessionUpdated || Date.now();
+  const activity = input.withActivity
+    ? buildActivitySpanFromTimingStats(timingStats, fallbackLast, input.sessionCreated || fallbackLast)
+    : undefined;
+
+  return {
+    timing: summarizeTimingLists(timingLists),
+    editDiffs: calculateEditDiffs(toolParts),
+    bashSignals: input.withBashSignals ? classifyBashCommands(extractBashCommands(toolParts)) : undefined,
+    deliverableSignals: inferDeliverableSignals(input.deliverable),
+    pricing: timingStats.length === 0 && input.emptyPricing
+      ? input.emptyPricing
+      : calculateSessionPricing(pricingInputs),
+    sessionStatus: input.resolveStatus(),
+    activity,
+    lastActiveIso: activity?.last_active_at_iso
+      || (input.sessionUpdated ? new Date(input.sessionUpdated).toISOString() : new Date().toISOString()),
+  };
+}
+
 /**
  * 获取 session 列表 
  * @param startDate 开始日期 (YYYY-MM-DD)，不传默认今天
@@ -795,57 +1093,16 @@ export function getSessionList(
   /** 限定 session id（sync 增量 convert 用）；给定时跳过其余 session 的 CTE 扫描 */
   sessionIds?: string[],
 ): { list: SessionListItem[]; total: number; lastUpdatedAt: Date } {
+  // v2 存储（session_v2 / session_message）走独立模块，输出形状与 v1 一致
+  if (getOpencodeSchemaVersion() === 'v2') {
+    return getSessionListV2(startDate, endDate, compact, models, sessionIds);
+  }
   const database = getOpencodeDb();
-  let whereClause: string;
-  let params: any[];
-
-  const startIsTimestamp = isTimestamp(startDate);
-  const endIsTimestamp = isTimestamp(endDate);
-
   // 区间重叠: last_active >= start AND first_active <= end（用 session.time_created 近似 first）
   // 无日期：全量（full sync / orphan 扫描依赖此语义；切勿默认「仅今天」）
-  if (!startDate && !endDate) {
-    whereClause = '1=1';
-    params = [];
-  } else if (startIsTimestamp && !endDate) {
-    whereClause = `s.time_updated >= ${startDate}`;
-    params = [];
-  } else if (startIsTimestamp && endIsTimestamp) {
-    whereClause = `s.time_updated >= ${startDate} AND s.time_created <= ${endDate}`;
-    params = [];
-  } else if (!startIsTimestamp && endIsTimestamp) {
-    whereClause = `s.time_created <= ${endDate}`;
-    params = [];
-  } else if (startDate && !endDate) {
-    const start = `strftime('%s', '${startDate}') * 1000`;
-    whereClause = `s.time_updated >= ${start}`;
-    params = [];
-  } else if (startDate && endDate) {
-    const start = `strftime('%s', '${startDate}') * 1000`;
-    const end = `strftime('%s', '${endDate}', '+1 day', 'start of day') * 1000 - 1`;
-    whereClause = `s.time_updated >= ${start} AND s.time_created <= ${end}`;
-    params = [];
-  } else {
-    const end = `strftime('%s', '${endDate}', '+1 day', 'start of day') * 1000 - 1`;
-    whereClause = `s.time_created <= ${end}`;
-    params = [];
-  }
-
-  // 增量收窄：whereClause 在 5 处 CTE 复用，统一追加 id 过滤（id 为源侧主键，转义单引号防注入）
-  if (sessionIds && sessionIds.length > 0) {
-    const ids = sessionIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(',');
-    whereClause = `(${whereClause}) AND s.id IN (${ids})`;
-  }
-
+  const whereClause = buildOpencodeWhereClause(startDate, endDate, sessionIds);
   // 模型过滤：只要 session 里任意一条 assistant 消息的 modelID 命中即可
-  const modelFilter = models && models.length > 0
-    ? `AND EXISTS (
-      SELECT 1 FROM message mm
-      WHERE mm.session_id = s.id
-        AND json_extract(mm.data, '$.role') = 'assistant'
-        AND COALESCE(json_extract(mm.data, '$.model.modelID'), json_extract(mm.data, '$.modelID')) IN (${models.map(() => '?').join(',')})
-    )`
-    : '';
+  const modelFilter = buildOpencodeModelFilterSql(models, 'message', ['$.model.modelID', '$.modelID']);
 
   const sql = `
     WITH msg_stats AS (
@@ -1012,7 +1269,7 @@ export function getSessionList(
     ORDER BY s.time_updated DESC
   `;
 
-  const rows = database.prepare(sql).all(...params, ...(models || []), ...params, ...(models || []), ...params, ...(models || [])) as any[];
+  const rows = database.prepare(sql).all(...(models || []), ...(models || []), ...(models || [])) as any[];
   
   const buildLastTokenInfo = (msg: any) => {
     const tokens = msg?.tokens;
@@ -1063,23 +1320,6 @@ export function getSessionList(
     }
     const windowsByMessage = getMessageOutputWindows(allMessageIds);
 
-    const pricingBySession = new Map<string, SessionPricing>();
-    for (const [sessionId, stats] of Array.from(timingStatsBySession.entries())) {
-      const inputs = stats
-        .filter(s => s.modelID)
-        .map(s => ({
-          providerID: s.providerID,
-          modelID: s.modelID,
-          tokens: {
-            input: s.input,
-            output: s.output,
-            cacheRead: s.cacheRead,
-            cacheWrite: s.cacheWrite,
-          },
-        }));
-      pricingBySession.set(sessionId, calculateSessionPricing(inputs));
-    }
-
     const parentIdsForSpawn = Array.from(new Set(
       results.map((r: any) => r.parent_id).filter(Boolean) as string[],
     ));
@@ -1096,65 +1336,42 @@ export function getSessionList(
 
       // 统一 TTFT / decode 口径（见 lib/timing-stats.ts）：全部 assistant 采样。
       // 勿按 user 轮次只取首条 —— agent loop 一轮多步时会把其余步的 TPS/TTFT 整批丢掉
-      const timingLists = createTimingLists();
-      const sortedStats = timingStats
-        .filter(s => s.role)
-        .sort((a, b) => a.created - b.created);
-
-      for (const msg of sortedStats) {
-        if (msg.role !== 'assistant') continue;
-        const { ttftMs, decodeMs } = resolveStepTiming({
-          created: msg.created,
-          completed: msg.completed,
-          window: windowsByMessage.get(msg.messageID),
-        });
-        pushAssistantTimingSample(timingLists, {
-          latencyMs: ttftMs,
-          outputTokens: msg.output + msg.reasoning,
-          decodeDurationMs: decodeMs,
-          inputTokens: ttftMs ? msg.input : 0,
-        });
-      }
-
-      const {
-        avg_tps: avgTps,
-        avg_latency_ms: avgLatency,
-        avg_prefill_tps: avgPrefillTps,
-      } = summarizeTimingLists(timingLists);
-
-      const editDiffs = calculateEditDiffs(toolParts);
-      const bashSignals = classifyBashCommands(extractBashCommands(toolParts));
-      const deliverableSignals = inferDeliverableSignals({
-        parts: toolParts,
-        texts: userParts,
+      const post = buildOpencodeListPost({
+        toolParts,
+        userParts,
+        timingStats,
+        windows: windowsByMessage,
+        sessionCreated: row.session_time_created,
+        sessionUpdated: row.session_time_updated,
+        resolveStatus: () => determineSessionStatusFromLastMessage(row.last_message),
+        deliverable: { parts: toolParts, texts: userParts },
+        withBashSignals: true,
+        withActivity: true,
+        // 无任何消息的 session：v1 原逻辑直接给 {usd:0,cny:0}
+        emptyPricing: { usd: 0, cny: 0 },
       });
-      const session_status = determineSessionStatusFromLastMessage(row.last_message);
-      const fallbackLast = row.session_time_updated || Date.now();
-      const fallbackFirst = row.session_time_created || fallbackLast;
-      const activity = buildActivitySpanFromTimingStats(timingStats, fallbackLast, fallbackFirst);
-      const lastActiveIso = activity.last_active_at_iso
-        || (row.session_time_updated ? new Date(row.session_time_updated).toISOString() : new Date().toISOString());
+      const { timing, editDiffs, bashSignals, deliverableSignals, pricing, sessionStatus, activity } = post;
 
       // 剔除列表视图不需要的大字段
       const { message_ids, last_message: _, ...rest } = row;
 
       return {
         ...rest,
-        last_active_at_iso: lastActiveIso,
-        last_active_at: lastActiveIso,
-        first_active_at_iso: activity.first_active_at_iso,
-        span_days: activity.span_days,
-        usage_by_day: activity.usage_by_day,
+        last_active_at_iso: post.lastActiveIso,
+        last_active_at: post.lastActiveIso,
+        first_active_at_iso: activity?.first_active_at_iso,
+        span_days: activity?.span_days,
+        usage_by_day: activity?.usage_by_day,
         userParts,
         user_messages_by_day,
-        avg_tps: avgTps,
-        avg_latency_ms: avgLatency,
-        avg_prefill_tps: avgPrefillTps,
+        avg_tps: timing.avg_tps,
+        avg_latency_ms: timing.avg_latency_ms,
+        avg_prefill_tps: timing.avg_prefill_tps,
         editDiffs,
         bashSignals,
         deliverableSignals,
-        session_status,
-        pricing: pricingBySession.get(sessionId) || { usd: 0, cny: 0 },
+        session_status: sessionStatus,
+        pricing,
         ...(spawn_group_id ? { spawn_group_id } : {}),
       };
     });
@@ -1239,50 +1456,39 @@ export function getSessionList(
         endTime: part.time?.end || 0,
       }));
     });
-    let userParts = textParts
-      .filter(part => part.role === 'user')
-      .map(part => ({ ...part, text: stripOpencodeUserPromptInjection(part.text || '') }))
-      .filter(part => part.text.trim() !== '');
-    userParts = userParts.filter((r, i) => {
-      const prevText = i > 0 ? userParts[i - 1].text : '';
-      return prevText !== r.text;
-    });
-
+    // user 预览（与 compact / v2 共用内核）：去注入 → 丢空文本 → 相邻去重；full 分支不做按日采样
+    const userParts = buildUserPartsPayload(
+      textParts
+        .filter(part => part.role === 'user')
+        .map(part => ({
+          type: 'text',
+          text: part.text,
+          tool: part.tool,
+          time: { start: part.startTime, end: part.endTime },
+        } as OpenCodePart)),
+    ).parts;
     // 计算延迟数据和 TPS（统一口径见 lib/timing-stats.ts；全部 assistant 采样）
-    const timingLists = createTimingLists();
-
     // 按时间顺序遍历消息
     const sortedMessages = messageIds
       .map(id => ({ id, ...allMessageData.get(id) }))
       .filter(m => m.role)
       .sort((a, b) => (a.created || 0) - (b.created || 0));
 
-    for (const msg of sortedMessages) {
-      if (msg.role !== 'assistant') continue;
-      const { ttftMs, decodeMs } = resolveStepTiming({
-        created: msg.created,
-        completed: msg.completed,
-        window: windowsByMessage.get(msg.id),
-      });
-      pushAssistantTimingSample(timingLists, {
-        latencyMs: ttftMs,
-        outputTokens: (msg.tokens?.output || 0) + (msg.tokens?.reasoning || 0),
-        decodeDurationMs: decodeMs,
-        inputTokens: ttftMs ? (msg.tokens?.input || 0) : 0,
-      });
-    }
-
-    const timingSummary = summarizeTimingLists(timingLists);
-    const avgTps = timingSummary.avg_tps;
-    const avgLatency = timingSummary.avg_latency_ms;
-    const avgPrefillTps = timingSummary.avg_prefill_tps;
-    const tpsList = timingSummary.assistant_tps_list ?? [];
-    const latencyList = timingSummary.latency_list ?? [];
-    const prefillTpsList = timingSummary.prefill_tps_list ?? [];
-
-    // 统计该 session 的 edit diff
-    const sessionParts = partsBySession[row.session_id] || [];
-    const editDiffs = calculateEditDiffs(sessionParts);
+    // 消息元数据（timing / pricing / 活跃跨度共用同一批输入）
+    const timingStats: MessageTimingStat[] = sortedMessages.map(msg => ({
+      messageID: msg.id,
+      sessionID: row.session_id,
+      role: msg.role,
+      created: msg.created || 0,
+      completed: msg.completed,
+      input: msg.tokens?.input || 0,
+      output: msg.tokens?.output || 0,
+      reasoning: msg.tokens?.reasoning || 0,
+      cacheRead: msg.tokens?.cache?.read || 0,
+      cacheWrite: msg.tokens?.cache?.write || 0,
+      providerID: msg.providerID,
+      modelID: msg.modelID,
+    }));
 
     // 计算会话状态
     const statusMessages = sortedMessages.map(msg => {
@@ -1297,45 +1503,35 @@ export function getSessionList(
         parts: msgParts,
       } as OpenCodeMessage;
     });
-    const session_status = checkSessionStatus(statusMessages);
-    const deliverableSignals = inferDeliverableSignals({
-      messages: statusMessages,
-    });
-    const lastActiveIso = row.session_time_updated
-      ? new Date(row.session_time_updated).toISOString()
-      : new Date().toISOString();
 
-    // 按实际使用模型计算会话成本
-    const pricingInputs = sortedMessages
-      .filter(m => m.modelID)
-      .map(m => ({
-        providerID: m.providerID,
-        modelID: m.modelID!,
-        tokens: {
-          input: m.tokens?.input || 0,
-          output: m.tokens?.output || 0,
-          cacheRead: m.tokens?.cache?.read || 0,
-          cacheWrite: m.tokens?.cache?.write || 0,
-        },
-      }));
-    const pricing = calculateSessionPricing(pricingInputs);
+    const post = buildOpencodeListPost({
+      toolParts: partsBySession[row.session_id] || [],
+      userParts,
+      timingStats,
+      windows: windowsByMessage,
+      sessionCreated: row.session_time_created,
+      sessionUpdated: row.session_time_updated,
+      resolveStatus: () => checkSessionStatus(statusMessages),
+      deliverable: { messages: statusMessages },
+    });
+    const { timing, editDiffs, deliverableSignals, pricing, sessionStatus } = post;
 
     const spawn_group_id = spawnGroupByChildFull.get(row.session_id);
     return { 
       ...row,
-      last_active_at_iso: lastActiveIso,
-      last_active_at: lastActiveIso,
+      last_active_at_iso: post.lastActiveIso,
+      last_active_at: post.lastActiveIso,
       textParts, 
       userParts,
-      avg_tps: avgTps,
-      avg_latency_ms: avgLatency,
-      avg_prefill_tps: avgPrefillTps,
-      assistant_tps_list: tpsList.length > 0 ? tpsList : undefined,
-      latency_list: latencyList.length > 0 ? latencyList : undefined,
-      prefill_tps_list: prefillTpsList.length > 0 ? prefillTpsList : undefined,
+      avg_tps: timing.avg_tps,
+      avg_latency_ms: timing.avg_latency_ms,
+      avg_prefill_tps: timing.avg_prefill_tps,
+      assistant_tps_list: timing.assistant_tps_list,
+      latency_list: timing.latency_list,
+      prefill_tps_list: timing.prefill_tps_list,
       editDiffs,
       deliverableSignals,
-      session_status,
+      session_status: sessionStatus,
       pricing,
       ...(spawn_group_id ? { spawn_group_id } : {}),
     };
@@ -1353,7 +1549,7 @@ export function isOpencodeCompactionMessage(msgData: any, parts: Array<{ type?: 
 }
 
 /** user 侧 compaction part → 可见文本（manual/auto） */
-function enrichOpencodeCompactionUserParts(parts: OpenCodePart[]): OpenCodePart[] {
+export function enrichOpencodeCompactionUserParts(parts: OpenCodePart[]): OpenCodePart[] {
   return parts.map(p => {
     if ((p as any).type !== 'compaction') return p;
     const auto = (p as any).auto === true;
@@ -1368,7 +1564,7 @@ function enrichOpencodeCompactionUserParts(parts: OpenCodePart[]): OpenCodePart[
 }
 
 /** assistant 摘要前缀 [Context Compacted]，便于与 Kimi 对齐识别 */
-function enrichOpencodeCompactionAssistantParts(parts: OpenCodePart[]): OpenCodePart[] {
+export function enrichOpencodeCompactionAssistantParts(parts: OpenCodePart[]): OpenCodePart[] {
   let prefixed = false;
   return parts.map(p => {
     if (p.type !== 'text' || !p.text || prefixed) return p;
@@ -1378,7 +1574,33 @@ function enrichOpencodeCompactionAssistantParts(parts: OpenCodePart[]): OpenCode
   });
 }
 
-function deriveOpencodeTimeCompacting(messages: OpenCodeMessage[]): number | undefined {
+/**
+ * 单条 assistant 消息的 prefill / decode TPS（detail 口径，v1/v2 共用）。
+ * prefill 需要真 TTFT（decodeStart > created）；decode 窗口优先用纯输出段 decodeEnd，
+ * 无输出段时退化整段（completed），与 list 侧 resolveStepTiming 一致。
+ */
+export function computeOpencodeMessageTps(
+  info: OpenCodeMessageInfo,
+): { prefill?: number; decode?: number } | undefined {
+  if (info.role !== 'assistant' || !info.tokens) return undefined;
+  const { created, decodeStart: ds, decodeEnd, completed } = info.time || {};
+  const { input = 0, output = 0, reasoning = 0 } = info.tokens;
+  const tps: { prefill?: number; decode?: number } = {};
+  if (created && ds && ds > created && input > 0) {
+    tps.prefill = Number((input / ((ds - created) / 1000)).toFixed(2));
+  }
+  const decodeEndTs = decodeEnd ?? (completed && ds && completed > ds ? completed : undefined);
+  if (ds && decodeEndTs && decodeEndTs > ds && (output + reasoning) > 0) {
+    const tpsVal = (output + reasoning) / ((decodeEndTs - ds) / 1000);
+    if (tpsVal > 0 && tpsVal < MAX_DECODE_TPS) {
+      tps.decode = Number(tpsVal.toFixed(2));
+    }
+  }
+  return tps.prefill || tps.decode ? tps : undefined;
+}
+
+/** 消息里 compaction 消息的最大时间（DB time_compacting 常为空时的回填，v1/v2 共用） */
+export function deriveOpencodeTimeCompacting(messages: OpenCodeMessage[]): number | undefined {
   let max = 0;
   for (const m of messages) {
     if (!m.info?.compaction) continue;
@@ -1393,6 +1615,7 @@ function deriveOpencodeTimeCompacting(messages: OpenCodeMessage[]): number | und
  * @param sessionId session ID
  */
 export function getSessionDetail(sessionId: string): OpenCodeSessionExport | null {
+  if (getOpencodeSchemaVersion() === 'v2') return getSessionDetailV2(sessionId);
   const database = getOpencodeDb();
 
   // 1. 获取 session 基础信息
@@ -1481,24 +1704,8 @@ export function getSessionDetail(sessionId: string): OpenCodeSessionExport | nul
 
     // assistant 消息计算 prefill / decode TPS（口径见 lib/timing-stats.ts）
     if (messageInfo.role === 'assistant' && messageInfo.tokens) {
-      const { created, decodeStart: ds, decodeEnd, completed } = messageInfo.time || {};
-      const { input = 0, output = 0, reasoning = 0 } = messageInfo.tokens;
-      const tps: { prefill?: number; decode?: number } = {};
-      if (created && ds && ds > created && input > 0) {
-        tps.prefill = Number((input / ((ds - created) / 1000)).toFixed(2));
-      }
-      // decode 窗口 = 纯输出段（decodeEnd - decodeStart），尾部工具执行/等待不计入；
-      // 无输出 part（老版本）退化用 completed 兜底，与 list 侧 resolveStepTiming 保持一致
-      const decodeEndTs = decodeEnd ?? (completed && ds && completed > ds ? completed : undefined);
-      if (ds && decodeEndTs && decodeEndTs > ds && (output + reasoning) > 0) {
-        const tpsVal = (output + reasoning) / ((decodeEndTs - ds) / 1000);
-        if (tpsVal > 0 && tpsVal < MAX_DECODE_TPS) {
-          tps.decode = Number(tpsVal.toFixed(2));
-        }
-      }
-      if (tps.prefill || tps.decode) {
-        messageInfo.tps = tps;
-      }
+      const tps = computeOpencodeMessageTps(messageInfo);
+      if (tps) messageInfo.tps = tps;
     }
 
     return {
@@ -1583,6 +1790,7 @@ export function getSessionStats(days: number = 60): {
     totalCostCNY: number;
   }>;
 } {
+  if (getOpencodeSchemaVersion() === 'v2') return getSessionStatsV2(days);
   const database = getOpencodeDb();
 
   // 计算日期范围：从今天往前推 days 天
@@ -1673,22 +1881,24 @@ export function getSessionStats(days: number = 60): {
 /** 关闭数据库连接 */
 export function closeOpencodeDb(): void {
   closeSqliteDb('opencode');
+  opencodeSchemaVersion = null;
 }
 
 /**
- * 更新会话标题
+ * 更新会话标题（v2 写 session_v2）
  * @param sessionId 会话ID
  * @param newTitle 新标题
  * @returns 是否更新成功
  */
 export function updateSessionTitle(sessionId: string, newTitle: string): boolean {
   const database = getOpencodeDb();
-  
+  const table = getOpencodeSchemaVersion() === 'v2' ? 'session_v2' : 'session';
+
   try {
     const result = database.prepare(
-      'UPDATE session SET title = ? WHERE id = ?'
+      `UPDATE ${table} SET title = ? WHERE id = ?`
     ).run(newTitle, sessionId);
-    
+
     return result.changes > 0;
   } catch (e) {
     console.error('[opencode] 更新会话标题失败:', e);

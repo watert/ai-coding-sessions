@@ -27,7 +27,7 @@ import { listCursorSessions, initCursorDb } from '../sources/cursor-code';
 import { listPiSessionRefs } from '../sources/pi-code';
 import { listDshSessionRefs } from '../sources/dsh-code';
 import { listMmxSessionRefs } from '../sources/mmx-code';
-import { initOpencodeDb } from '../sources/opencode';
+import { initOpencodeDb, getOpencodeSchemaVersion } from '../sources/opencode';
 import type { SourceId } from './schema';
 import { ALL_SOURCES } from './schema';
 
@@ -265,9 +265,11 @@ function workbuddyDirtyMark(s: {
 function listOpencodeRefs(): SessionRef[] {
   try {
     const db = getSqliteDb('opencode');
+    // v2 起写入迁到 session_v2（session 停写）；脏检测必须跟着走，否则新会话永远检测不到
+    const table = getOpencodeSchemaVersion() === 'v2' ? 'session_v2' : 'session';
     const rows = db
       .prepare(
-        `SELECT id, title, time_updated, time_created FROM session ORDER BY time_updated DESC`,
+        `SELECT id, title, time_updated, time_created FROM ${table} ORDER BY time_updated DESC`,
       )
       .all() as Array<{
       id: string;
