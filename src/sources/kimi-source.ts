@@ -37,6 +37,55 @@ import {
 
 const debugFallback = Debug('fetchav:kimi:fallback');
 
+/** 短于这档的 stream 被 Date.now 量化主导，除下去是假 TPS。与 kimi debug-timing 同阈值。 */
+const MIN_KIMI_DECODE_STREAM_MS = 50;
+
+function visibleStreamText(msg: KimiMessageItem): string {
+  const parts = msg.parts;
+  if (parts?.length) {
+    const chunks: string[] = [];
+    for (const p of parts) {
+      if ((p.type === 'text' || p.type === 'reasoning') && p.text) chunks.push(String(p.text));
+      else if (p.type === 'tool') chunks.push(JSON.stringify(p.state?.input ?? {}));
+    }
+    return chunks.join('');
+  }
+  const chunks: string[] = [];
+  if (msg.text) chunks.push(msg.text);
+  if (msg.thinking) chunks.push(msg.thinking);
+  for (const tc of msg.toolCalls || []) chunks.push(JSON.stringify(tc.args ?? {}));
+  return chunks.join('');
+}
+
+function estimateVisibleTokens(text: string): number {
+  let cjk = 0;
+  let other = 0;
+  for (const ch of text) {
+    const c = ch.codePointAt(0) ?? 0;
+    if (c >= 0x4e00 && c <= 0x9fff) cjk++;
+    else other++;
+  }
+  return Math.max(1, Math.round(cjk / 1.6 + other / 4));
+}
+
+/**
+ * decode TPS 的分子，只计流式窗口里打出来的 token。
+ * openai_responses 的 usage.output 含 TTFT 期间的 reasoning（wire 里是空 think），
+ * 而 llmStreamDurationMs 从第一个可见 part 才开始。token 数大于可见字符数时这段文本装不下，改用粗估。
+ */
+export function kimiDecodeOutputTokens(msg: KimiMessageItem): number {
+  const output = msg.usage?.output || 0;
+  if (output <= 0) return 0;
+  const stream = msg.streamDurationMs || 0;
+  if (stream > 0 && stream < MIN_KIMI_DECODE_STREAM_MS) return 0;
+  const visible = visibleStreamText(msg);
+  if (!visible) return output;
+  const est = estimateVisibleTokens(visible);
+  // 空 think 的 reasoning 算进了 output，但发生在 TTFT，不在 stream 窗口里。
+  // 可见文本粗估的 2 倍以内信 provider；超出的部分装不进这段流，分子改用粗估。
+  return output <= est * 2 ? output : est;
+}
+
 // ==================== Kimi Code → OpenCode 转换 ====================
 
 function convertKimiUsageToTokens(usage: KimiUsage | undefined): {
@@ -193,14 +242,15 @@ function convertKimiMessage(
 
   // assistant 消息计算 prefill / decode TPS
   if (msg.role === 'assistant' && messageInfo.tokens) {
-    const { input = 0, output = 0 } = messageInfo.tokens;
+    const { input = 0 } = messageInfo.tokens;
     const tps: { prefill?: number; decode?: number } = {};
     // 与 list 视图一致：过滤极端 latency，避免跨接口数据漂移
     if (latencyMs > 0 && latencyMs < 300000 && input > 0) {
       tps.prefill = Number((input / (latencyMs / 1000)).toFixed(2));
     }
-    if (streamDurationMs > 0 && output > 0) {
-      tps.decode = Number((output / (streamDurationMs / 1000)).toFixed(2));
+    const decodeTokens = kimiDecodeOutputTokens(msg);
+    if (streamDurationMs > 0 && decodeTokens > 0) {
+      tps.decode = Number((decodeTokens / (streamDurationMs / 1000)).toFixed(2));
     }
     if (tps.prefill || tps.decode) {
       messageInfo.tps = tps;
@@ -484,10 +534,11 @@ async function getKimiSessionStats(
       }
 
       if (msg.role === 'assistant' && msg.latencyMs && msg.latencyMs > 0 && msg.latencyMs < 300000) {
+        const decodeTokens = kimiDecodeOutputTokens(msg);
         pushAssistantTimingSample(timingLists, {
           latencyMs: msg.latencyMs,
-          outputTokens: msg.usage?.output || 0,
-          decodeDurationMs: msg.streamDurationMs && msg.streamDurationMs > 0 ? msg.streamDurationMs : undefined,
+          outputTokens: decodeTokens,
+          decodeDurationMs: decodeTokens > 0 && msg.streamDurationMs && msg.streamDurationMs > 0 ? msg.streamDurationMs : undefined,
           inputTokens: msg.usage?.inputOther || 0,
         });
       }

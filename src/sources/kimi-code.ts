@@ -937,6 +937,105 @@ function extractThinkingFromContent(content: unknown[]): string {
     .join('\n');
 }
 
+/** usage 紧跟 step.end 的容忍。窗口内的 record 优先按 [begin, end] 归步。 */
+const USAGE_AFTER_END_MS = 10_000;
+
+type KimiUsageTarget = {
+  beginTime: number;
+  endTime?: number;
+  retryCount?: number;
+  stepUsage: KimiUsage;
+  model?: string;
+};
+
+function usageAmount(u: KimiUsage): number {
+  return u.inputOther + u.output + u.inputCacheRead + u.inputCacheCreation;
+}
+
+function applyKimiUsage(step: KimiUsageTarget, rec: { usage?: Partial<KimiUsage>; model?: string }) {
+  const u = rec.usage;
+  const delta: KimiUsage = {
+    inputOther: u?.inputOther || 0,
+    output: u?.output || 0,
+    inputCacheRead: u?.inputCacheRead || 0,
+    inputCacheCreation: u?.inputCacheCreation || 0,
+  };
+  if (usageAmount(step.stepUsage) === 0) {
+    step.stepUsage = delta;
+  } else {
+    step.stepUsage = {
+      inputOther: step.stepUsage.inputOther + delta.inputOther,
+      output: step.stepUsage.output + delta.output,
+      inputCacheRead: step.stepUsage.inputCacheRead + delta.inputCacheRead,
+      inputCacheCreation: step.stepUsage.inputCacheCreation + delta.inputCacheCreation,
+    };
+  }
+  if (!step.model && rec.model) step.model = rec.model;
+}
+
+/**
+ * 把 usage.record 归到 step。
+ * record 在模型返回时就写，step.end 要等 tool.result。工具跑超过 10s 时，
+ * 按 step.end 就近匹配会把这条用量贴到上一步，短 stream 窗口上的 decode TPS 被放大。
+ * 先认 [begin, end] 内的 record，落在 end 之后的才退回「距 step.end 10s 内」。
+ */
+export function assignKimiUsageRecords(
+  steps: KimiUsageTarget[],
+  records: Array<{ time?: number; usage?: Partial<KimiUsage>; model?: string }>,
+): void {
+  const sortedUsage = [...records].sort((a, b) => (a.time || 0) - (b.time || 0));
+  const used = new Set<number>();
+  const live = steps.filter(s => !s.retryCount);
+
+  const pickDuring = (t: number): KimiUsageTarget | undefined => {
+    let best: KimiUsageTarget | undefined;
+    for (const step of live) {
+      if (t < step.beginTime) continue;
+      if (step.endTime != null && t > step.endTime) continue;
+      if (!best || step.beginTime >= best.beginTime) best = step;
+    }
+    return best;
+  };
+
+  const pickAfterEnd = (t: number): KimiUsageTarget | undefined => {
+    let best: KimiUsageTarget | undefined;
+    let bestDiff = Infinity;
+    for (const step of live) {
+      const diff = Math.abs(t - (step.endTime ?? step.beginTime));
+      if (diff <= USAGE_AFTER_END_MS && diff < bestDiff) {
+        bestDiff = diff;
+        best = step;
+      }
+    }
+    return best;
+  };
+
+  for (let i = 0; i < sortedUsage.length; i++) {
+    const t = sortedUsage[i].time || 0;
+    const step = pickDuring(t) || pickAfterEnd(t);
+    if (!step) continue;
+    used.add(i);
+    applyKimiUsage(step, sortedUsage[i]);
+  }
+
+  // 仍没人要的 record 贴到最近的空 step，避免静默丢 token；空的没有才累加到最近一步
+  for (let i = 0; i < sortedUsage.length; i++) {
+    if (used.has(i)) continue;
+    const t = sortedUsage[i].time || 0;
+    let best: KimiUsageTarget | undefined;
+    let bestDiff = Infinity;
+    let empty: KimiUsageTarget | undefined;
+    let emptyDiff = Infinity;
+    for (const step of live) {
+      const diff = Math.abs(t - (step.endTime ?? step.beginTime));
+      if (diff < bestDiff) { bestDiff = diff; best = step; }
+      if (usageAmount(step.stepUsage) === 0 && diff < emptyDiff) { emptyDiff = diff; empty = step; }
+    }
+    const pick = empty ?? best;
+    if (pick) applyKimiUsage(pick, sortedUsage[i]);
+  }
+}
+
 // ==================== 消息重建 ====================
 
 export async function listKimiCodeMessages(params: {
@@ -1134,70 +1233,9 @@ export async function listKimiCodeMessages(params: {
     });
   }
 
-  // 将 usage.record 按最近 step.end / step.begin 时间匹配到 step，每条记录只使用一次。
-  // 这样 messages 累加结果才会与 wire.jsonl 直接累加一致。
-  // 距离阈值：正常 usage 紧跟 step.end (<2s)；无阈值时进行中/中断的 step 可能抢走远处 usage
-  const USAGE_MATCH_MAX_DIFF_MS = 10_000;
+  // usage.record 在模型返回时写入，长工具会把 step.end 拖出 10s 匹配窗
   const sortedSteps = allSteps.sort((a, b) => a.beginTime - b.beginTime);
-  const sortedUsage = normalUsageRecords.sort((a, b) => (a.time || 0) - (b.time || 0));
-  const usedUsage = new Set<number>();
-
-  for (const step of sortedSteps) {
-    // 429 限流失败 attempt 必然无 usage 返回，不参与抢夺（否则会抢走重试后成功 attempt 的 usage）
-    if (step.retryCount) continue;
-    const targetTime = step.endTime || step.beginTime;
-    let bestIdx = -1;
-    let bestDiff = Infinity;
-    for (let i = 0; i < sortedUsage.length; i++) {
-      if (usedUsage.has(i)) continue;
-      const diff = Math.abs((sortedUsage[i].time || 0) - targetTime);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        bestIdx = i;
-      }
-    }
-    if (bestIdx >= 0 && bestDiff <= USAGE_MATCH_MAX_DIFF_MS) {
-      usedUsage.add(bestIdx);
-      const u = sortedUsage[bestIdx].usage;
-      step.stepUsage = {
-        inputOther: u?.inputOther || 0,
-        output: u?.output || 0,
-        inputCacheRead: u?.inputCacheRead || 0,
-        inputCacheCreation: u?.inputCacheCreation || 0,
-      };
-      if (sortedUsage[bestIdx].model) {
-        step.model = sortedUsage[bestIdx].model;
-      }
-    }
-  }
-
-  // 剩余未匹配的 usage record 归到时间最近的 step（保证 wire 总量全部被 messages 覆盖）
-  // 失败 attempt（带 retry）不参与抢孤儿 usage，除非无其他候选
-  for (let i = 0; i < sortedUsage.length; i++) {
-    if (usedUsage.has(i)) continue;
-    const u = sortedUsage[i];
-    let bestStep: StepBuilder | undefined;
-    let bestDiff = Infinity;
-    for (const step of sortedSteps) {
-      if (step.retryCount && bestStep !== undefined) continue;
-      const targetTime = step.endTime || step.beginTime;
-      const diff = Math.abs((u.time || 0) - targetTime);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        bestStep = step;
-      }
-    }
-    if (bestStep) {
-      const usage = u.usage;
-      bestStep.stepUsage = {
-        inputOther: bestStep.stepUsage.inputOther + (usage?.inputOther || 0),
-        output: bestStep.stepUsage.output + (usage?.output || 0),
-        inputCacheRead: bestStep.stepUsage.inputCacheRead + (usage?.inputCacheRead || 0),
-        inputCacheCreation: bestStep.stepUsage.inputCacheCreation + (usage?.inputCacheCreation || 0),
-      };
-      if (!bestStep.model && u.model) bestStep.model = u.model;
-    }
-  }
+  assignKimiUsageRecords(sortedSteps, normalUsageRecords);
 
   // 把 step 按 turnId 分组，并匹配 thinkingEffort（优先 turnStep，其次时间最近 llm.request）
   const stepsByTurn = new Map<string, StepBuilder[]>();
