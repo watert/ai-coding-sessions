@@ -27,11 +27,12 @@ export interface BuildHandoffOptions {
   /**
    * 全局覆盖：同时作用于 user 与 assistant preview。
    * CLI `--text-preview=N` 走此字段；不传则分层默认（user 500 / assistant 3000）。
+   * 0 = 不截断（与 prompts `--truncate-chars=0` 口径一致）。
    */
   textPreview?: number;
-  /** goal / last_user_request / work_done user turns（默认 500） */
+  /** goal / last_user_request / work_done user turns（默认 500；0 = 不截断） */
   userPreview?: number;
-  /** last_assistant_action（默认 3000） */
+  /** last_assistant_action（默认 3000；0 = 不截断） */
   assistantPreview?: number;
   /** max files listed */
   maxFiles?: number;
@@ -86,7 +87,19 @@ export interface SessionHandoff {
     user_preview: string | null;
     tool_count: number;
     soft_tool_count: number;
+    /** user 消息的 msg id / index，供 detail --msg= 单条展开 */
+    user_i: number | null;
+    user_id: string | null;
+    /** 本 turn 消息区间 [i_start, i_end)，供 detail --from=/--to= 整轮展开 */
+    i_start: number | null;
+    i_end: number | null;
   }>;
+}
+
+/** 后续操作命令指引（可直接复制执行） */
+export interface HandoffNextCommand {
+  cmd: string;
+  note: string;
 }
 
 /** 剥掉 Grok/Cursor 等外层 user_query 包装 */
@@ -208,10 +221,12 @@ export function buildHandoff(
   if (!detail?.info) return null;
 
   // 分层默认：user/goal 500、assistant 3000；`--text-preview` / textPreview 可全局覆盖两者
+  // 0 = 不截断（上限提到 MAX_SAFE_INTEGER）
+  const unlim = (v: number | undefined) => (v === 0 ? Number.MAX_SAFE_INTEGER : v);
   const userPreview =
-    opts.userPreview ?? opts.textPreview ?? HANDOFF_DEFAULT_USER_PREVIEW;
+    unlim(opts.userPreview) ?? unlim(opts.textPreview) ?? HANDOFF_DEFAULT_USER_PREVIEW;
   const assistantPreview =
-    opts.assistantPreview ?? opts.textPreview ?? HANDOFF_DEFAULT_ASSISTANT_PREVIEW;
+    unlim(opts.assistantPreview) ?? unlim(opts.textPreview) ?? HANDOFF_DEFAULT_ASSISTANT_PREVIEW;
   // step 内 text_preview 取较大值，避免下游 oneLine 再截时原料已不够
   const stepTextPreview = Math.max(userPreview, assistantPreview);
   const maxFiles = opts.maxFiles ?? 30;
@@ -411,11 +426,64 @@ export function buildHandoff(
       user_preview: t.text_preview,
       tool_count: t.tool_count,
       soft_tool_count: t.soft_tool_count,
+      user_i: t.user_i,
+      user_id: t.user_id,
+      i_start: t.i_start,
+      i_end: t.i_end,
     })),
   };
 }
 
-export function formatHandoffMarkdown(h: SessionHandoff): string {
+/**
+ * 生成后续操作命令指引：按 handoff 内容状态（截断 / hard 失败 / 进行中）挑可执行命令。
+ * cliPrefix 由 CLI 侧按 argv[1] 相对 cwd 组装（如 `bun src/store/cli.ts`）。
+ */
+export function buildHandoffNextCommands(
+  h: SessionHandoff,
+  opts: { cliPrefix: string },
+): HandoffNextCommand[] {
+  const sel = `--source=${h.source} --id=${h.id}`;
+  const cmds: HandoffNextCommand[] = [];
+
+  const truncated = [h.goal, h.last_user_request, h.last_assistant_action].some(
+    (s) => typeof s === 'string' && s.endsWith('…'),
+  );
+  if (truncated) {
+    cmds.push({
+      cmd: `${opts.cliPrefix} handoff ${sel} --text-preview=0 --max-user-turns=20`,
+      note: '字段被截断：不截断重跑，work_done 收录更多 user turns',
+    });
+  }
+
+  const lastUserTurn = [...h.turns].reverse().find((t) => t.user_id);
+  if (lastUserTurn?.user_id) {
+    cmds.push({
+      cmd: `${opts.cliPrefix} detail ${sel} --msg=${lastUserTurn.user_id}`,
+      note: `单条展开最后 user 请求 (turn ${lastUserTurn.turn})`,
+    });
+  }
+  const lastTurn = h.turns[h.turns.length - 1];
+  if (lastTurn && lastTurn.i_start != null && lastTurn.i_end != null) {
+    cmds.push({
+      cmd: `${opts.cliPrefix} detail ${sel} --from=${lastTurn.i_start} --to=${lastTurn.i_end} --no-reasoning`,
+      note: `整轮展开最近 turn ${lastTurn.turn}（msg ${lastTurn.i_start}..${lastTurn.i_end - 1}）`,
+    });
+  }
+
+  cmds.push({
+    cmd: `${opts.cliPrefix} trace ${sel} --io --max-output-chars=1000`,
+    note: '带 tool I/O 的轨迹骨架',
+  });
+  if (h.tool_error_hard > 0) {
+    cmds.push({
+      cmd: `${opts.cliPrefix} tool-errors ${sel} --status=hard --io`,
+      note: `排查 ${h.tool_error_hard} 个 hard tool 失败`,
+    });
+  }
+  return cmds;
+}
+
+export function formatHandoffMarkdown(h: SessionHandoff, nextCommands?: HandoffNextCommand[]): string {
   const lines: string[] = [
     `# Handoff: ${h.title || h.id}`,
     '',
@@ -461,6 +529,11 @@ export function formatHandoffMarkdown(h: SessionHandoff): string {
     lines.push('## Tools used');
     const entries = Object.entries(h.tools_used).sort((a, b) => b[1] - a[1]);
     for (const [n, c] of entries) lines.push(`- ${n}: ${c}`);
+    lines.push('');
+  }
+  if (nextCommands?.length) {
+    lines.push('## Next commands');
+    for (const c of nextCommands) lines.push(`- \`${c.cmd}\`  — ${c.note}`);
     lines.push('');
   }
   return lines.join('\n');

@@ -113,6 +113,9 @@ export interface TraceTurn {
   turn: number;
   user_i: number | null;
   user_id: string | null;
+  /** 本 turn 覆盖的 message index 区间 [i_start, i_end)，可直接喂 detail --from/--to */
+  i_start: number | null;
+  i_end: number | null;
   step_count: number;
   tool_count: number;
   soft_tool_count: number;
@@ -129,6 +132,8 @@ export interface DetailShapeOptions {
   maxOutputChars?: number;
   from?: number;
   to?: number;
+  /** 按 message id 筛选（精确或唯一前缀；设置后忽略 from/to） */
+  msgIds?: string[];
   tool?: string;
   status?: string;
 }
@@ -551,6 +556,8 @@ export function summarizeTraceTurns(steps: TraceStep[]): TraceTurn[] {
       turn,
       user_i: user?.i ?? null,
       user_id: user?.id ?? null,
+      i_start: list.length ? list[0].i : null,
+      i_end: list.length ? list[list.length - 1].i + 1 : null,
       step_count: list.length,
       tool_count,
       soft_tool_count,
@@ -628,13 +635,24 @@ function shapePart(p: any, opts: DetailShapeOptions): any | null {
 
 /**
  * Shape detail messages for agent context limits.
+ * msgIds（精确或前缀）优先于 from/to：命中指定消息单独展开。
  */
 export function shapeDetailMessages(messages: any[] | undefined | null, opts: DetailShapeOptions = {}): any[] {
   const list = Array.isArray(messages) ? messages : [];
-  const from = opts.from ?? 0;
-  const to = opts.to ?? list.length;
+  let pool: any[];
+  if (opts.msgIds?.length) {
+    const tokens = opts.msgIds.filter(Boolean);
+    pool = list.filter((m) => {
+      const id = String(msgInfo(m).id || '');
+      return id && tokens.some((t) => id === t || id.startsWith(t));
+    });
+  } else {
+    const from = opts.from ?? 0;
+    const to = opts.to ?? list.length;
+    pool = list.slice(from, to);
+  }
   const out: any[] = [];
-  for (const m of list.slice(from, to)) {
+  for (const m of pool) {
     const parts = (m.parts || [])
       .map((p: any) => shapePart(p, opts))
       .filter((p: any) => p != null);

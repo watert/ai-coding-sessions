@@ -37,6 +37,7 @@
  */
 
 import { writeFileSync } from 'node:fs';
+import { relative, resolve } from 'node:path';
 import { ALL_SOURCES, isSourceId, type SourceId } from './schema';
 import { syncSessions, reconcileSessions } from './sync';
 import { listRefs } from './list-refs';
@@ -70,7 +71,7 @@ import {
   summarizeSessionTimingFromMessages,
   type TraceExportFormat,
 } from './session-trace';
-import { buildHandoff, formatHandoffMarkdown } from './session-handoff';
+import { buildHandoff, buildHandoffNextCommands, formatHandoffMarkdown } from './session-handoff';
 import { buildDigest, formatDigestMarkdown } from './session-digest';
 import {
   filterSessionsByCwd,
@@ -168,7 +169,16 @@ interface CliArgs {
   maxOutputChars?: number;
   from?: number;
   to?: number;
+  /** handoff 截断覆盖 */
   textPreview?: number;
+  /** handoff: files_touched 上限 (默认 30) */
+  maxFiles?: number;
+  /** handoff: work_done 条目上限 (默认 12) */
+  maxWorkItems?: number;
+  /** handoff: work_done 收录的最近 user turns 数 (默认 3) */
+  maxUserTurns?: number;
+  /** detail: 按 msg id 单条展开 (逗号分隔, 精确或前缀; 优先于 --from/--to) */
+  msgIds?: string[];
   maxSteps?: number;
   /** trace depth */
   includeIo: boolean;
@@ -335,6 +345,14 @@ function parseArgs(argv: string[]): CliArgs {
     else if (a.startsWith('--to=')) out.to = Number(a.slice('--to='.length));
     else if (a.startsWith('--text-preview=')) {
       out.textPreview = Number(a.slice('--text-preview='.length));
+    } else if (a.startsWith('--max-files=')) {
+      out.maxFiles = Number(a.slice('--max-files='.length));
+    } else if (a.startsWith('--max-work-items=')) {
+      out.maxWorkItems = Number(a.slice('--max-work-items='.length));
+    } else if (a.startsWith('--max-user-turns=')) {
+      out.maxUserTurns = Number(a.slice('--max-user-turns='.length));
+    } else if (a.startsWith('--msg=')) {
+      out.msgIds = a.slice('--msg='.length).split(',').map((s) => s.trim()).filter(Boolean);
     } else if (a.startsWith('--max-steps=')) out.maxSteps = Number(a.slice('--max-steps='.length));
     else if (a.startsWith('--tool=')) out.tool = a.slice('--tool='.length);
     else if (a.startsWith('--skill=')) out.skill = a.slice('--skill='.length);
@@ -374,7 +392,7 @@ Usage:
 Commands:
   list         List sessions (cache default; --live; --parent=; --roots; --cwd=; --model=)
   children     List child sessions of --id (cache; alias of list --parent=)
-  detail       Session detail live (size flags for Agent context)
+  detail       Session detail live (size flags for Agent context; --msg= 按 msg id 单条展开)
   trace        Trajectory skeleton (default no tool I/O)  [alias: timeline]
   tool-errors  Tool error/soft rows for one session
   failures     跨 source 失败汇总 (API 异常 + Tool fail; --days/--start/--end/--source)
@@ -414,7 +432,11 @@ Cross-agent handoff (issue #4):
   handoff --source=kimi --id=<id>
   handoff --source=grok --cwd=. --ref=latest
   handoff --source=claude --ref="fix auth" --format=md --out=handoff.md
-  handoff --source=kimi --id=<id> --text-preview=8000   # override both caps
+  handoff --source=kimi --id=<id> --text-preview=8000   # override both caps; 0 = 不截断
+  handoff --source=kimi --id=<id> --text-preview=0 --max-user-turns=20 --max-files=100  # 详细版
+  # 输出自带 next_commands 指引; turns[] 带 user_id / i_start..i_end 供选择性展开:
+  detail --source=kimi --id=<id> --msg=<msgId>          # 单条展开某条消息 (逗号批量, 支持前缀)
+  detail --source=kimi --id=<id> --from=N --to=M --no-reasoning   # 整轮展开某 turn
   # need tool I/O / full messages → detail (not handoff)
 
 Multi-session digest (自动化 memory 聚合; 默认 roots-only + 当天):
@@ -499,8 +521,12 @@ Options:
   --skill=NAME        skill-reads: skill 名过滤 (= / 前缀模糊 %)
   --reasoning         trace: include reasoning_preview
   --tool=NAME --status=STATUS  filter tools (error|soft|hard|completed)
-  --text-preview=N    handoff: override user+assistant caps (default 500/3000);
+  --text-preview=N    handoff: override user+assistant caps (default 500/3000; 0 = 不截断);
                       trace: text_preview length
+  --max-files=N       handoff: files_touched 上限 (default 30)
+  --max-work-items=N  handoff: work_done 条目上限 (default 12)
+  --max-user-turns=N  handoff: work_done 收录最近 user turns 数 (default 3)
+  --msg=ID[,ID...]    detail: 按 msg id 单条展开 (精确或前缀; 优先于 --from/--to)
   --max-steps=N
   --jsonl             trace: one JSON object per line; prompts 批量: 每行一个 session
   --format=json|jsonl|md   export format (trace/handoff; default json)
@@ -819,6 +845,14 @@ async function cmdResolve(args: CliArgs) {
   );
 }
 
+/** 组装可复制的 CLI 前缀：argv[1] 相对 cwd 还原调用路径 */
+function resolveCliPrefix(): string {
+  const script = process.argv[1];
+  if (!script) return 'bun src/store/cli.ts';
+  const rel = relative(process.cwd(), resolve(script));
+  return `bun ${rel && !rel.startsWith('..') ? rel : script}`;
+}
+
 async function cmdHandoff(args: CliArgs) {
   // 1) resolve id+source
   let source: SourceId;
@@ -871,6 +905,9 @@ async function cmdHandoff(args: CliArgs) {
     const handoff = buildHandoff(detail, {
       // 未传 --text-preview 时：user/goal 500、assistant 3000（见 buildHandoff）
       ...(args.textPreview != null ? { textPreview: args.textPreview } : {}),
+      ...(args.maxFiles != null ? { maxFiles: args.maxFiles } : {}),
+      ...(args.maxWorkItems != null ? { maxWorkItems: args.maxWorkItems } : {}),
+      ...(args.maxUserTurns != null ? { maxUserTurns: args.maxUserTurns } : {}),
     });
     if (!handoff) {
       printJson({ ok: false, error: 'handoff_failed', source, id }, args.pretty);
@@ -887,15 +924,18 @@ async function cmdHandoff(args: CliArgs) {
       }
     }
 
+    const nextCommands = buildHandoffNextCommands(handoff, { cliPrefix: resolveCliPrefix() });
+
     const format = resolveExportFormat(args, 'json');
     const payload = {
       ok: true,
       match: matchKind,
       ...handoff,
+      next_commands: nextCommands,
     };
 
     if (format === 'md') {
-      const md = formatHandoffMarkdown(handoff);
+      const md = formatHandoffMarkdown(handoff, nextCommands);
       emitExport(md, args, 'md', { source, id });
       return;
     }
@@ -1384,6 +1424,7 @@ async function cmdDetail(args: CliArgs) {
         maxOutputChars: args.maxOutputChars,
         from: args.from,
         to: args.to,
+        msgIds: args.msgIds,
         tool: args.tool,
         status: args.status,
       });

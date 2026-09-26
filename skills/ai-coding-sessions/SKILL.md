@@ -129,7 +129,7 @@ bun packages/ai-coding-sessions/src/store/cli.ts <cmd> …
 | `handoff` / `resume-summary` | **跨 agent 续作摘要**（inert；`--ref=` / `--cwd=`） |
 | `digest` | **多 session 日度 digest**（roots → handoff 聚合；默认当天 roots-only；`--format=md` 按 project 分组，可 append memory） |
 | `resolve` | 解析 `latest` / id / path / 标题（歧义 exit 2） |
-| `detail` | 详情 live + 体量控制 + `timing` |
+| `detail` | 详情 live + 体量控制 + `timing`（`--msg=` 按 msg id 单条展开，优先于 `--from/--to`） |
 | `prompts` | 缓存 user prompts（单条 `--id`；批量 `--id=a,b` / 窗口过滤；`--jsonl`；**默认每条截断 300 字符**——前后各 150 用 `...` join, `--truncate-chars=0` 全量原文） |
 | `set-title` | 缓存 `custom_title`（`--clear` · OpenCode `--write-source`） |
 | `title-review` | 标题审查候选：`title` + prompt count + truncated prompts（`--prompt-count=` / `--prompt-chars=` / `--include-empty`） |
@@ -184,8 +184,10 @@ bun src/store/cli.ts sync --days=7 --source=all --reconcile
 
 **跨 agent handoff**（#4）：
 
-续作**摘要**（inert），不是 transcript。默认 cap：`goal`/`last_user_request` **500**、`last_assistant_action` **3000**。  
-`--text-preview=N` 同时覆盖两者。要 tool I/O / 全文 → `detail`。
+续作**摘要**（inert），不是 transcript。默认 cap：`goal`/`last_user_request` **500**、`last_assistant_action` **3000**；`files_touched` 30、`work_done` 12 条、user turns 最近 3 轮。  
+`--text-preview=N` 同时覆盖两者（**`0` = 不截断**）；`--max-files=` / `--max-work-items=` / `--max-user-turns=` 覆盖数量上限。要 tool I/O / 全文 → `detail`。
+
+**选择性展开**（不截断也不必全量糊脸）：handoff 输出自带 **`next_commands`** 字段（md 版为 `## Next commands` 节），按内容状态给出可直接复制的后续命令；`turns[]` 每条带 `user_id` / `user_i` / `i_start`..`i_end`，可用 `detail --msg=<id>` 单条展开、或 `detail --from/--to` 整轮展开：
 
 ```bash
 bun src/store/cli.ts list --cwd=. --days=7 --roots --limit=20
@@ -193,6 +195,9 @@ bun src/store/cli.ts resolve --source=grok --cwd=. --ref=latest
 bun src/store/cli.ts handoff --source=grok --cwd=. --ref=latest
 bun src/store/cli.ts handoff --source=kimi --id=<id> --format=md --out=handoff.md
 bun src/store/cli.ts handoff --source=kimi --id=<id> --text-preview=8000   # 超长时
+bun src/store/cli.ts handoff --source=kimi --id=<id> --text-preview=0 --max-user-turns=20 --max-files=100  # 详细版
+bun src/store/cli.ts detail --source=kimi --id=<id> --msg=<msgId>          # 按 msg id 单条展开 (逗号批量, 支持前缀)
+bun src/store/cli.ts detail --source=kimi --id=<id> --from=N --to=M --no-reasoning   # 整轮展开某 turn
 bun src/store/cli.ts detail --source=kimi --id=<id> --no-reasoning --max-output-chars=8000
 ```
 
@@ -225,7 +230,7 @@ bun src/store/cli.ts set-title --source=opencode --id=ses_xxx --title="..." --wr
 - `prompts` 默认每条截断 300 字符（`--truncate-chars=` 可调，`0` = 全量原文）；标题生成用途够用，逐字核对时才关
 - 一次最多改约 5 条。标题短、可检索，不要整段 prompt。
 
-标志速查：`--cwd=` · `--ref=` · `--untitled` · `--title=` · `--clear` · `--write-source` · `--prompt-count=` · `--prompt-chars=` · `--include-empty` · `--truncate-chars=` · `--text-preview=` · `--io` · `--reasoning` · `--tools-only` · `--no-reasoning` · `--max-output-chars=` · `--from=`/`--to=` · `--tool=` · `--status=` · `--jsonl` · `--format=` · `--out=` · `--with-children` · `--raw` · `--verbose`  
+标志速查：`--cwd=` · `--ref=` · `--untitled` · `--title=` · `--clear` · `--write-source` · `--prompt-count=` · `--prompt-chars=` · `--include-empty` · `--truncate-chars=` · `--text-preview=` · `--max-files=` · `--max-work-items=` · `--max-user-turns=` · `--msg=` · `--io` · `--reasoning` · `--tools-only` · `--no-reasoning` · `--max-output-chars=` · `--from=`/`--to=` · `--tool=` · `--status=` · `--jsonl` · `--format=` · `--out=` · `--with-children` · `--raw` · `--verbose`  
 完整说明 → [references/cli.md](./references/cli.md)
 
 ## 库 API 摘要

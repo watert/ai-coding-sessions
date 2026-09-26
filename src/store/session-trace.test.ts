@@ -227,6 +227,24 @@ describe('shapeDetailMessages', () => {
     expect(tools.length).toBeGreaterThan(0);
     expect(tools.every((p: any) => p.state?.metadata?.errorSeverity === 'soft')).toBe(true);
   });
+
+  test('msgIds 按 id 精确/前缀筛选, 优先于 from/to', () => {
+    const byId = shapeDetailMessages(sampleMessages, { msgIds: ['u2'] });
+    expect(byId.map((m) => m.info.id)).toEqual(['u2']);
+    // 前缀 + 多条
+    const multi = shapeDetailMessages(sampleMessages, { msgIds: ['u1', 'a3'], from: 3, to: 4 });
+    expect(multi.map((m) => m.info.id).sort()).toEqual(['a3', 'u1']);
+    // 未命中 → 空
+    expect(shapeDetailMessages(sampleMessages, { msgIds: ['nope'] })).toEqual([]);
+  });
+
+  test('summarizeTraceTurns 带 i_start/i_end 区间 (可喂 detail --from/--to)', () => {
+    const turns = summarizeTraceTurns(buildTraceSteps(sampleMessages));
+    expect(turns[0].i_start).toBe(0);
+    expect(turns[0].i_end).toBe(3);
+    expect(turns[1].i_start).toBe(3);
+    expect(turns[1].i_end).toBe(5);
+  });
 });
 
 describe('buildTraceSteps edge cases (P0 tests)', () => {

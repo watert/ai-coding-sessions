@@ -120,6 +120,7 @@ export {
   toDayKey,
   // P0 handoff / resolve
   buildHandoff,
+  buildHandoffNextCommands,
   formatHandoffMarkdown,
   resolveSessionRef,
   filterSessionsByCwd,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { buildHandoff, formatHandoffMarkdown } from './session-handoff';
+import { buildHandoff, buildHandoffNextCommands, formatHandoffMarkdown } from './session-handoff';
 import {
   filterSessionsByCwd,
   matchesCwd,
@@ -266,5 +266,106 @@ describe('buildHandoff', () => {
     );
     expect(h!.goal).toContain('【用户尾】');
     expect(h!.goal!.endsWith('…')).toBe(false);
+  });
+
+  test('textPreview 0 = 不截断', () => {
+    const longUser = '请评估'.padEnd(600, '乙') + '【用户尾】';
+    const h = buildHandoff(
+      {
+        info: sess({
+          id: 's-unlim',
+          source: 'kimi' as any,
+          title: 'unlim',
+          session_status: 'done',
+        }),
+        messages: [
+          {
+            info: { id: 'u1', role: 'user', time: { created: 1 } },
+            parts: [{ type: 'text', text: longUser }],
+          },
+        ],
+      },
+      { textPreview: 0 },
+    );
+    expect(h!.goal).toContain('【用户尾】');
+    expect(h!.goal!.endsWith('…')).toBe(false);
+    expect(h!.goal!.length).toBeGreaterThan(600);
+  });
+
+  test('maxUserTurns 覆盖 work_done 收录的 user turns 数 (默认 3)', () => {
+    const info = sess({ id: 's-turns', source: 'kimi' as any, title: 'turns', session_status: 'done' });
+    const messages = Array.from({ length: 5 }, (_, i) => ({
+      info: { id: `u${i}`, role: 'user', time: { created: i + 1 } },
+      parts: [{ type: 'text', text: `需求${i + 1}号` }],
+    }));
+    const def = buildHandoff({ info, messages });
+    expect(def!.work_done.some((w) => w.includes('需求1号'))).toBe(false);
+    const full = buildHandoff({ info, messages }, { maxUserTurns: 5 });
+    expect(full!.work_done.some((w) => w.includes('需求1号'))).toBe(true);
+  });
+
+  test('turns 携带 user_id 与 i_start/i_end 供选择性展开', () => {
+    const h = buildHandoff({
+      info: sess({ id: 's-nav', source: 'kimi' as any, title: 'nav', session_status: 'done' }),
+      messages: [
+        {
+          info: { id: 'u1', role: 'user', time: { created: 1 } },
+          parts: [{ type: 'text', text: 'first' }],
+        },
+        {
+          info: { id: 'a1', role: 'assistant', parentID: 'u1', time: { created: 2, completed: 3 } },
+          parts: [{ type: 'text', text: 'ok' }],
+        },
+        {
+          info: { id: 'u2', role: 'user', time: { created: 4 } },
+          parts: [{ type: 'text', text: 'second' }],
+        },
+      ],
+    });
+    expect(h!.turns[0].user_id).toBe('u1');
+    expect(h!.turns[0].i_start).toBe(0);
+    expect(h!.turns[0].i_end).toBe(2);
+    expect(h!.turns[1].user_id).toBe('u2');
+    expect(h!.turns[1].i_start).toBe(2);
+    expect(h!.turns[1].i_end).toBe(3);
+  });
+
+  test('buildHandoffNextCommands: 截断提示重跑 + turn/msg 展开 + hard 失败排查', () => {
+    const longUser = '请评估'.padEnd(600, '乙') + '【用户尾】';
+    const h = buildHandoff({
+      info: sess({ id: 's-next', source: 'kimi' as any, title: 'next', session_status: 'done' }),
+      messages: [
+        {
+          info: { id: 'u1', role: 'user', time: { created: 1 } },
+          parts: [{ type: 'text', text: longUser }],
+        },
+        {
+          info: { id: 'a1', role: 'assistant', parentID: 'u1', time: { created: 2, completed: 3 } },
+          parts: [
+            { type: 'text', text: 'done' },
+            {
+              type: 'tool',
+              tool: 'Bash',
+              callID: 'c1',
+              state: { status: 'error', input: { command: 'false' }, error: 'exit 1' },
+            },
+          ],
+        },
+      ],
+    });
+    const cmds = buildHandoffNextCommands(h!, { cliPrefix: 'bun src/store/cli.ts' });
+    const all = cmds.map((c) => c.cmd).join('\n');
+    // goal 被 500 截断 → 提示不截断重跑
+    expect(all).toContain('handoff --source=kimi --id=s-next --text-preview=0');
+    // 单条展开最后 user 请求
+    expect(all).toContain('detail --source=kimi --id=s-next --msg=u1');
+    // 整轮展开最近 turn (msg 0..1)
+    expect(all).toContain('detail --source=kimi --id=s-next --from=0 --to=2');
+    // hard 失败 → tool-errors
+    expect(all).toContain('tool-errors --source=kimi --id=s-next --status=hard');
+    // md 带 Next commands 节
+    const md = formatHandoffMarkdown(h!, cmds);
+    expect(md).toContain('## Next commands');
+    expect(md).toContain('--text-preview=0');
   });
 });
