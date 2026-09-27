@@ -175,6 +175,7 @@ bun src/store/cli.ts stats --days=14 --model=deepseek --by=model,day   # --model
 bun src/store/cli.ts sync --days=7 --source=all --reconcile
 bun src/store/cli.ts tool-calls --build --days=90  # 物化 tool calls（cache-first 导出 / grep）
 bun src/store/cli.ts skill-reads --build --days=90 # 物化 skill 读取（Skill tool + skills/ 文件读取）
+bun src/store/cli.ts texts --build --days=90       # 物化会话正文（assistant 可见 text part, 语料导出）
 bun src/store/cli.ts perf                          # 性能检查：list(×2)/detail/extract 采样 + 阈值警告
 bun src/store/cli.ts help
 ```
@@ -195,6 +196,7 @@ bun src/store/cli.ts help
 | `sync` | 写缓存 | `--full` / `--reconcile`；对本次 upsert 的 session 自动顺手物化 `skill_reads`（`skillReads: false` 关闭） |
 | `tool-calls` | 缓存（build）/ live | 跨 session tool call jsonl 导出；每行带 `model`（主导模型）/ `day` / `msg_idx`（同 idx = 一个 assistant message 内的并行调用）；`--build` 增量物化，`--tool=`/`--status=` 过滤 |
 | `skill-reads` | 缓存（build）/ live | skill 使用轨迹：Skill tool 调用 + `skills/<name>/` 下文件读取；`--skill=NAME`（支持 `%` 模糊），sqlite 中 session 级 JSON 行 |
+| `texts` | 缓存（build）/ live | 会话正文导出：只取 assistant 可见 text part（无 reasoning/tool）；`--per=part\|session`、`--max-chars=`、`--include-user`、`--with-prompts` |
 | `perf` | live | 性能检查：各 source list(×2)/detail/extract 采样 + 阈值警告——见[性能检查](#性能检查performance-check) |
 | `refs` | live refs | 不 convert / 不写库 |
 | `schema` | 缓存 | 缓存表结构 + 列口径（`--table=` 单表）；裸查 sqlite 前的第一站 |

@@ -97,6 +97,16 @@ import {
   replaceSkillReads,
   type SkillReadEvent,
 } from './session-skill-reads';
+import {
+  extractTextParts,
+  flattenTextParts,
+  getSessionTexts,
+  getTextsBuiltAt,
+  replaceTexts,
+  shapeTextParts,
+  textsCoverage,
+  type TextPartEvent,
+} from './session-texts';
 import { countStats } from './upsert';
 import { loadMeta } from './meta';
 import { resolveStorePaths } from './paths';
@@ -129,6 +139,7 @@ const COMMANDS = [
   'scan',
   'tool-calls',
   'skill-reads',
+  'texts',
   'perf',
   'sync',
   'refs',
@@ -220,6 +231,14 @@ interface CliArgs {
   build: boolean;
   /** skill-reads: skill 名过滤 (= / 前缀模糊 %) */
   skill?: string;
+  /** texts: 导出粒度 part(默认, 一行一 part) | session(一行一 session, 正文拼接) */
+  per?: string;
+  /** texts: 单 part 字符上限 (0 = 不截断) */
+  maxChars?: number;
+  /** texts: 收录 user role 的 text part (默认只 assistant) */
+  includeUser: boolean;
+  /** texts: --per=session 时附带 user prompts */
+  withPrompts: boolean;
   /** perf: detail 扫描窗口全部 session (找最慢任务, 默认只采样) */
   all: boolean;
   /** stats: --model= 子串匹配 modelKey (大小写不敏感) */
@@ -266,6 +285,8 @@ function parseArgs(argv: string[]): CliArgs {
     regex: false,
     build: false,
     all: false,
+    includeUser: false,
+    withPrompts: false,
     verbose: false,
   };
 
@@ -356,6 +377,10 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (a.startsWith('--max-steps=')) out.maxSteps = Number(a.slice('--max-steps='.length));
     else if (a.startsWith('--tool=')) out.tool = a.slice('--tool='.length);
     else if (a.startsWith('--skill=')) out.skill = a.slice('--skill='.length);
+    else if (a === '--include-user') out.includeUser = true;
+    else if (a === '--with-prompts') out.withPrompts = true;
+    else if (a.startsWith('--per=')) out.per = a.slice('--per='.length);
+    else if (a.startsWith('--max-chars=')) out.maxChars = Number(a.slice('--max-chars='.length));
     else if (a.startsWith('--status=')) out.status = a.slice('--status='.length);
     else if (a.startsWith('--out=') || a.startsWith('--output=')) {
       out.out = a.includes('--output=')
@@ -407,6 +432,7 @@ Commands:
   scan         跨 session prompt 检索 (缓存 prompts 表, cache-first)
   tool-calls   跨 session tool call 导出 jsonl (--build 物化 / --live 直读)
   skill-reads  skill 读取抽取 (Skill tool + SKILL.md 等 skills/ 文件; --build 物化 / --live 直读)
+  texts        会话正文导出 (assistant 可见 text parts; --build 物化 / --per=part|session / --live 直读)
   perf         性能检查: 各 source list(×2)/detail/extract 分阶段采样 + 阈值警告
   sync         Incremental sync → SQLite
   refs         listRefs only
@@ -465,6 +491,14 @@ Skill reads (skill 使用轨迹: Skill tool 调用 + read 类工具读 skills/<n
   skill-reads --days=30 --skill='ai-%' --format=json   # 前缀模糊 + JSON 包装
   skill-reads --days=30 --live --out=/tmp/x.jsonl      # 第三步: 跳过物化表 live 直读 (兜底)
 
+Session texts (会话正文语料: assistant 可见 text parts, 排除 reasoning/tool; 三阶段同 skill-reads):
+  texts --build --days=90                           # 第一步: 物化 (增量, 已 built 且未过期 session 跳过)
+  texts --days=90 --per=part --out=texts.jsonl      # 第二步: 导出 (一行一 part, 自含 session 归因)
+  texts --days=90 --per=session --with-prompts --out=corpus.jsonl  # 一行一 session: title/date/正文/可选 prompts
+  texts --days=7 --live --per=session               # 第三步: 跳过物化表 live 直读
+  texts --days=30 --max-chars=20000 --include-user  # 单 part 截断 + 附带 user 侧文本
+  # 口径: 默认只取 assistant 的 text part; reasoning/thinking/tool I/O/snapshot 一律不收
+
 Perf check (变更 sources/store 后的性能回归; 详见 README「Performance check」):
   perf                                                 # 全 source: list×2 + detail/extract 采样
   perf --days=30 --limit=8                             # 30 天窗口, 每 source 采样 8 个
@@ -515,8 +549,12 @@ Options:
   --io                trace/tool-errors: include tool I/O previews
   --grep=PATTERN      scan: 匹配 pattern (默认大小写不敏感 substring)
   --regex             scan: pattern 按 RegExp (忽略大小写)
-  --build             tool-calls/skill-reads: live 提取并物化 (增量; 需配合 --days)
-  --force-rebuild     skill-reads --build: 强制重提 (绕过 built_at 短路, 修识别漏接)
+  --build             tool-calls/skill-reads/texts: live 提取并物化 (增量; 需配合 --days)
+  --force-rebuild     * --build: 强制重提 (绕过 built_at 短路, 修识别漏接)
+  --per=part|session  texts: 导出粒度 (默认 part 一行一 text part; session 一行一 session 正文拼接)
+  --max-chars=N       texts: 单 part 字符上限 (head/tail 各半; 0 = 不截断)
+  --include-user      texts: 收录 user role 的 text part (默认只 assistant)
+  --with-prompts      texts --per=session: 附带 user prompts (缓存 prompts 表)
   --tool=NAME --status=STATUS  tool-calls/filter tools (error|soft|hard|completed)
   --skill=NAME        skill-reads: skill 名过滤 (= / 前缀模糊 %)
   --reasoning         trace: include reasoning_preview
@@ -1307,6 +1345,194 @@ async function cmdSkillReads(args: CliArgs) {
 }
 
 /**
+ * texts: 会话正文导出（session 级物化, texts JSON 列）
+ * 口径: 会话正文 = assistant 可见 text part（默认; --include-user 附 user 侧）,
+ *       reasoning/thinking/tool I/O/snapshot 一律不收 —— tool 量级是 text 的十倍以上, 是纯噪音。
+ * 三阶段: --build 物化（增量; --force-rebuild 强制重提）→ cache-first 导出 → --live 直读。
+ * 边界: detail === null（transient / 找不到）→ skip 本次 replace, 下次增量重试;
+ *       detail 有值但 messages 空（源侧确实无可读消息）→ 仍 replace 并记 empty, 避免每轮重拉。
+ */
+
+/** --build 阶段核心循环（单独 export 便于单元测试） */
+export async function runTextsBuild(
+  sessions: UnifiedSessionInfo[],
+  opts: { full?: boolean; includeUser?: boolean; maxCharsPerPart?: number } = {},
+): Promise<{ built: number; skipped: number; empty: number; total_parts: number; chars: number }> {
+  let built = 0;
+  let skipped = 0;
+  let empty = 0;
+  let totalParts = 0;
+  let chars = 0;
+  for (const s of sessions) {
+    if (!isSourceId(String(s.source))) continue;
+    const source = s.source as SourceId;
+    const lastActiveMs = s.last_active_at_iso ? Date.parse(s.last_active_at_iso) : 0;
+    const builtAt = getTextsBuiltAt(source, s.id);
+    if (!opts.full && builtAt != null && lastActiveMs <= builtAt) {
+      skipped += 1;
+      continue;
+    }
+    const detail = await getSessionDetail({ sessionId: s.id, source });
+    if (detail == null) {
+      // transient 失败 / 找不到: 不调 replace, 让下次增量重试 (与 skill-reads 同语义)
+      skipped += 1;
+      continue;
+    }
+    const messages = Array.isArray(detail.messages) ? detail.messages : [];
+    const events = extractTextParts(messages, {
+      includeUser: opts.includeUser,
+      maxCharsPerPart: opts.maxCharsPerPart,
+    });
+    if (events.length === 0) empty += 1;
+    totalParts += replaceTexts(source, s.id, events);
+    for (const e of events) chars += e.text.length;
+    built += 1;
+  }
+  return { built, skipped, empty, total_parts: totalParts, chars };
+}
+
+async function cmdTexts(args: CliArgs) {
+  if (!args.startDate && !args.endDate && args.days == null) args.days = 7;
+  const { startDate, endDate } = resolveWindow(args);
+
+  await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
+  const { sessions } = queryCached({
+    source: args.source,
+    startDate,
+    endDate,
+    rootsOnly: args.rootsOnly || undefined,
+    cwd: args.cwd,
+  });
+
+  // ---- build: live 提取 → 物化 (session 级增量, last_active 晚于 built_at 才重提) ----
+  if (args.build) {
+    await initAiCodingStats();
+    // 批量扫描前 warm list 缓存 (长 TTL), 避免 TTL 过期重扫尖刺混入 detail 计时
+    await warmSourceListCache(args.source);
+    try {
+      const buildResult = await runTextsBuild(sessions, {
+        full: args.full,
+        includeUser: args.includeUser,
+        maxCharsPerPart: args.maxChars,
+      });
+      printJson(
+        {
+          ok: true,
+          build: {
+            sessions: sessions.length,
+            ...buildResult,
+            force_rebuild: args.full,
+            coverage: textsCoverage(args.source),
+          },
+        },
+        args.pretty,
+      );
+    } finally {
+      closeAiCodingStats();
+      closeStoreDb();
+    }
+    return;
+  }
+
+  // ---- 导出 (默认 cache-first; --live 跳过物化表) ----
+  const perSession = args.per === 'session';
+  const shape = (events: TextPartEvent[]) => shapeTextParts(events, args.maxChars);
+  const emitPartRow = (s: UnifiedSessionInfo, e: TextPartEvent) =>
+    JSON.stringify({
+      source: s.source,
+      session_id: s.id,
+      session_title: s.title ?? null,
+      directory: s.directory || null,
+      day: toolCallDay(e.created_at),
+      ...e,
+    });
+
+  const collect = async (limit: number): Promise<string> => {
+    const lines: string[] = [];
+    let count = 0;
+    const live = !!args.live;
+    if (live) await initAiCodingStats();
+    try {
+      for (const s of sessions) {
+        if (!isSourceId(String(s.source))) continue;
+        const source = s.source as SourceId;
+        let events: TextPartEvent[];
+        if (live) {
+          const detail = await getSessionDetail({ sessionId: s.id, source });
+          events = extractTextParts(detail?.messages, {
+            includeUser: args.includeUser,
+            maxCharsPerPart: args.maxChars,
+          });
+        } else {
+          const rec = getSessionTexts(source, s.id);
+          if (!rec) continue;
+          events = rec.texts;
+        }
+        events = shape(events);
+
+        if (perSession) {
+          const text = flattenTextParts(events);
+          if (!text.trim()) continue;
+          lines.push(
+            JSON.stringify({
+              source: s.source,
+              session_id: s.id,
+              session_title: s.title ?? null,
+              directory: s.directory || null,
+              date: s.last_active_at_iso ? s.last_active_at_iso.slice(0, 10) : null,
+              last_active_at: s.last_active_at_iso ?? null,
+              part_count: events.length,
+              chars: text.length,
+              ...(args.withPrompts ? { prompts: getSessionPrompts(source, s.id) } : {}),
+              text,
+            }),
+          );
+          count += 1;
+          if (count >= limit) return lines.join('\n');
+          continue;
+        }
+
+        for (const e of events) {
+          lines.push(emitPartRow(s, e));
+          count += 1;
+          if (count >= limit) return lines.join('\n');
+        }
+      }
+    } finally {
+      if (live) closeAiCodingStats();
+    }
+    return lines.join('\n');
+  };
+
+  try {
+    const limit = args.limit ?? 5000;
+    const per = perSession ? 'session' : 'part';
+    if (args.format === 'json') {
+      const body = await collect(limit);
+      const all = body.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      printJson(
+        { ok: true, count: all.length, truncated: all.length >= limit, per, records: all, live: !!args.live },
+        args.pretty,
+      );
+      return;
+    }
+    const body = await collect(limit);
+    if (args.out) {
+      writeFileSync(args.out, body ? `${body}\n` : '', 'utf8');
+      printJson(
+        { ok: true, out: args.out, bytes: Buffer.byteLength(body, 'utf8'), lines: body ? body.split('\n').length : 0, per, live: !!args.live },
+        args.pretty,
+      );
+      return;
+    }
+    if (body) process.stdout.write(`${body}\n`);
+    else console.error(`[cli] session_texts ${args.live ? '--live 直读' : '表为空或窗口无命中'}; 先 texts --build 物化, 或加 --live 兜底`);
+  } finally {
+    closeStoreDb();
+  }
+}
+
+/**
  * perf: 性能检查（sources list / detail / skill-read extract 分阶段采样）。
  * 设计动机: list 无缓存时 detail 逐 session 调用会 O(N²) 放大 (list 每次全量扫描)。
  * - list_ms / list2_ms: live list 两次, list2 命中进程内缓存应显著更低
@@ -2012,6 +2238,8 @@ const TABLE_SEMANTICS: Record<string, string> = {
     '一行一 tool call(tool-calls --build 物化); msg_idx = 统一 messages 数组下标, 同一 msg_idx 多条 = 一个 assistant message 内的并行调用; created_at 为 ms epoch',
   prompts: '缓存 user prompts; origin = insert/queued/interrupt(普通轮次为 NULL)',
   skill_reads: '一行一 skill 命中(Skill tool 调用 + read 类工具命中 skills/<name>/); reads 为 JSON 列',
+  session_texts:
+    '一行一 session 的可见正文(texts --build 物化); texts 为 JSON 列 [{idx,role,text,msg_idx,turn,created_at}], 只含 text part(无 reasoning/tool), chars 为入库字符和, built_at 为物化时间(增量判据)',
 };
 
 /** 缓存表结构 + 口径速查; 只读 sqlite_master / PRAGMA, 不碰业务数据 */
@@ -2205,6 +2433,9 @@ async function main() {
       break;
     case 'skill-reads':
       await cmdSkillReads(args);
+      break;
+    case 'texts':
+      await cmdTexts(args);
       break;
     case 'perf':
       await cmdPerf(args);

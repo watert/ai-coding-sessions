@@ -97,6 +97,8 @@ function migrateIfNeeded(db: any): void {
     }
   }
 
+  // v7 → v8：session_texts 物化表（SCHEMA_SQL 先行且 IF NOT EXISTS 已覆盖，此处仅记版本）
+
   if (cur >= SCHEMA_VERSION) return;
 
   db.prepare(

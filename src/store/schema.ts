@@ -1,10 +1,11 @@
 /**
  * 缓存库 schema（M3）
  * - 无 sync_state 表：同步元信息走 meta JSON
- * - detail/messages 不缓存；prompts 完整落库；tool_calls / skill_reads 按 session 物化（tool-calls --build / skill-reads --build 按需构建）
+ * - detail/messages 不缓存；prompts 完整落库；tool_calls / skill_reads / session_texts 按 session 物化
+ *   （tool-calls --build / skill-reads --build / texts --build 按需构建）
  */
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 /** sessions / prompts / usage_by_day / schema_meta */
 export const SCHEMA_SQL = `
@@ -97,6 +98,16 @@ CREATE TABLE IF NOT EXISTS skill_reads (
   session_id TEXT NOT NULL,
   read_count INTEGER NOT NULL,
   reads JSON NOT NULL,
+  built_at INTEGER NOT NULL,
+  PRIMARY KEY (source, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS session_texts (
+  source TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  part_count INTEGER NOT NULL,
+  chars INTEGER NOT NULL,
+  texts JSON NOT NULL,
   built_at INTEGER NOT NULL,
   PRIMARY KEY (source, session_id)
 );

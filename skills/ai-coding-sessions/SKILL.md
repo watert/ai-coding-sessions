@@ -1,8 +1,8 @@
 ---
 name: ai-coding-sessions
-description: 查询、分析、导出本地 AI Coding Sessions（opencode / claude / kimi / grok / codex / zcode / workbuddy / cursor / pi / dsh / mmx）：会话列表/详情、轨迹 trace、handoff 跨 agent 续作摘要、prompts 导出、token/成本/TPS（按模型/按天聚合、模型×日交叉）、subagent 聚合、tool 失败排查、缓存 sync、弱标题/set-title 生成覆盖标题、skill 使用频次盘点 / 审计。跨 session Token 看板用 token-stats；单价/models.dev 用 ai-model-pricing。
+description: 查询、分析、导出本地 AI Coding Sessions（opencode / claude / kimi / grok / codex / zcode / workbuddy / cursor / pi / dsh / mmx）：会话列表/详情、轨迹 trace、handoff 跨 agent 续作摘要、prompts 导出、token/成本/TPS（按模型/按天聚合、模型×日交叉）、subagent 聚合、tool 失败排查、缓存 sync、弱标题/set-title 生成覆盖标题、skill 使用频次盘点 / 审计、会话正文导出（texts）。跨 session Token 看板用 token-stats；单价/models.dev 用 ai-model-pricing。
 metadata:
-  version: 1.13.0
+  version: 1.14.0
 ---
 
 # AI Coding Sessions
@@ -25,6 +25,7 @@ metadata:
 - 弱标题 / Untitled / 生成或改 session title（`set-title`）/ 批量标题审查（`title-review`）
 - 新 source 适配或字段不对
 - **技能使用频次盘点 / 审计 / skill 命中统计 / 哪个 session 触发了某 skill**（`skill-reads`；详见「审计 / 盘点」段）
+- **会话正文语料 / 会话内容进检索索引 / 从对话里翻结论**（`texts`；只取 assistant 可见 text part，排除 reasoning/tool；详见「会话正文语料」段）
 - 未实现 agent 本地目录 / 本机有哪些 CLI 落盘数据（check 脚本, **不实现解析**）
 
 ## 数据流
@@ -100,6 +101,38 @@ bun packages/ai-coding-sessions/src/store/cli.ts skill-reads --days=30 --format=
 bun packages/ai-coding-sessions/src/store/cli.ts list --source=kimi --days=1 --limit=1 --verbose
 ```
 
+## 会话正文语料（texts）
+
+**口径**：会话正文 = **assistant 可见 text part**（默认；`--include-user` 附 user 侧），`reasoning` / `thinking` / tool I/O / snapshot **一律不收** —— tool 输出量级是正文的十倍以上，是纯噪音。session 级物化为一行 `texts` JSON 列（`session_texts` 表）。
+
+**为什么不是 `prompts` 当语料**（roots 窗口实测）：77% 的 user prompt ≤100 字符（"继续"类短指令，脱离 dir/rule/skills 上下文无主语），而 top 1% 的条数占了 58.9% 的字符量（少量大粘贴）；当检索语料既不自足又易被污染。正文侧约 2.5K 字符/session，量级与 posts/知乎同级且语义自足。
+
+**三阶段语义**：`--build`（物化，**不写文件**）→ 默认 cache-first 导出 → `--live`（跳过物化表直读）。
+
+```bash
+# 第一步：物化（增量；已 built 且 last_active 未超过 built_at 的 session 跳过）
+bun packages/ai-coding-sessions/src/store/cli.ts texts --build --days=90
+
+# 第二步：导出（默认 --per=part；一行一 part，每行自含 session 归因）
+bun packages/ai-coding-sessions/src/store/cli.ts texts --days=90 --out=/tmp/texts.jsonl
+
+# 一行一 session（正文拼接 + title/date；--with-prompts 附带 user prompts）→ 语料消费（如 content-search）用这个
+bun packages/ai-coding-sessions/src/store/cli.ts texts --days=90 --per=session --with-prompts --out=/tmp/corpus.jsonl
+
+# 兜底：跳过物化表 live 直读（排查"某 session 为什么没物化到"）
+bun packages/ai-coding-sessions/src/store/cli.ts texts --days=7 --live --per=session
+
+# 单 part 截断 20K 字符（head/tail 各半）+ 附带 user 侧文本
+bun packages/ai-coding-sessions/src/store/cli.ts texts --days=30 --max-chars=20000 --include-user
+```
+
+- `--per=part|session`：导出粒度（默认 `part` 一行一 text part；`session` 一行一 session，`text` 字段为正文拼接、附 `date` / `part_count` / `chars`）
+- `--max-chars=N`：单 part 字符上限（head/tail 各半 + `…`；0 = 不截断）；导出侧对已物化 parts **幂等重截**，cache-first 与 `--live` 口径一致
+- `--include-user`：收录 user role 的 text part（默认只 assistant）
+- `--with-prompts`：`--per=session` 时附 `prompts[]`（缓存 prompts 表）
+- `--build` 回报 `{built, skipped, empty, total_parts, chars, coverage}`：`empty` = detail 拿到了但确无 text part（仍写 `built_at`，避免每轮重拉）；detail 拉取失败则计入 `skipped` 且不写。`--full` / `--force-rebuild` 绕过 `built_at` 短路
+- 与 `skill-reads` / `tool-calls` 同构：live → 物化（增量）→ cache-first 导出，`--build --out=` 合写不落盘（分两步）
+
 ## 数据模型要点
 
 - 列表：`id`, `title`, `source`, `parent_id`, `spawn_group_id`, `total_*`, `avg_tps`, `avg_latency_ms`, `session_status`, `usage_by_model`, `usage_by_day`, `editDiffs`, `usage_source`, `usage_is_incomplete`, `cost_is_partial`, `insert_count`, `queued_count`, `interrupt_count` …
@@ -137,6 +170,7 @@ bun packages/ai-coding-sessions/src/store/cli.ts <cmd> …
 | `scan` | **跨 session prompt 检索**（缓存 prompts 表, cache-first; `--grep=` · `--regex` · `--days=`） |
 | `tool-calls` | **跨 session tool call 导出 jsonl**（每行自含归因: `model` 主导模型 / `day` / `msg_idx` 统一 messages 下标——同 idx 多条 = 一个 msg 内的并行调用; `--build` 物化并回报 `coverage` / `--live` 直读 / `--tool=` / `--out=`; 落盘后 grep/jq/python 接管分析） |
 | `skill-reads` | **skill 使用频次盘点**（`--build` 物化 / 默认 cache 导出 / `--live` 直读 / `--full` 强制重建 / `--skill=` / `--out=`; 三阶段见「审计 / 盘点」段） |
+| `texts` | **会话正文导出**（assistant 可见 text part，排除 reasoning/tool；`--build` 物化 / `--per=part\|session` / `--max-chars=` / `--include-user` / `--with-prompts` / `--live`；三阶段见「会话正文语料」段） |
 | `sync` | 增量同步（`--reconcile` · `--full`） |
 | `refs` | listRefs |
 | `schema` | 缓存表结构 + 口径速查（`--table=` 单表；裸查 sqlite 前先看） |

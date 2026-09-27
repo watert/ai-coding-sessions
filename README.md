@@ -175,6 +175,7 @@ bun src/store/cli.ts stats --days=14 --model=deepseek --by=model,day   # --model
 bun src/store/cli.ts sync --days=7 --source=all --reconcile
 bun src/store/cli.ts tool-calls --build --days=90  # materialize tool calls (cache-first export / grep)
 bun src/store/cli.ts skill-reads --build --days=90 # materialize skill reads (Skill tool + skills/ file reads)
+bun src/store/cli.ts texts --build --days=90       # materialize assistant-visible text parts (session corpus)
 bun src/store/cli.ts perf                          # perf check: list(×2)/detail/extract sampling + thresholds
 bun src/store/cli.ts help
 ```
@@ -195,6 +196,7 @@ bun src/store/cli.ts help
 | `sync` | write cache | `--full` / `--reconcile`; auto-backfills `skill_reads` for upserted sessions (`skillReads: false` to opt out) |
 | `tool-calls` | cache (build) / live | cross-session tool-call jsonl export; each row carries `model` (dominant) / `day` / `msg_idx` (same idx = parallel calls in one assistant message); `--build` materializes (incremental), `--tool=`/`--status=` filters |
 | `skill-reads` | cache (build) / live | skill usage trail: Skill tool calls + reads under `skills/<name>/`; `--skill=NAME` (`%` fuzzy), session-level JSON rows in sqlite |
+| `texts` | cache (build) / live | session corpus export: assistant-visible text parts only (no reasoning/tool); `--per=part\|session`, `--max-chars=`, `--include-user`, `--with-prompts` |
 | `perf` | live | perf check: per-source list(×2)/detail/extract sampling with threshold warnings — see [Performance check](#performance-check) |
 | `refs` | live refs | no convert/write |
 | `schema` | cache | cache table structure + column semantics (`--table=` single table); first stop before raw sqlite |
