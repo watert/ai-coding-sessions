@@ -101,7 +101,7 @@ interface V2MessageData {
   description?: string;
 }
 
-interface V2MessageRow {
+export interface V2MessageRow {
   id: string;
   session_id: string;
   type: string;
@@ -440,7 +440,7 @@ export function normalizeV2Message(
   return { info, parts };
 }
 
-/** 批量归一化：解析行 + 收集 idle outcome */
+/** 批量归一化：解析行 + 收集 idle outcome（idle 后出现新消息 = 新一轮已开始，旧 idle 作废） */
 export function normalizeV2Messages(rows: V2MessageRow[]): {
   messages: OpenCodeMessage[];
   idleOutcome?: string;
@@ -449,7 +449,10 @@ export function normalizeV2Messages(rows: V2MessageRow[]): {
   const messages: OpenCodeMessage[] = [];
   for (const row of rows) {
     const m = normalizeV2Message(row, idle);
-    if (m) messages.push(m);
+    if (m) {
+      messages.push(m);
+      idle.value = undefined;
+    }
   }
   return { messages, idleOutcome: idle.value };
 }

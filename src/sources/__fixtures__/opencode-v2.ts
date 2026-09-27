@@ -79,6 +79,8 @@ export type LSession = {
   updated: number;
   /** v2 独有的轮次结束信号 */
   idleOutcome?: 'succeeded' | 'failed' | 'interrupted';
+  /** v2 time_idle（缺省 = updated）；真机 idle 不动 time_updated，subagent 会话甚至全程冻结 */
+  idleAt?: number;
   messages: LMessage[];
 };
 
@@ -307,6 +309,23 @@ export const V2_ONLY_SESSIONS: LSession[] = [
     idleOutcome: 'succeeded',
     messages: [
       { role: 'user', created: T.comp + H, text: 'no reply yet' },
+    ],
+  },
+  {
+    // 真机回归：subagent 会话 time_updated 冻结在 spawn 值，跑完只写 time_idle
+    id: 'ses_ocfix_v2_idle_late',
+    title: 'Fixture V2 Idle Late Session',
+    created: T.comp + 2 * H,
+    updated: T.comp + 2 * H + 1000,
+    idleOutcome: 'succeeded',
+    idleAt: T.comp + 2 * H + 30 * 60_000,
+    messages: [
+      { role: 'user', created: T.comp + 2 * H, text: 'subagent task' },
+      {
+        role: 'assistant', created: T.comp + 2 * H + 500, completed: T.comp + 2 * H + 1000, model: MODEL, finish: 'stop', cost: 0,
+        tokens: { input: 100, output: 10, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        parts: [{ kind: 'text', text: 'done' }],
+      },
     ],
   },
 ];
@@ -539,7 +558,7 @@ function createV2Db(root: string, sessions: LSession[]): string {
       session.id, FIX_PROJECT.id, session.parentId ?? null, `${session.id}-slug`, FIX_DIR, FIX_DIR,
       session.title, agg.cost, agg.input, agg.output, agg.reasoning, agg.cacheRead, agg.cacheWrite,
       session.created, session.updated,
-      session.idleOutcome ? session.updated : null, session.idleOutcome ?? null,
+      session.idleOutcome ? (session.idleAt ?? session.updated) : null, session.idleOutcome ?? null,
     );
 
     let seq = 0;
@@ -571,8 +590,9 @@ function createV2Db(root: string, sessions: LSession[]): string {
         JSON.stringify(v2AssistantData(msg, session.id)));
     }
     if (session.idleOutcome) {
-      insertMsg.run(`msg_idle_${i}`, session.id, 'idle', seq++, session.updated, session.updated,
-        JSON.stringify({ time: { created: session.updated }, outcome: session.idleOutcome }));
+      const idleAt = session.idleAt ?? session.updated;
+      insertMsg.run(`msg_idle_${i}`, session.id, 'idle', seq++, idleAt, idleAt,
+        JSON.stringify({ time: { created: idleAt }, outcome: session.idleOutcome }));
     }
   });
 

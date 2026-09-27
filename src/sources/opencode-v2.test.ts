@@ -24,6 +24,7 @@ import {
   createOpencodeV2SharedFixture,
   createOpencodeV2Fixture,
   SHARED_SESSION_IDS,
+  V2_ONLY_SESSIONS,
   BASIC_SESSION_ID,
   MULTI_SESSION_ID,
   EDIT_SESSION_ID,
@@ -35,6 +36,7 @@ import {
   type OcFixture,
 } from './__fixtures__/opencode-v2';
 import { listRefs } from '../store/list-refs';
+import { normalizeV2Messages, determineV2SessionStatus, type V2MessageRow } from './opencode-v2';
 
 /** 对拍用字段（两版本应当逐值相同） */
 const SCALAR_FIELDS = [
@@ -327,5 +329,43 @@ describe('OpenCode v2 (session_v2 / session_message)', () => {
     // dirty_mark 必须是真实 time_updated（否则脏检测恒不触发）
     expect(b.every((r) => Number(r.dirty_mark) > 0)).toBe(true);
     expect(b.every((r) => r.source === 'opencode')).toBe(true);
+  });
+
+  it('listRefs 脏标记含 time_idle 与消息流（守护「v2 会话跑完/进行中状态永不进缓存」回归）', async () => {
+    // 真机：subagent 的 session_v2.time_updated 全程冻结在 spawn 值，跑完只写 time_idle；
+    // 主会话 time_updated 也落后于消息流 —— 脏标记必须取 max(time_updated, time_idle, msg_time)
+    await useDb(v2WithIdle.dbPath);
+    const refs = await listRefs({ source: 'opencode' });
+    const late = refs.find((r) => r.session_id === 'ses_ocfix_v2_idle_late')!;
+    const spec = V2_ONLY_SESSIONS.find((s) => s.id === 'ses_ocfix_v2_idle_late')!;
+    expect(late, 'v2 fixture 缺 ses_ocfix_v2_idle_late').toBeTruthy();
+    expect(late.dirty_mark).toBe(String(spec.idleAt));
+    expect(late.time_updated).toBe(spec.idleAt);
+    // 普通 idle 会话：time_idle == time_updated，脏标记不退化
+    const idle = refs.find((r) => r.session_id === 'ses_ocfix_v2_idle')!;
+    expect(Number(idle.dirty_mark)).toBeGreaterThan(0);
+  });
+
+  it('idle 后出现新消息 → 旧 idle outcome 作废（守护「新一轮进行中被误判 done」回归）', () => {
+    const mkRow = (id: string, type: string, seq: number, ts: number, data: unknown): V2MessageRow => ({
+      id, session_id: 'ses_x', type, seq, time_created: ts, time_updated: ts, data: JSON.stringify(data),
+    });
+    const rows = [
+      mkRow('m1', 'user', 1, 1000, { time: { created: 1000 }, text: 'turn1', files: [], agents: [] }),
+      mkRow('m2', 'assistant', 2, 2000, {
+        time: { created: 2000, completed: 2500 }, finish: 'stop',
+        model: { providerID: 'p', modelID: 'm' }, tokens: { input: 1, output: 1 },
+        content: [{ type: 'text', text: 'ok' }],
+      }),
+      mkRow('m3', 'idle', 3, 3000, { time: { created: 3000 }, outcome: 'succeeded' }),
+      mkRow('m4', 'user', 4, 4000, { time: { created: 4000 }, text: 'turn2', files: [], agents: [] }),
+    ];
+    const { messages, idleOutcome } = normalizeV2Messages(rows);
+    expect(idleOutcome).toBeUndefined();
+    expect(determineV2SessionStatus(messages, idleOutcome)).toBe('in-progress');
+    // 对照：idle 收尾（无后续消息）→ outcome 生效
+    const done = normalizeV2Messages(rows.slice(0, 3));
+    expect(done.idleOutcome).toBe('succeeded');
+    expect(determineV2SessionStatus(done.messages, done.idleOutcome)).toBe('done');
   });
 });

@@ -54,7 +54,7 @@ const SEMANTICS: Partial<Record<SourceId, string>> = {
   workbuddy: 'sqlite ts + parent jsonl mtime:size + subagents/ fingerprint (Agent children)',
   claude: 'history.jsonl timestamp is list time, not message bounds',
   kimi: 'wire.jsonl mtime:size (+ state.json mtime floor)',
-  opencode: 'session.time_updated SQL',
+  opencode: 'v1: session.time_updated; v2: max(time_updated, time_idle, msg_time)',
   codex: 'thread updatedAt',
   cursor: 'composerHeaders lastUpdatedAt; activity prefers bubbles',
   pi: 'jsonl mtime:size (cwd-slug/*.jsonl + sidecar <stem>/<runId>/run-N/session.jsonl + forks/*.jsonl)',
@@ -266,22 +266,37 @@ function listOpencodeRefs(): SessionRef[] {
   try {
     const db = getSqliteDb('opencode');
     // v2 起写入迁到 session_v2（session 停写）；脏检测必须跟着走，否则新会话永远检测不到
-    const table = getOpencodeSchemaVersion() === 'v2' ? 'session_v2' : 'session';
+    if (getOpencodeSchemaVersion() !== 'v2') {
+      const rows = db
+        .prepare(`SELECT id, title, time_updated, time_created FROM session ORDER BY time_updated DESC`)
+        .all() as Array<{ id: string; title: string | null; time_updated: number; time_created: number }>;
+      return rows.map((r) => ({
+        source: 'opencode' as const,
+        session_id: r.id,
+        dirty_mark: String(r.time_updated || 0),
+        time_updated: r.time_updated || 0,
+        title: r.title || undefined,
+        dirty_semantics: SEMANTICS.opencode,
+      }));
+    }
+    // v2 的 time_updated 不随消息流推进（subagent 全程冻结在 spawn 值），idle(完成/打断) 只写
+    // time_idle；脏标记必须取三者最大，否则会话跑完/进行中都检测不到变化，状态永远卡在旧缓存
     const rows = db
       .prepare(
-        `SELECT id, title, time_updated, time_created FROM ${table} ORDER BY time_updated DESC`,
+        `SELECT s.id, s.title, s.time_created,
+           MAX(s.time_updated, COALESCE(s.time_idle, 0), COALESCE(m.max_msg, 0)) AS activity
+         FROM session_v2 s
+         LEFT JOIN (
+           SELECT session_id, MAX(time_created) AS max_msg FROM session_message GROUP BY session_id
+         ) m ON m.session_id = s.id
+         ORDER BY s.time_updated DESC`,
       )
-      .all() as Array<{
-      id: string;
-      title: string | null;
-      time_updated: number;
-      time_created: number;
-    }>;
+      .all() as Array<{ id: string; title: string | null; time_created: number; activity: number }>;
     return rows.map((r) => ({
       source: 'opencode' as const,
       session_id: r.id,
-      dirty_mark: String(r.time_updated || 0),
-      time_updated: r.time_updated || 0,
+      dirty_mark: String(r.activity || 0),
+      time_updated: r.activity || 0,
       title: r.title || undefined,
       dirty_semantics: SEMANTICS.opencode,
     }));
