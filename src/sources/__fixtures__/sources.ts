@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { mkFixtureDir, writeJson, writeJsonl } from './tmp';
 import { encodeClaudeProjectDir } from '../claude-code';
+import { encodeQoderProjectDir } from '../qoder-code';
 
 const T0 = Date.UTC(2026, 6, 15, 12, 0, 0);
 
@@ -775,6 +776,336 @@ export function createMmxFixture(dir?: string) {
   ]);
 
   return { root, sessionsRoot, sessDir, messagesPath, manifestPath, cwd, sessionId };
+}
+
+// ---------- Qoder (claude 式 projects jsonl + subagents；token 全 0，计费走 credits) ----------
+export const QODER_CWD = '/tmp/acs-qoder-proj';
+
+export function createQoderFixture(dir?: string) {
+  const root = dir || mkFixtureDir('acs-qoder-');
+  const projectDir = path.join(root, 'projects', encodeQoderProjectDir(QODER_CWD));
+  const sessionId = 'qoder-sess-fixture-001';
+  const jsonlPath = path.join(projectDir, `${sessionId}.jsonl`);
+  const ts = (ms: number) => new Date(ms).toISOString();
+  const t0 = T0;
+  const t1 = T0 + 1000;
+  const t2 = T0 + 2000;
+  const t3 = T0 + 3000;
+  const t4 = T0 + 4000;
+  const t5 = T0 + 5000;
+
+  const usage = (credits: number) => ({
+    input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    output_tokens: 0,
+    credits,
+    original_credits: credits,
+    billable: true,
+    request_id: 'req-fixture',
+    context_usage_ratio: 0.2,
+  });
+
+  const base = (type: string, uuid: string, parentUuid: string | null, tsMs: number) => ({
+    type,
+    uuid,
+    parentUuid,
+    timestamp: ts(tsMs),
+    cwd: QODER_CWD,
+    sessionId,
+    userType: 'external',
+    entrypoint: 'cli',
+    isSidechain: false,
+    version: '1.1.64',
+    gitBranch: 'main',
+  });
+
+  writeJsonl(jsonlPath, [
+    { type: 'workspace-directories', sessionId, directories: [QODER_CWD] },
+    { type: 'runtime-config', sessionId, model: 'dfmodel', contextWindow: 200000, timestamp: t0 },
+    {
+      ...base('user', 'q-u1', null, t0),
+      promptId: 'q-prompt-1',
+      origin: { kind: 'human' },
+      humanInput: { text: 'hello qoder fixture', mode: 'prompt' },
+      requestSetId: 'q-req-1',
+      message: { role: 'user', content: [{ type: 'text', text: 'hello qoder fixture' }] },
+    },
+    // 一条 assistant message 被拆成多条 record（同 message.id；usage 只挂在其中一条）
+    {
+      ...base('assistant', 'q-a1', 'q-u1', t1),
+      message: {
+        id: 'QMSG1',
+        role: 'assistant',
+        model: 'dfmodel',
+        stop_reason: null,
+        stop_sequence: null,
+        content: [{ type: 'thinking', thinking: 'read then answer', signature: '' }],
+      },
+    },
+    {
+      ...base('assistant', 'q-a2', 'q-a1', t1 + 50),
+      message: {
+        id: 'QMSG1',
+        role: 'assistant',
+        model: 'dfmodel',
+        stop_reason: 'tool_use',
+        stop_sequence: null,
+        content: [{
+          type: 'tool_use',
+          id: 'call_q1',
+          name: 'Read',
+          input: { file_path: '/tmp/acs-qoder-proj/README.md' },
+        }],
+        usage: usage(0.5),
+      },
+    },
+    {
+      ...base('user', 'q-tr1', 'q-a2', t2),
+      promptId: 'q-prompt-1',
+      toolUseResult: { type: 'text', file: { filePath: '/tmp/acs-qoder-proj/README.md' } },
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'call_q1',
+          content: 'fixture file content',
+        }],
+      },
+    },
+    {
+      ...base('assistant', 'q-a3', 'q-tr1', t3),
+      message: {
+        id: 'QMSG2',
+        role: 'assistant',
+        model: 'dfmodel',
+        stop_reason: null,
+        stop_sequence: null,
+        content: [{ type: 'thinking', thinking: 'done' }],
+      },
+    },
+    {
+      ...base('assistant', 'q-a4', 'q-a3', t3 + 50),
+      message: {
+        id: 'QMSG2',
+        role: 'assistant',
+        model: 'dfmodel',
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        content: [{ type: 'text', text: 'hi from qoder' }],
+        usage: usage(0.25),
+      },
+    },
+    { type: 'last-prompt', sessionId, lastPrompt: { text: 'hello qoder fixture' } },
+  ]);
+
+  // subagent：整文件 isSidechain=true，且首条 prompt 无 promptId（真实数据形态）
+  const agentId = 'agent-aExplore-0000000000000000';
+  const subagentsDir = path.join(projectDir, sessionId, 'subagents');
+  const subJsonlPath = path.join(subagentsDir, `${agentId}.jsonl`);
+  writeJson(path.join(subagentsDir, `${agentId}.meta.json`), {
+    agentType: 'Explore',
+    toolUseId: 'call_q1',
+    description: 'count files',
+    invocationName: 'Explore',
+    color: 'cyan',
+  });
+  writeJson(path.join(subagentsDir, 'task-fixture0000000000.json'), {
+    taskId: 'fixture0000000000',
+    sessionId,
+    agentId: 'aExplore-0000000000000000',
+    agentType: 'Explore',
+    resolvedModel: 'efficient',
+    description: 'count files',
+    invocationName: 'Explore',
+    parentToolUseId: 'call_q1',
+    status: 'completed',
+    createdAt: t4,
+    updatedAt: t5,
+  });
+  writeJsonl(subJsonlPath, [
+    {
+      type: 'user',
+      uuid: 's-u1',
+      parentUuid: null,
+      timestamp: ts(t4),
+      cwd: QODER_CWD,
+      sessionId,
+      isSidechain: true,
+      version: '1.1.64',
+      humanInput: { text: 'count files in /tmp/acs-qoder-proj', mode: 'prompt' },
+      message: { role: 'user', content: 'count files in /tmp/acs-qoder-proj' },
+    },
+    {
+      type: 'assistant',
+      uuid: 's-a1',
+      parentUuid: 's-u1',
+      timestamp: ts(t5),
+      cwd: QODER_CWD,
+      sessionId,
+      isSidechain: true,
+      version: '1.1.64',
+      message: {
+        id: 'SMSG1',
+        role: 'assistant',
+        model: 'efficient',
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        content: [{ type: 'text', text: 'there are 3 files' }],
+        usage: usage(0.1),
+      },
+    },
+  ]);
+
+  return {
+    root,
+    projectDir,
+    jsonlPath,
+    sessionId,
+    cwd: QODER_CWD,
+    subagentsDir,
+    subJsonlPath,
+    agentId,
+    virtualSessionId: `${sessionId}__${agentId}`,
+  };
+}
+
+/**
+ * Qoder 分支转录：核心是几条真实数据的坑
+ * - active-leaf.leafUuid 才是主链（按时间戳猜叶子会选到被丢弃的分支）
+ * - attachment 插在父链中间（父链不穿透就断在这里）
+ * - queued_command attachment 承载「上一轮仍在跑时发的消息」
+ * - 一条 assistant message 多个 tool_use 时，各 tool_result 是同挂在它下面的兄弟记录
+ */
+export function createQoderBranchFixture(dir?: string) {
+  const root = dir || mkFixtureDir('acs-qoder-branch-');
+  const projectDir = path.join(root, 'projects', encodeQoderProjectDir(QODER_CWD));
+  const sessionId = 'qoder-sess-branch-002';
+  const jsonlPath = path.join(projectDir, `${sessionId}.jsonl`);
+  const ts = (ms: number) => new Date(ms).toISOString();
+  const t = (n: number) => T0 + n * 1000;
+
+  const usage = (credits: number, ratio: number) => ({
+    input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    output_tokens: 0,
+    credits,
+    original_credits: credits,
+    billable: true,
+    request_id: `req-${credits}`,
+    context_usage_ratio: ratio,
+  });
+
+  const rec = (type: string, uuid: string, parentUuid: string | null, tsMs: number) => ({
+    type,
+    uuid,
+    parentUuid,
+    timestamp: ts(tsMs),
+    cwd: QODER_CWD,
+    sessionId,
+    userType: 'external',
+    entrypoint: 'cli',
+    isSidechain: false,
+    version: '1.1.64',
+    gitBranch: 'main',
+  });
+
+  const userRec = (
+    uuid: string,
+    parent: string | null,
+    tsMs: number,
+    text: string,
+    promptId: string,
+  ) => ({
+    ...rec('user', uuid, parent, tsMs),
+    promptId,
+    humanInput: { text, mode: 'prompt' },
+    requestSetId: `reqset-${uuid}`,
+    message: { role: 'user', content: [{ type: 'text', text }] },
+  });
+
+  const toolResultRec = (
+    uuid: string,
+    parent: string,
+    tsMs: number,
+    toolUseId: string,
+    output: string,
+  ) => ({
+    ...rec('user', uuid, parent, tsMs),
+    promptId: 'q-prompt-1',
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: output }] },
+  });
+
+  const assistantRec = (
+    uuid: string,
+    parent: string,
+    tsMs: number,
+    messageId: string,
+    content: any[],
+    credits?: number,
+    ratio?: number,
+  ) => ({
+    ...rec('assistant', uuid, parent, tsMs),
+    message: {
+      id: messageId,
+      role: 'assistant',
+      model: 'dfmodel',
+      stop_reason: credits != null ? 'end_turn' : 'tool_use',
+      stop_sequence: null,
+      content,
+      ...(credits != null ? { usage: usage(credits, ratio!) } : {}),
+    },
+  });
+
+  writeJsonl(jsonlPath, [
+    { type: 'workspace-directories', sessionId, directories: [QODER_CWD] },
+    { type: 'runtime-config', sessionId, model: 'dfmodel', contextWindow: 200000, timestamp: t(0) },
+    userRec('b-u1', null, t(0), 'q1 first prompt', 'q-prompt-1'),
+    // 一条 assistant message 拆成多条 record（同 message.id）
+    assistantRec('b-a1', 'b-u1', t(1), 'QMSG_B1', [{ type: 'thinking', thinking: 'read it', signature: '' }]),
+    assistantRec(
+      'b-a2', 'b-a1', t(2), 'QMSG_B1',
+      [{ type: 'tool_use', id: 'call_b1', name: 'Read', input: { file_path: '/tmp/acs-qoder-proj/README.md' } }],
+      0.5, 0.15,
+    ),
+    // attachment 插在父链中间：父链不穿透它就断在这里
+    {
+      ...rec('attachment', 'b-att1', 'b-a2', t(3)),
+      attachment: { type: 'critical_system_reminder', content: 'MCP lazy-loading is active' },
+    },
+    toolResultRec('b-tr1', 'b-att1', t(4), 'call_b1', 'fixture read output'),
+    // 同一条 assistant message 里两个并行 tool_use：只有后一个的 result 在父链上
+    assistantRec('b-a3', 'b-tr1', t(5), 'QMSG_B2', [{ type: 'tool_use', id: 'call_b2', name: 'Bash', input: { command: 'ls' } }]),
+    assistantRec(
+      'b-a4', 'b-a3', t(6), 'QMSG_B2',
+      [{ type: 'tool_use', id: 'call_b3', name: 'Grep', input: { pattern: 'x' } }],
+      0.25, 0.2,
+    ),
+    toolResultRec('b-tr2', 'b-a4', t(7), 'call_b3', 'sibling grep output'), // 兄弟分支，需补回
+    toolResultRec('b-tr3', 'b-a4', t(8), 'call_b2', 'bash output'),
+    // 被丢弃的分支（挂同一父，非 tool_result → 不该被补回，也不该进主链）
+    userRec('b-dup1', 'b-a2', t(9), 'decoy abandoned prompt', 'q-prompt-decoy'),
+    assistantRec('b-ad1', 'b-dup1', t(10), 'QMSG_D', [{ type: 'text', text: 'decoy reply' }], 0.9, 0.3),
+    // queued_command：上一轮仍在跑时发的消息，正文在 attachment.prompt
+    {
+      ...rec('attachment', 'b-q1', 'b-tr3', t(11)),
+      attachment: {
+        type: 'queued_command',
+        prompt: [{ type: 'text', text: 'q2 queued prompt' }],
+        source_uuid: 'no-record-with-this-uuid',
+        commandMode: 'prompt',
+        origin: { kind: 'bridge', sessionId },
+      },
+    },
+    assistantRec('b-a5', 'b-q1', t(12), 'QMSG_B3', [{ type: 'text', text: 'answer to queued' }], 0.25, 0.25),
+    // 先指向被丢弃分支，最后一条才指向真实叶子
+    { type: 'active-leaf', sessionId, explicit: false, leafUuid: 'b-ad1', timestamp: t(13) },
+    { type: 'active-leaf', sessionId, explicit: false, leafUuid: 'b-a5', timestamp: t(14) },
+    { type: 'last-prompt', sessionId, lastPrompt: { text: 'q2 queued prompt' } },
+  ]);
+
+  return { root, projectDir, jsonlPath, sessionId, cwd: QODER_CWD };
 }
 
 export { createOpencodeFixtureDb } from './opencode';

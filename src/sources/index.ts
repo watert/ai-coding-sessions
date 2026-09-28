@@ -51,6 +51,12 @@ import { convertDshSession, getDshSessionDetail, listDshSessionsForListing } fro
 import { getDshSessionItemsByIds } from './dsh-code';
 import { convertMmxSession, getMmxSessionDetail, listMmxSessionsForListing } from './mmx-source';
 import { getMmxSessionItemsByIds } from './mmx-code';
+import { convertQoderSession, convertQoderSubagentSession, getQoderSessionDetail } from './qoder-source';
+import {
+  listQoderCodeSessions,
+  listQoderSubagents,
+  getQoderSessionItemsByIds,
+} from './qoder-code';
 import type { SourceId } from '../store/schema';
 import type {
   UnifiedSessionInfo,
@@ -144,6 +150,7 @@ export async function listSessions(
   let piCount = 0;
   let dshCount = 0;
   let mmxCount = 0;
+  let qoderCount = 0;
 
   const dateRange = { startDate, endDate };
   /** 预筛：last_active >= start（放宽，精确重叠在 convert 后） */
@@ -371,6 +378,34 @@ export async function listSessions(
     }));
   }
 
+  if (source === 'qoder' || source === 'all') {
+    tasks.push((async () => {
+      const qoderSessions = await listQoderCodeSessions();
+      const filtered = qoderSessions.filter(s => prefilterByLastActive(s.updatedAt));
+      // 与 workbuddy 一致：展开 Agent tool 对应的 subagent 虚拟子 session
+      const qoderExpanded = await withConcurrencyLimit(
+        filtered,
+        async (s) => {
+          const results: UnifiedSessionInfo[] = [await convertQoderSession(s)];
+          for (const meta of listQoderSubagents(s)) {
+            try {
+              results.push(await convertQoderSubagentSession(s, meta));
+            } catch (e) {
+              console.warn(`[ai-coding-stats] Qoder subagent 转换失败: ${meta.virtualSessionId}`, e);
+            }
+          }
+          return results;
+        },
+        3,
+      );
+      const flatQoder = qoderExpanded.flat().filter(filterByModels).filter(filterBySessionOverlap);
+      sessions.push(...flatQoder);
+      qoderCount = flatQoder.length;
+    })().catch(e => {
+      console.warn('[ai-coding-stats] Qoder sessions 获取失败:', e);
+    }));
+  }
+
   await Promise.all(tasks);
 
   // 按时间排序 (最新的在前)
@@ -391,6 +426,7 @@ export async function listSessions(
       pi: piCount,
       dsh: dshCount,
       mmx: mmxCount,
+      qoder: qoderCount,
     },
     lastUpdatedAt: new Date(),
   };
@@ -493,6 +529,20 @@ export async function convertSessionsByIds(
       return withConcurrencyLimit(await getDshSessionItemsByIds(ids), convertDshSession, 3);
     case 'mmx':
       return withConcurrencyLimit(await getMmxSessionItemsByIds(ids), convertMmxSession, 3);
+    case 'qoder': {
+      const expanded = await withConcurrencyLimit(
+        await getQoderSessionItemsByIds(ids),
+        async (s) => {
+          const results: UnifiedSessionInfo[] = [await convertQoderSession(s)];
+          for (const meta of listQoderSubagents(s)) {
+            results.push(await convertQoderSubagentSession(s, meta));
+          }
+          return results;
+        },
+        3,
+      );
+      return expanded.flat();
+    }
     case 'workbuddy': {
       const expanded = await withConcurrencyLimit(
         pick(await listWorkbuddySessions()),
@@ -568,6 +618,8 @@ export async function getSessionDetail(
     return getDshSessionDetail(sessionId);
   } else if (source === 'mmx') {
     return getMmxSessionDetail(sessionId);
+  } else if (source === 'qoder') {
+    return getQoderSessionDetail(sessionId);
   } else {
     // OpenCode 直接透传
     const detail = getOpencodeSessionDetail(sessionId);

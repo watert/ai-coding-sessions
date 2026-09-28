@@ -9,6 +9,7 @@ import { resolveGrokSessionsRoot } from './grok-code';
 import { resolvePiSessionsRoot } from './pi-code';
 import { resolveZcodeDbPath } from './zcode-code';
 import { resolveWorkbuddyRoot } from './workbuddy-code';
+import { resolveQoderBase, encodeQoderProjectDir } from './qoder-code';
 import { resolveHomeDir, resolveDataRoot } from '../lib/home-paths';
 import { splitLines } from '../lib/jsonl-cache';
 
@@ -106,6 +107,32 @@ describe('source path resolvers (Windows-friendly)', () => {
     expect(resolvePiSessionsRoot({ PI_HOME: piHome } as any)).toBe(
       path.join(path.resolve(piHome), 'agent', 'sessions'),
     );
+  });
+
+  test('resolveQoderBase defaults to ~/.qoder and honors QODER_CONFIG_DIR', () => {
+    const home = '/tmp/acs-qoder-none';
+    expect(resolveQoderBase({ HOME: home } as any)).toBe(path.join(home, '.qoder'));
+    const root = path.join(os.tmpdir(), `qoder-cfg-${Date.now()}`);
+    expect(resolveQoderBase({ QODER_CONFIG_DIR: root } as any)).toBe(path.resolve(root));
+    // basename === projects → 取父目录
+    expect(
+      resolveQoderBase({ QODER_CONFIG_DIR: path.join(root, 'projects') } as any),
+    ).toBe(path.resolve(root));
+    expect(
+      resolveQoderBase({ QODER_CONFIG_DIR: `${root},/other` } as any),
+    ).toBe(path.resolve(root));
+  });
+
+  test('resolveQoderBase prefers existing ~/.qoder with projects/', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-qoder-'));
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(path.join(home, '.qoder', 'projects'), { recursive: true });
+    expect(resolveQoderBase({ HOME: home } as any)).toBe(path.join(home, '.qoder'));
+  });
+
+  test('encodeQoderProjectDir replaces / and \\', () => {
+    expect(encodeQoderProjectDir('/Users/a/proj')).toBe('-Users-a-proj');
+    expect(encodeQoderProjectDir('C:\\Users\\a\\proj')).toBe('C:-Users-a-proj');
   });
 
   test('resolveHomeDir USERPROFILE fallback', () => {

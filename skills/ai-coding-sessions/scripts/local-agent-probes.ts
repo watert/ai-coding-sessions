@@ -136,7 +136,7 @@ function piExtras(ctx: ProbeCtx): ExtraHit[] {
   }
 }
 
-/** ACS 10 source + 未实现 extras. 权威路径以本表为准 */
+/** ACS 11 source + 未实现 extras. 权威路径以本表为准 */
 export const AGENT_PROBES: AgentProbe[] = [
   p('opencode', 'OpenCode', 'acs', 'sqlite', '**/*.{db,json}', (c) => [
     path.join(c.xdgData, 'opencode'),
@@ -188,6 +188,9 @@ export const AGENT_PROBES: AgentProbe[] = [
     const sess = c.env.MMX_SESSIONS_DIR?.trim();
     return [sess || path.join(data, 'v2', 'sessions')];
   }, ['MINIMAX_DATA_DIR', 'MMX_SESSIONS_DIR']),
+  p('qoder', 'Qoder', 'acs', 'jsonl', '**/*.jsonl', (c) => [
+    path.join(envDir(c, 'QODER_CONFIG_DIR', '.qoder'), 'projects'),
+  ], ['QODER_CONFIG_DIR']),
 
   p('cursor-api', 'Cursor usage CSV cache', 'other', 'csv', 'usage*.csv', (c) => [
     path.join(c.xdgConfig, 'tokscale/cursor-cache'),

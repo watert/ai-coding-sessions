@@ -664,6 +664,8 @@ function compactSession(s: UnifiedSessionInfo) {
     total_user_messages: s.total_user_messages ?? 0,
     total_tool_calls: s.total_tool_calls ?? 0,
     total_tool_calls_failed: s.total_tool_calls_failed ?? 0,
+    total_credits: s.total_credits ?? null,
+    max_context_tokens: s.max_context_tokens ?? null,
     avg_tps: s.avg_tps ?? null,
     avg_latency_ms: s.avg_latency_ms ?? null,
     rate_limit_retries: s.rate_limit_retries ?? null,

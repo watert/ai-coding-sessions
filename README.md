@@ -56,7 +56,7 @@ import {
 await initAiCodingStats();
 
 const { sessions, total, bySource } = await listSessions({
-  source: 'all',           // or claude|opencode|kimi|grok|codex|zcode|workbuddy|cursor
+  source: 'all',           // or claude|opencode|kimi|grok|codex|zcode|workbuddy|cursor|pi|dsh|mmx|qoder
   startDate: '2026-07-01', // optional YYYY-MM-DD
   endDate: '2026-07-31',
 });
@@ -260,12 +260,13 @@ Typical baseline on a real machine (Sep 2026, ~850 cached sessions): total run <
 | `cursor` | Cursor Desktop `state.vscdb` + `~/.cursor/projects/*/agent-transcripts` | See **Cursor limits** below |
 | `dsh` | `~/.dsh/sessions/` JSONL / `.jsonl.zstd` | Real usage; stream TTFT; subagent `parentSession`; Bun decompresses concatenated zstd frames |
 | `mmx` | `~/.minimax/v2/sessions/<Y>/<M>/<D>/<dir>/` `manifest.json` + `messages.jsonl` | Real usage; title trimmed to the real input via `canonicalTextRange`; cwd from `agent-context`'s `YOUR WORKSPACE DIRECTORY` |
+| `qoder` | `~/.qoder/projects/<cwd-slug>/<sid>.jsonl` + `.../<sid>/subagents/agent-*.jsonl` | Claude-like JSONL (reuses `parseClaudeJsonl` / `reconstructClaudeMainChain`); **usage tokens are always 0, never estimated** — real billing is `usage.credits` → `total_credits` + `meta.qoder.creditsByModel`; virtual subagents from `subagents/` (`parent_id` / `spawn_group_id`); `state.json` / `.auth` never read |
 
 Missing source dirs are skipped with a warning (other sources still work).
 
 > ⚠️ **Upstream dsh is in "developer preview"; DeepSeek states that breaking changes are coming** (facts snapshot: 2026-09-15; upstream `0.1.5-rc.2`). Its session format generation will bump — when `dsh` parsing starts failing or dropping fields, first check the generation in upstream `docs/session-format-status.zh.md` before patching field guesses.
 
-Env overrides (subset): `CLAUDE_CONFIG_DIR`, `KIMI_DATA_DIR`, `CODEX_HOME`, `GROK_HOME` / `GROK_SESSIONS_DIR`, `ZCODE_HOME` / `ZCODE_DB_PATH`, `WORKBUDDY_HOME`, `CURSOR_HOME`, `CURSOR_APP_DATA`, `CURSOR_STATE_DB`, `DSH_HOME` (upstream) / `DSH_SESSIONS_DIR` (ACS-side override, not read by upstream), `MINIMAX_DATA_DIR` (dataDir; `v2/sessions` appended) / `MMX_SESSIONS_DIR` (used directly as sessions root). Full table in skill `references/sources.md`.
+Env overrides (subset): `CLAUDE_CONFIG_DIR`, `KIMI_DATA_DIR`, `CODEX_HOME`, `GROK_HOME` / `GROK_SESSIONS_DIR`, `ZCODE_HOME` / `ZCODE_DB_PATH`, `WORKBUDDY_HOME`, `CURSOR_HOME`, `CURSOR_APP_DATA`, `CURSOR_STATE_DB`, `DSH_HOME` (upstream) / `DSH_SESSIONS_DIR` (ACS-side override, not read by upstream), `MINIMAX_DATA_DIR` (dataDir; `v2/sessions` appended) / `MMX_SESSIONS_DIR` (used directly as sessions root), `QODER_CONFIG_DIR` (`~/.qoder` or `.../projects`). Full table in skill `references/sources.md`.
 
 ### Cursor limits
 

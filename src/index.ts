@@ -28,6 +28,7 @@ export * from './sources/cursor-code';
 export * from './sources/pi-code';
 export * from './sources/dsh-code';
 export * from './sources/mmx-code';
+export * from './sources/qoder-code';
 export * from './sources/opencode';
 
 export * from './sources/claude-source';
@@ -40,6 +41,7 @@ export * from './sources/cursor-source';
 export * from './sources/pi-source';
 export * from './sources/dsh-source';
 export * from './sources/mmx-source';
+export * from './sources/qoder-source';
 
 export {
   initAiCodingStats,

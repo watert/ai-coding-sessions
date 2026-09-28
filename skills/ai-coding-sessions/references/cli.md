@@ -257,6 +257,6 @@ bun opencode analyze-tool-calls --days=30 --source=all [--json]
 bun opencode analyze-prompt-perf --days=7 --source=kimi [--sortBy=cost|duration|tokens|selfRatio] [--minDuration=5m] [--json]
 ```
 
-- source：`all|opencode|claude|kimi|grok|codex|zcode|workbuddy`
+- source：`all|opencode|claude|kimi|grok|codex|zcode|workbuddy|cursor|pi|dsh|mmx|qoder`
 - 日期：`YYYY-MM-DD` 或 `-Nd`
 - token 聚合：宿主 `ai-coding-stats-cli.ts token-stats`（→ token-stats skill）

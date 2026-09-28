@@ -13,6 +13,8 @@ import {
   createPiFixture,
   createDshFixture,
   createMmxFixture,
+  createQoderFixture,
+  createQoderBranchFixture,
 } from './__fixtures__/sources';
 import { listClaudeCodeSessions } from './claude-code';
 import { convertClaudeSession } from './claude-source';
@@ -34,6 +36,8 @@ import { listDshSessions } from './dsh-code';
 import { convertDshSession, getDshSessionDetail } from './dsh-source';
 import { listMmxCodeSessions } from './mmx-code';
 import { convertMmxSession, getMmxSessionDetail } from './mmx-source';
+import { listQoderCodeSessions, listQoderSubagents } from './qoder-code';
+import { convertQoderSession, convertQoderSubagentSession, getQoderSessionDetail } from './qoder-source';
 
 function withEnv(patch: Record<string, string | undefined>, fn: () => Promise<void> | void) {
   const prev: Record<string, string | undefined> = {};
@@ -241,6 +245,115 @@ describe('source fixtures list+convert', () => {
       // 首条 user 消息的 text part 不含注入串
       const firstUser = detail!.messages.find((m) => m.info.role === 'user')!;
       expect((firstUser.parts[0] as any).text).toBe('hello mmx fixture');
+    });
+  });
+
+  test('qoder', async () => {
+    const fx = createQoderFixture();
+    await withEnv({ QODER_CONFIG_DIR: fx.root }, async () => {
+      const list = await listQoderCodeSessions();
+      expect(list.some((s) => s.sessionId === fx.sessionId)).toBe(true);
+      const sess = list.find((s) => s.sessionId === fx.sessionId)!;
+      // subagents/ 指纹进 dirtyMark：子 agent 写盘要能脏父 session
+      // 指纹覆盖 subagents/ 下全部文件（agent jsonl + meta.json + task json = 3 个）
+      expect(sess.dirtyMark).toContain('|s:3:');
+
+      const info = await convertQoderSession(sess);
+      expect(info.id).toBe(fx.sessionId);
+      expect(info.source).toBe('qoder');
+      expect(info.title).toBe('hello qoder fixture');
+      expect(info.directory).toBe(fx.cwd);
+      expect(info.version).toBe('1.1.64');
+      // tool_result 不产出独立消息；拆分的 assistant 记录按 message.id 合并
+      expect(info.total_messages).toBe(3);
+      expect(info.total_user_messages).toBe(1);
+      expect(info.total_tool_calls).toBe(1);
+      expect(info.total_tool_calls_success).toBe(1);
+      // 输入侧 token 是估算（ratio 0.2 × window 200000 = 40000/轮）；输出侧源侧不记录
+      expect(info.total_input).toBe(80000);
+      expect(info.total_output).toBe(0);
+      expect(info.total_tokens).toBe(80000);
+      expect(info.max_context_tokens).toBe(40000);
+      expect(info.last_message_tokens).toBe(40000);
+      // 模型别名映射成展示名；别名留档在 meta
+      expect(info.models_used).toBe('DeepSeek-Flash');
+      expect(info.total_credits).toBeCloseTo(0.75, 6);
+      expect((info.meta as any).qoder.totalCredits).toBeCloseTo(0.75, 6);
+      expect((info.meta as any).qoder.creditsByModel['DeepSeek-Flash']).toBeCloseTo(0.75, 6);
+      expect((info.meta as any).qoder.modelAliases).toEqual({ dfmodel: 'DeepSeek-Flash' });
+      expect(info.usage_source).toBe('estimate');
+      // user → 首个 assistant 的 latency 采样
+      expect(info.avg_latency_ms).toBe(1000);
+      expect(info.session_status).toBe('done');
+
+      const detail = await getQoderSessionDetail(fx.sessionId);
+      expect(detail?.messages.length).toBe(3);
+      const tools = detail!.messages.flatMap((m) => m.parts || []).filter((p: any) => p.type === 'tool');
+      expect(tools).toHaveLength(1);
+      expect((tools[0] as any).state.output).toBe('fixture file content');
+      expect((tools[0] as any).state.status).toBe('completed');
+      // Agent tool_use ↔ subagent 虚拟 session 链接
+      expect((tools[0] as any).state.metadata?.kind).toBe('agent');
+      expect((tools[0] as any).state.metadata?.sessionId).toBe(fx.virtualSessionId);
+
+      // subagent 展开：整文件 isSidechain / 首条 prompt 无 promptId 均要能重建主链
+      const metas = listQoderSubagents(sess);
+      expect(metas).toHaveLength(1);
+      expect(metas[0].toolUseId).toBe('call_q1');
+      expect(metas[0].spawnGroupId).toBe('QMSG1');
+      expect(metas[0].subagentType).toBe('Explore');
+
+      const child = await convertQoderSubagentSession(sess, metas[0]);
+      expect(child.id).toBe(fx.virtualSessionId);
+      expect(child.parent_id).toBe(fx.sessionId);
+      expect(child.spawn_group_id).toBe('QMSG1');
+      expect(child.title).toBe('Explore: count files');
+      expect(child.total_credits).toBeCloseTo(0.1, 6);
+      expect(child.session_status).toBe('done');
+
+      const childDetail = await getQoderSessionDetail(fx.virtualSessionId);
+      expect(childDetail?.messages.length).toBe(2);
+      expect(childDetail?.info.parent_id).toBe(fx.sessionId);
+    });
+  });
+
+  // 真实数据的三个坑：叶子要按 active-leaf 定、父链要穿透 attachment、
+  // queued_command 是用户消息、并行 tool_result 是同挂兄弟
+  test('qoder 分支转录: leaf 定主链 / attachment 穿透 / queued_command / 并行 tool_result', async () => {
+    const fx = createQoderBranchFixture();
+    await withEnv({ QODER_CONFIG_DIR: fx.root }, async () => {
+      const sess = (await listQoderCodeSessions()).find((s) => s.sessionId === fx.sessionId)!;
+      expect(sess).toBeTruthy();
+
+      const detail = await getQoderSessionDetail(fx.sessionId);
+      expect(detail).not.toBeNull();
+      const texts = detail!.messages.map((m) => (m.parts as any[]).map((p) => p.text || '').join(' '));
+      // queued_command 还原成 user 消息；被 active-leaf 弃掉的分支不进主链
+      expect(texts.some((t) => t.includes('q2 queued prompt'))).toBe(true);
+      expect(texts.some((t) => t.includes('decoy'))).toBe(false);
+
+      const users = detail!.messages.filter((m) => m.info.role === 'user');
+      expect(users).toHaveLength(2);
+      expect((users[0].parts[0] as any).text).toBe('q1 first prompt');
+      expect((users[1].info as any).user_origin).toBe('queued');
+
+      // attachment 打断的父链已重连 + 并行 tool_result 兄弟已补回 → 3 个 tool 全配对
+      const tools = detail!.messages.flatMap((m) => m.parts as any[]).filter((p) => p.type === 'tool');
+      expect(tools).toHaveLength(3);
+      expect(tools.map((p) => p.tool).sort()).toEqual(['Bash', 'Grep', 'Read']);
+      expect(tools.every((p) => p.state.status === 'completed' && p.state.output)).toBe(true);
+
+      const info = detail!.info;
+      expect(info.title).toBe('q1 first prompt');
+      expect(info.total_messages).toBe(5);
+      expect(info.total_user_messages).toBe(2);
+      expect(info.queued_count).toBe(1);
+      expect(info.total_tool_calls).toBe(3);
+      expect(info.total_tool_calls_success).toBe(3);
+      // 被弃分支的 0.9 credit 不计入；上下文估算只算主链上的三轮
+      expect(info.total_credits).toBeCloseTo(1, 6);
+      expect(info.total_input).toBe(30000 + 40000 + 50000);
+      expect(info.max_context_tokens).toBe(50000);
     });
   });
 });

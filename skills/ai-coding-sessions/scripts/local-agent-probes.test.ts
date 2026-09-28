@@ -30,6 +30,7 @@ describe('local-agent-probes', () => {
       'cursor',
       'dsh',
       'mmx',
+      'qoder',
     ]);
     const ctx = makeProbeCtx({ HOME: '/tmp/acs-probe-home', XDG_CONFIG_HOME: '/tmp/acs-xdg' } as any);
     expect(ctx.home).toBe('/tmp/acs-probe-home');

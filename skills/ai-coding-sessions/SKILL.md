@@ -1,6 +1,6 @@
 ---
 name: ai-coding-sessions
-description: 查询、分析、导出本地 AI Coding Sessions（opencode / claude / kimi / grok / codex / zcode / workbuddy / cursor / pi / dsh / mmx）：会话列表/详情、轨迹 trace、handoff 跨 agent 续作摘要、prompts 导出、token/成本/TPS（按模型/按天聚合、模型×日交叉）、subagent 聚合、tool 失败排查、缓存 sync、弱标题/set-title 生成覆盖标题、skill 使用频次盘点 / 审计、会话正文导出（texts）。跨 session Token 看板用 token-stats；单价/models.dev 用 ai-model-pricing。
+description: 查询、分析、导出本地 AI Coding Sessions（opencode / claude / kimi / grok / codex / zcode / workbuddy / cursor / pi / dsh / mmx / qoder）：会话列表/详情、轨迹 trace、handoff 跨 agent 续作摘要、prompts 导出、token/成本/TPS（按模型/按天聚合、模型×日交叉）、subagent 聚合、tool 失败排查、缓存 sync、弱标题/set-title 生成覆盖标题、skill 使用频次盘点 / 审计、会话正文导出（texts）。跨 session Token 看板用 token-stats；单价/models.dev 用 ai-model-pricing。
 metadata:
   version: 1.14.0
 ---
@@ -42,7 +42,7 @@ metadata:
 
 ```
 src/core/       同构协议、静态单价、列表预览
-src/sources/    10 source + listSessions / getSessionDetail
+src/sources/    11 source + listSessions / getSessionDetail
 src/store/      schema · sync · queryCached · session-trace · CLI
 src/pricing.ts  configurePricing 钩子
 skills/ai-coding-sessions/   本 skill
@@ -50,7 +50,7 @@ skills/ai-coding-sessions/   本 skill
 
 ## Source
 
-`opencode | claude | kimi | grok | codex | zcode | workbuddy | cursor | pi | dsh | mmx`  
+`opencode | claude | kimi | grok | codex | zcode | workbuddy | cursor | pi | dsh | mmx | qoder`  
 > ⚠️ `dsh`(DeepSeek Harness) 上游处于**开发者预览**, 官方明示会有破坏兼容性的变更(快照 2026-09-15): 路径 / 字段 / 格式代都可能变 —— 解析出问题先看 [references/sources.md](./references/sources.md) 顶部的时效声明。  
 本地路径与适配见 [references/sources.md](./references/sources.md)。  
 WorkBuddy 时序 / 吞吐 / 日志排查 → [workbuddy-internals.md](./references/workbuddy-internals.md)。  
