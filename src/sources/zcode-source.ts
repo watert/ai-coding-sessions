@@ -150,6 +150,15 @@ export function isZcodeModelOnlyMessage(msg: ZcodeMessageItem): boolean {
     || d.semantics?.transcriptVisibility === 'hidden';
 }
 
+/**
+ * 可见消息口径: 剔除 model-only 注入的 synthetic user 消息 (todo_reminder 等),
+ * 避免 detail 里被当成真实 user prompt 分组展示、尾部 reminder 误判 session in-progress;
+ * assistant 回复保留 (带 token 账单), 自然并入上一组
+ */
+export function filterZcodeVisibleMessages(messages: ZcodeMessageItem[]): ZcodeMessageItem[] {
+  return messages.filter((m) => !(m.role === 'user' && isZcodeModelOnlyMessage(m)));
+}
+
 export function convertZcodeMessage(msg: ZcodeMessageItem): UnifiedMessage {
   const usage = msg.modelUsage;
   const timing = resolveTiming(msg, usage);
@@ -338,7 +347,7 @@ async function getZcodeSessionStats(
   };
 
   try {
-    const messages = preloadedMessages || await listZcodeMessages(session.sessionId);
+    const messages = filterZcodeVisibleMessages(preloadedMessages || await listZcodeMessages(session.sessionId));
     stats.total_messages = messages.length;
 
     const models = new Set<string>();
@@ -527,7 +536,7 @@ export async function getZcodeSessionDetail(sessionId: string): Promise<UnifiedS
   const session = await getZcodeSession(sessionId);
   if (!session) return null;
 
-  const messages = await listZcodeMessages(sessionId);
+  const messages = filterZcodeVisibleMessages(await listZcodeMessages(sessionId));
   const unifiedMessages = messages.map(convertZcodeMessage);
   const editDiffs = calculateEditDiffs(unifiedMessages);
   const pricing = calculateSessionPricingFromUnifiedMessages(unifiedMessages);
