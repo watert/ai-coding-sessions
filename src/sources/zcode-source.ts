@@ -15,7 +15,7 @@ import {
 } from './zcode-code';
 import { checkSessionStatus } from './opencode';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
-import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage } from './types';
+import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage, UserQueueOrigin } from './types';
 import type { BashSignals } from '../core';
 import { classifyBashCommands, extractBashCommands, EMPTY_BASH_SIGNALS } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
@@ -159,6 +159,44 @@ export function filterZcodeVisibleMessages(messages: ZcodeMessageItem[]): ZcodeM
   return messages.filter((m) => !(m.role === 'user' && isZcodeModelOnlyMessage(m)));
 }
 
+/**
+ * 运行中插入 / 排队来源判定。
+ *
+ * ZCode 把投递语义固化在 user message 持久化 metadata 上 (见 core message-persistence
+ * / input-intent-persistence):
+ * - `metadata.turnSteerDelivery` = guide|queue: drain 注入路径 (冷恢复可还原)
+ * - `metadata.conversationInputIntent.delivery.admitted/requested` + `steer.state`:
+ *   完整输入事实; `guided`/`steering` = 内联当前轮, `fellBack` = guide 降级为 queue
+ * - `metadata.inputIntent.admittedDelivery/requestedDelivery`: 协议无关简版
+ * delivery === 'guide' → insert (插话, 不打断); 'queue' → queued (排队);
+ * 空闲直发 (startNow) 或缺失 metadata → undefined。
+ *
+ * 只认用户本人的输入: core 用 `inputPresentation` 区分 `real_user` (user_steer) 与
+ * `legacy_synthetic` (coordinator_steer / task_notification* / subagent_reply*),
+ * 后者是主控 agent 往运行中的 subagent 注入的协调消息 —— 本机实测 guide 全出在这类
+ * 合成输入上, 算进 user 来源会让看板给 subagent 会话挂用户「插话」。
+ */
+export function classifyZcodeUserQueueOrigin(msg: ZcodeMessageItem): UserQueueOrigin | undefined {
+  if (msg.role !== 'user') return undefined;
+  const meta = msg.data?.metadata || {};
+  const presentation = meta.inputPresentation as string | undefined;
+  if (presentation && presentation !== 'user_steer') return undefined; // 合成注入非用户操作
+  const intent = meta.conversationInputIntent || meta.inputIntent || {};
+  const steerState = intent.steer?.state;
+  if (steerState === 'guided' || steerState === 'steering') return 'insert';
+  if (steerState === 'fellBack') return 'queued';
+  // admitted=startNow 时（queue 被 sendQueuedNow 提升 / 空闲直发）回退看 requested
+  const admitted = intent.delivery?.admitted ?? intent.admittedDelivery;
+  const requested = intent.delivery?.requested ?? intent.requestedDelivery;
+  const delivery =
+    meta.turnSteerDelivery
+    ?? (admitted && admitted !== 'startNow' ? admitted : undefined)
+    ?? requested;
+  if (delivery === 'guide') return 'insert';
+  if (delivery === 'queue') return 'queued';
+  return undefined;
+}
+
 export function convertZcodeMessage(msg: ZcodeMessageItem): UnifiedMessage {
   const usage = msg.modelUsage;
   const timing = resolveTiming(msg, usage);
@@ -179,6 +217,10 @@ export function convertZcodeMessage(msg: ZcodeMessageItem): UnifiedMessage {
     parentID: msg.data?.parentID,
     path: msg.data?.path || { cwd: '', root: '' },
   };
+
+  // 运行中插入 / 排队来源 (user prompt badge 与 insert_count/queued_count 依赖)
+  const userOrigin = classifyZcodeUserQueueOrigin(msg);
+  if (userOrigin) messageInfo.user_origin = userOrigin;
 
   // finish: message 优先；否则补 model_usage.finishReason（zcode 常见只写 usage）
   if (!messageInfo.finish && usage?.finishReason) {
@@ -313,6 +355,8 @@ async function getZcodeSessionStats(
     max_context_tokens?: number;
     textParts?: any[];
     userParts?: any[];
+    insert_count?: number;
+    queued_count?: number;
     avg_tps?: number;
     avg_latency_ms?: number;
     avg_prefill_tps?: number;
@@ -387,6 +431,7 @@ async function getZcodeSessionStats(
           .filter(Boolean);
         if (texts.length) {
           const timing = resolveTiming(msg, msg.modelUsage);
+          const origin = (um.info as any).user_origin as UserQueueOrigin | undefined;
           textParts.push({
             role: msg.role,
             text: texts.join('\n'),
@@ -394,6 +439,7 @@ async function getZcodeSessionStats(
             duration: timing.decodeMs || 0,
             startTime: timing.created,
             endTime: timing.completed || timing.created,
+            ...(origin ? { origin } : {}),
           });
         }
       }
@@ -427,6 +473,9 @@ async function getZcodeSessionStats(
     const last_message = lastWithTokens?.info;
     const last_message_tokens = lastWithTokens?.info.tokens?.total;
 
+    const insert_count = userParts.filter((p) => (p as any).origin === 'insert').length;
+    const queued_count = userParts.filter((p) => (p as any).origin === 'queued').length;
+
     return {
       stats: {
         ...stats,
@@ -436,6 +485,8 @@ async function getZcodeSessionStats(
         max_context_tokens: maxContextFromUnifiedMessages(unifiedMessages) || undefined,
         textParts: textParts.length > 0 ? textParts : undefined,
         userParts: userParts.length > 0 ? userParts : undefined,
+        insert_count: insert_count || undefined,
+        queued_count: queued_count || undefined,
         ...timingSummary,
       },
       messages,
@@ -516,6 +567,8 @@ export async function convertZcodeSession(
     lastTokenInfo: buildLastTokenInfo(unifiedMessages),
     textParts: stats.textParts,
     userParts: stats.userParts,
+    insert_count: stats.insert_count || undefined,
+    queued_count: stats.queued_count || undefined,
     avg_tps: stats.avg_tps,
     avg_latency_ms: stats.avg_latency_ms,
     avg_prefill_tps: stats.avg_prefill_tps,
