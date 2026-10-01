@@ -25,16 +25,24 @@ import { writeJsonl, mkFixtureDir } from './__fixtures__/tmp';
 
 const T0 = Date.UTC(2026, 6, 15, 12, 0, 0);
 
+/** 空的 delegate runtime root：避免 list 测试扫到本机真实 delegate 会话 */
+function emptyRuntimeRoot(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'acs-pi-runtime-'));
+}
+
 function withEnv<T>(patch: Record<string, string | undefined>, fn: () => T): T {
   const prev: Record<string, string | undefined> = {};
-  for (const k of Object.keys(patch)) {
+  // 未显式指定时默认钉住空 runtime root，否则会读到本机 ~/.pi/bg-tasks 下的
+  // delegate child session，让纯 fixture 断言被真实数据污染
+  const effective = { PI_BG_RUNTIME_DIR: emptyRuntimeRoot(), ...patch };
+  for (const k of Object.keys(effective)) {
     prev[k] = process.env[k];
-    const v = patch[k];
+    const v = effective[k];
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
   const restore = () => {
-    for (const k of Object.keys(patch)) {
+    for (const k of Object.keys(effective)) {
       if (prev[k] === undefined) delete process.env[k];
       else process.env[k] = prev[k];
     }
@@ -204,6 +212,60 @@ describe('listPiCodeSessions / listPiSessionRefs', () => {
       expect(list).toHaveLength(1);
       expect(list[0].cwdSlug).toContain('Mobile Documents');
       expect(list[0].cwd).toContain('Mobile Documents');
+    });
+  });
+
+  test('runtime root 里的 delegate child session 也能列出，父 id 从 run 目录名还原', () => {
+    // pi-background-tasks（本地 fork）把 delegate 产物落在 runtime root 而非
+    // ~/.pi/agent/sessions：<root>/delegate/<父sessionId>-<pid>/<taskId>/child-session/*.jsonl
+    const tmp = mkFixtureDir('acs-pi-delegate-');
+    const fx = writePiSample(tmp, { sessionId: 'parent-uuid-0001' });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-pi-rt-'));
+    const runDir = 'parent-uuid-0001-4242';
+    const taskId = 'd0123456789abcdef0123456789abcdef';
+    const childDir = path.join(root, 'delegate', runDir, taskId, 'child-session');
+    fs.mkdirSync(childDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(childDir, `2026-10-01T09-51-20-753Z_delegate-abc.jsonl`),
+      [
+        JSON.stringify({ type: 'session', version: 3, id: 'delegate-abc', timestamp: new Date(T0).toISOString(), cwd: fx.cwd }),
+        JSON.stringify({ type: 'message', id: 'u1', parentId: null, timestamp: new Date(T0 + 1).toISOString(), message: { role: 'user', content: [{ type: 'text', text: 'TASK SEED (JSON). ' + 'x'.repeat(2000) }] } }),
+        JSON.stringify({ type: 'message', id: 'a1', parentId: 'u1', timestamp: new Date(T0 + 2).toISOString(), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done' }] } }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    // 任务元数据里的 name 才是真实标题
+    const tasksRun = path.join(root, 'tasks', runDir);
+    fs.mkdirSync(tasksRun, { recursive: true });
+    fs.writeFileSync(
+      path.join(tasksRun, `${taskId}.json`),
+      JSON.stringify({ id: taskId, name: 'HyperFrames skills 复核', outputPath: `${root}/tasks/${runDir}/${taskId}.output` }),
+      'utf-8',
+    );
+    // seed.json 里的 directive.text 才是真正的任务描述
+    fs.writeFileSync(
+      path.join(root, 'delegate', runDir, taskId, 'seed.json'),
+      JSON.stringify({ directive: { text: '只读调查：通读全部 SKILL.md' } }),
+      'utf-8',
+    );
+
+    withEnv({ PI_SESSIONS_DIR: fx.root, PI_BG_RUNTIME_DIR: root }, async () => {
+      const list = await listPiCodeSessions();
+      expect(list).toHaveLength(2);
+      const child = list.find((s) => s.sessionId === 'delegate-abc')!;
+      expect(child).toBeDefined();
+      expect(child.parentId).toBe('parent-uuid-0001');
+      expect(child.cwd).toBe(fx.cwd);
+      // 与父会话共享 cwd → 复用父的 slug，项目归属不丢
+      expect(child.cwdSlug).toBe(fx.cwdSlug);
+      expect(child.titleHint).toBe('HyperFrames skills 复核');
+
+      const detail = await convertPiSession(child);
+      expect(detail.title).toBe('HyperFrames skills 复核');
+      // 59KB 的 TASK SEED 不该原样出现在 userParts 里
+      const userText = (detail.userParts?.[0] as any)?.text || '';
+      expect(userText).toContain('只读调查：通读全部 SKILL.md');
+      expect(userText).not.toContain('xxxxxxxxxx');
     });
   });
 });

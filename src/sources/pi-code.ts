@@ -169,6 +169,12 @@ export type PiSessionItem = {
   size: number;
   /** pi-subagents sidecar 子会话的父 session id */
   parentId?: string;
+  /** delegate 任务的真实标题（来自 runtime root 的 task 元数据 name） */
+  titleHint?: string;
+  /** pi-background-tasks delegate：run 目录名 `<父sessionId>-<pid>` */
+  delegateRunDir?: string;
+  /** pi-background-tasks delegate：taskId，用于取 seed.json 里的 directive */
+  delegateTaskId?: string;
   /** 父 jsonl 路径（fork 剥 inherited 事件用） */
   parentFilePath?: string;
   /** 同父并发簇（createdAt 间隔 ≤30s） */
@@ -177,6 +183,112 @@ export type PiSessionItem = {
 
 /** 单条 jsonl 内的轻量行迭代（容错） */
 export type PiRawLine = Record<string, any>;
+
+// ==================== delegate runtime root ====================
+
+/**
+ * pi-background-tasks（本地 fork）的 runtime root。
+ *
+ * 上游把 delegate 产物硬编码在 `<cwd>/.pi/delegate/`，child session 由
+ * `pi --session-dir` 落在 `<cwd>/.pi/delegate/<run>/<taskId>/child-session/`，
+ * 完全在 `~/.pi/agent/sessions` 之外。本 fork 改为统一落在 runtime root：
+ * `PI_BG_RUNTIME_DIR` 或 `~/.pi/bg-tasks`。
+ *
+ * 解析规则必须与插件侧 `src/core/runtime-root.ts` 一致，否则两边会指向不同目录。
+ */
+export function resolvePiRuntimeRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.PI_BG_RUNTIME_DIR?.trim();
+  if (override) return path.resolve(override);
+  return path.join(resolveHomeDir(env), '.pi', 'bg-tasks');
+}
+
+/** delegate run 目录名 `<父 sessionId>-<pid>` → 父 sessionId */
+function parentSessionIdFromRunDir(runDir: string): string | undefined {
+  const m = /^(.+?)-\d+$/.exec(runDir);
+  return m?.[1] || undefined;
+}
+
+/** `<root>/tasks/<runDir>/<taskId>.json` 里的 `name`（delegate 任务的真实标题） */
+function readDelegateTaskName(runtimeRoot: string, runDir: string, taskId: string): string | undefined {
+  try {
+    const raw = fs.readFileSync(
+      path.join(runtimeRoot, 'tasks', runDir, `${taskId}.json`),
+      'utf-8',
+    );
+    const obj = JSON.parse(raw) as { name?: unknown };
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    return name || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `<root>/delegate/<runDir>/<taskId>/seed.json` 的 directive.text（真正的任务描述） */
+export function readDelegateDirective(runtimeRoot: string, runDir: string, taskId: string): string | undefined {
+  try {
+    const raw = fs.readFileSync(
+      path.join(runtimeRoot, 'delegate', runDir, taskId, 'seed.json'),
+      'utf-8',
+    );
+    const obj = JSON.parse(raw) as { directive?: { text?: unknown } };
+    const text = obj.directive?.text;
+    return typeof text === 'string' && text.trim() ? text.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+type DelegateFileHit = PiFileHit & { runDir: string; taskId: string; parentSessionId?: string };
+
+/**
+ * 扫 `<runtimeRoot>/delegate/<父sessionId>-<pid>/<taskId>/child-session/*.jsonl`。
+ *
+ * child session 的 header.cwd 就是父会话的 cwd（pi 写 header 时用传入的 cwd），
+ * 所以项目归属直接复用主扫描得到的 cwd→slug 映射，不需要自己推导 slug。
+ */
+function walkDelegateFiles(runtimeRoot: string): DelegateFileHit[] {
+  const base = path.join(runtimeRoot, 'delegate');
+  if (!fs.existsSync(base)) return [];
+  const out: DelegateFileHit[] = [];
+  let runDirs: fs.Dirent[];
+  try {
+    runDirs = fs.readdirSync(base, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const run of runDirs) {
+    if (!run.isDirectory() || run.name.startsWith('.')) continue;
+    const runDir = path.join(base, run.name);
+    let tasks: fs.Dirent[];
+    try {
+      tasks = fs.readdirSync(runDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const task of tasks) {
+      if (!task.isDirectory() || task.name.startsWith('.')) continue;
+      const childDir = path.join(runDir, task.name, 'child-session');
+      let files: fs.Dirent[];
+      try {
+        files = fs.readdirSync(childDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const f of files) {
+        if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
+        out.push({
+          filePath: path.join(childDir, f.name),
+          // cwdSlug 稍后按 header.cwd 回填
+          cwdSlug: '',
+          runDir: run.name,
+          taskId: task.name,
+          parentSessionId: parentSessionIdFromRunDir(run.name),
+        });
+      }
+    }
+  }
+  return out;
+}
 
 // ==================== 内部 helpers ====================
 
@@ -417,14 +529,18 @@ function loadPiSessionItems(opts?: { peekUser?: boolean }): PiSessionItem[] {
     pending.push({ file, header, stat });
   }
   const out: PiSessionItem[] = [];
+  /** header.cwd → cwd-slug：delegate child 与父会话共享 cwd，靠它归组 */
+  const slugByCwd = new Map<string, string>();
   for (const { file, header, stat } of pending) {
     const parentFile = file.parentFilePath ? path.resolve(file.parentFilePath) : undefined;
     const parentId = parentFile ? idByFile.get(parentFile) : undefined;
+    const cwd = header.cwd || '';
+    if (cwd && !slugByCwd.has(cwd)) slugByCwd.set(cwd, file.cwdSlug);
     out.push({
       sessionId: header.id,
       filePath: file.filePath,
       cwdSlug: file.cwdSlug,
-      cwd: header.cwd || '',
+      cwd,
       createdAt: numTs(header.timestamp),
       updatedAt: stat.mtimeMs || numTs(header.timestamp),
       dirtyMark: `${stat.mtimeMs}:${stat.size}`,
@@ -435,6 +551,33 @@ function loadPiSessionItems(opts?: { peekUser?: boolean }): PiSessionItem[] {
       firstUserText: opts?.peekUser ? peekFirstUserText(file.filePath) : undefined,
     });
   }
+
+  // pi-background-tasks delegate child session（runtime root 之外的另一条数据线）
+  const runtimeRoot = resolvePiRuntimeRoot();
+  for (const hit of walkDelegateFiles(runtimeRoot)) {
+    const header = readHeader(hit.filePath);
+    if (!header?.id) continue;
+    const stat = fileStat(hit.filePath);
+    const cwd = header.cwd || '';
+    // 标题用任务元数据里的 name；首条 user text 是 81KB 的 TASK SEED，取之无意义
+    const titleHint = readDelegateTaskName(runtimeRoot, hit.runDir, hit.taskId);
+    out.push({
+      sessionId: header.id,
+      filePath: hit.filePath,
+      cwdSlug: slugByCwd.get(cwd) || cwd || 'pi-bg-delegate',
+      cwd,
+      createdAt: numTs(header.timestamp),
+      updatedAt: stat.mtimeMs || numTs(header.timestamp),
+      dirtyMark: `${stat.mtimeMs}:${stat.size}`,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      parentId: hit.parentSessionId,
+      delegateRunDir: hit.runDir,
+      delegateTaskId: hit.taskId,
+      titleHint,
+    });
+  }
+
   assignSpawnGroups(out);
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return out;

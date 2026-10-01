@@ -2,6 +2,8 @@
  * pi-subagents sidecar 子会话：发现 / parent_id / spawn_group / 忽略 artifacts
  */
 import { describe, expect, test } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { listPiCodeSessions, listPiSessionRefs, getPiSession } from './pi-code';
 import { convertPiSession, getPiSessionDetail } from './pi-source';
@@ -14,7 +16,13 @@ async function withEnv(
   fn: () => Promise<void> | void,
 ) {
   const prev: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(patch)) {
+  // 默认钉住空 runtime root：list 会扫 pi-background-tasks 的 delegate 目录，
+  // 不隔离就会读到本机 ~/.pi/bg-tasks 下的真实会话，污染 fixture 断言
+  const effective: Record<string, string | undefined> = {
+    PI_BG_RUNTIME_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'acs-pi-runtime-')),
+    ...patch,
+  };
+  for (const [k, v] of Object.entries(effective)) {
     prev[k] = process.env[k];
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;

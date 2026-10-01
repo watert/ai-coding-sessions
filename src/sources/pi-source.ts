@@ -28,6 +28,8 @@ import {
   listPiCodeSessions,
   readPiEventsForConvert,
   getPiSession,
+  readDelegateDirective,
+  resolvePiRuntimeRoot,
   type PiSessionItem,
   type PiMessageEnvelope,
   type PiCustomEnvelope,
@@ -197,7 +199,7 @@ function validPiTiming(raw: unknown): PiTimingData | null {
 export function convertPiEventsToMessages(
   sessionId: string,
   events: PiEvent[],
-  opts: { fallbackCwd?: string } = {},
+  opts: { fallbackCwd?: string; substituteSeed?: (text: string) => string } = {},
 ): { messages: UnifiedMessage[]; lastStopReason?: string } {
   const fallbackCwd = opts.fallbackCwd || '';
   const out: UnifiedMessage[] = [];
@@ -288,7 +290,7 @@ export function convertPiEventsToMessages(
           texts.push(c.text);
         }
       }
-      const text = texts.join('\n');
+      const text = opts.substituteSeed ? opts.substituteSeed(texts.join('\n')) : texts.join('\n');
       const parts: any[] = [];
       if (text) {
         parts.push({
@@ -650,6 +652,7 @@ async function getPiSessionStats(
       const events = preloadedEvents || readPiEventsForConvert(session);
       const r = convertPiEventsToMessages(session.sessionId, events, {
         fallbackCwd: session.cwd,
+        substituteSeed: makeDelegateSeedSubstituter(session),
       });
       messages = r.messages;
       // reported-cost 标记注入（list 路径已在 listPiSessionsForListing 注入；events 路径此处补齐）
@@ -921,6 +924,38 @@ function calculatePiEditDiffs(messages: UnifiedMessage[]): {
 
 // ==================== convert / detail ====================
 
+/**
+ * delegate child 的首条 user message 是 pi-background-tasks 注入的 TASK SEED：
+ * 一段前言 + 父会话上下文的 JSON 投影（实测 59KB 起，`allowed_input_tokens`
+ * 上限 233K 就是为它准备的）。原样渲染既刷屏又没信息量，而真正的任务描述在
+ * 同目录 seed.json 的 `directive.text` 里——那才是父 agent 交代的活。
+ *
+ * 只替换以 TASK SEED 开头的注入块；子会话后续的正常 user 输入原样保留。
+ */
+export function makeDelegateSeedSubstituter(session: PiSessionItem): (text: string) => string {
+  const marker = 'TASK SEED (JSON).';
+  return (text: string): string => {
+    if (!text.startsWith(marker)) return text;
+    const directive =
+      session.delegateRunDir && session.delegateTaskId
+        ? readDelegateDirective(resolvePiRuntimeRoot(), session.delegateRunDir, session.delegateTaskId)
+        : undefined;
+    const head = session.titleHint ? `${session.titleHint}` : 'delegate 子会话';
+    const body = directive
+      ? directive
+      : text.slice(0, 500).trim() + '\n\n（未能从 seed.json 读到 directive.text，此处为注入块开头摘录）';
+    return `[delegate 任务]\n${head}\n\n${body}\n\n（TASK SEED 里的父上下文投影已省略：${formatSize(
+      Buffer.byteLength(text),
+    )}）`;
+  };
+}
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+}
+
 function deriveProjectName(cwd: string): string {
   if (!cwd) return '';
   return path.basename(cwd) || cwd;
@@ -974,7 +1009,9 @@ export async function convertPiSession(
     const tp = firstUser?.parts?.find((p: any) => p.type === 'text') as any;
     firstUserText = tp?.text;
   }
-  const title = derivePiTitle(firstUserText, session.sessionId);
+  // delegate child 的首条 user 是 59KB+ 的 TASK SEED（父上下文投影），截断出来是
+  // 「TASK SEED (JSON). conversation_projection is…」这种废话；真实标题在任务元数据里。
+  const title = session.titleHint || derivePiTitle(firstUserText, session.sessionId);
 
   return {
     id: session.sessionId,
@@ -1055,6 +1092,7 @@ export async function getPiSessionDetail(
   // 第一遍：临时挂 raw cost 到 message info，便于 reported-cost 抓取
   const interim = convertPiEventsToMessages(session.sessionId, events, {
     fallbackCwd: session.cwd,
+    substituteSeed: makeDelegateSeedSubstituter(session),
   });
   for (const ev of events) {
     if (!ev || (ev as any).type !== 'message') continue;
@@ -1092,6 +1130,7 @@ export async function listPiSessionsForListing(): Promise<UnifiedSessionInfo[]> 
     const firstUserText = firstUserTextFromEvents(events);
     const interim = convertPiEventsToMessages(s.sessionId, events, {
       fallbackCwd: s.cwd,
+      substituteSeed: makeDelegateSeedSubstituter(s),
     });
     for (const ev of events) {
       if (!ev || (ev as any).type !== 'message') continue;
