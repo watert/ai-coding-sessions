@@ -261,7 +261,7 @@ bun src/store/cli.ts perf --days=30 --limit=8 --source=grok   # 定向检查
 | `pi` | `~/.pi/agent/sessions/*.jsonl` | 真实 usage/cost；pi-subagents sidecar 子会话（`parent_id` / `spawn_group_id`） |
 | `cursor` | Cursor Desktop `state.vscdb` + `~/.cursor/projects/*/agent-transcripts` | 见下方 **Cursor 限制** |
 | `dsh` | `~/.dsh/sessions/` JSONL / `.jsonl.zstd` | 真实 usage；stream TTFT；子会话 `parentSession`；Bun 解拼接 zstd 帧 |
-| `mmx` | `~/.minimax/v2/sessions/<Y>/<M>/<D>/<dir>/` `manifest.json` + `messages.jsonl` | 真实 usage；title 按 `canonicalTextRange` 剪掉注入提示词；cwd 取自 `agent-context` 的 `YOUR WORKSPACE DIRECTORY` |
+| `mmx` | `~/.minimax/v2/sessions/<Y>/<M>/<D>/<dir>/` `manifest.json` + `messages.jsonl` | 真实 usage；title 按 `canonicalTextRange` 剪掉注入提示词；cwd（project）取 `~/.minimax/v2/sqlite/runtime-state.sqlite` 的 `project_workspace_dir`/`workspace_dir`，无库时回退 `agent-context` 的 `YOUR WORKSPACE DIRECTORY` |
 | `qoder` | `~/.qoder/projects/<cwd-slug>/<sid>.jsonl` + `.../<sid>/subagents/agent-*.jsonl` | 类 claude JSONL（复用 `parseClaudeJsonl` / `reconstructClaudeMainChain`）；**usage token 恒为 0，不做估算** —— 真实计费在 `usage.credits` → `total_credits` + `meta.qoder.creditsByModel`；`subagents/` 展开虚拟子会话（`parent_id` / `spawn_group_id`）；`state.json` / `.auth` 不读 |
 
 某 source 目录不存在会告警并跳过（其它源仍可用）。

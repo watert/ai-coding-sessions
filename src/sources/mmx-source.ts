@@ -15,7 +15,8 @@
  * - user 真实输入 = content text 按 canonicalTextRange 切片（注入的 agent-context 不算）
  * - last assistant stopReason → session_status（stop→done / toolUse→in-progress）
  * - user 排队来源：同一 turn_id 内出现第 2 条及以后的 user → insert（mmx turn = 一轮）
- * - cwd：从 user 注入的 agent-context `YOUR WORKSPACE DIRECTORY` 提取（manifest 不带 cwd）
+ * - cwd：runtime-state.sqlite 的 workspace_dir 优先（manifest 不带 cwd；
+ *   新版 agent-context 已不再注入 YOUR WORKSPACE DIRECTORY），老 session 才回退注入串
  *
  * 时间语义:
  * - assistant.timestamp = LLM 请求发起时刻；mmx 未落盘完成时刻，
@@ -583,6 +584,7 @@ function deriveProjectName(cwd: string): string {
  *
  * 实现要点:
  * - title: canonicalTextRange 剪出的首条真实 user text 截断
+ * - project: cwd 来自 runtime-state.sqlite（project_workspace_dir / workspace_dir）
  * - session_status: 末条 assistant stopReason 映射（stop→done / toolUse→in-progress）
  * - usage_source: 'real'（runtime 上报 usage；cost 本地恒 0，pricing 走 models.dev）
  * - usage_by_day: 按 assistant message timestamp 切日
@@ -602,7 +604,7 @@ export async function convertMmxSession(
     session.createdAt,
   );
 
-  // cwd：优先 agent-context（preloaded 路径已带在 info.path.cwd），其次 item 预读值
+  // cwd：优先 item（list 时已用 sqlite project workspace 补全），其次 agent-context 注入
   let cwd = session.cwd || '';
   if (!cwd) {
     const firstUser = unifiedMessages.find((m) => m.info.role === 'user');

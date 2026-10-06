@@ -60,7 +60,7 @@ const SEMANTICS: Partial<Record<SourceId, string>> = {
   cursor: 'composerHeaders lastUpdatedAt; activity prefers bubbles',
   pi: 'jsonl mtime:size (cwd-slug/*.jsonl + sidecar <stem>/<runId>/run-N/session.jsonl + forks/*.jsonl)',
   dsh: 'session.vN.jsonl(.zstd) mtime:size (highest generation per session dir)',
-  mmx: 'messages.jsonl mtime:size (v2/sessions/<Y>/<M>/<D>/<dir>/manifest.json)',
+  mmx: 'messages.jsonl mtime:size:cwd (v2/sessions/<Y>/<M>/<D>/<dir>/manifest.json + runtime-state.sqlite)',
   qoder: 'projects/<cwd-slug>/<sid>.jsonl mtime:size + <sid>/subagents/ fingerprint (Agent children)',
 };
 

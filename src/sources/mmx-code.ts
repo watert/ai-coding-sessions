@@ -13,16 +13,22 @@
  * - envelope 无 parentId / 无 type 字段；turn_id 为同一轮的分组键
  * - user 注入（agent-context / user_profile_missing）与真实输入混在一条 text 里，
  *   真实输入边界由 `canonicalTextRange` 精确给出（[startOffset, endOffset)）
- * - agent-context 里的 `YOUR WORKSPACE DIRECTORY` 是本 session 的 cwd 唯一来源（manifest 不带 cwd）
  * - 无 fork / 无 sidecar 子会话：一个 session 目录 = 一个 session
  *
- * 无原生 title；title 用 canonicalTextRange 剪出的首条真实 user text 截断
+ * cwd 来源（manifest 不带 cwd）:
+ * - 主: `~/.minimax/v2/sqlite/runtime-state.sqlite` 的 local_runtime_sessions.workspace_dir
+ *   （260930 起 agent-context 收窄字段，不再注入 YOUR WORKSPACE DIRECTORY）
+ * - 兜底: 旧版 agent-context 里的 `YOUR WORKSPACE DIRECTORY`
+ *
+ * 无原生 title 文件；title 用 canonicalTextRange 剪出的首条真实 user text 截断
+ * （sqlite 里另有 runtime 生成的 title，暂未接入）
  */
 
 import fs from 'fs';
 import path from 'path';
 import { splitLines } from '../lib/jsonl-cache';
 import { resolveHomeDir } from '../lib/home-paths';
+import { initSqliteDb, getSqliteDb, closeSqliteDb } from '../lib/sqlite';
 
 // ==================== 路径 ====================
 
@@ -53,6 +59,16 @@ export const MMX_SESSIONS_ROOT = resolveMmxSessionsRoot();
 
 export function getMmxSessionsRoot(): string {
   return resolveMmxSessionsRoot();
+}
+
+/**
+ * mmx 运行时元数据库路径（与 sessions 根同源的 v2 目录）
+ * 权威元数据源: local_runtime_sessions.workspace_dir / project_id / title / status
+ * MMX_RUNTIME_DB 可显式覆盖；库不存在时调用方降级
+ */
+export function resolveMmxRuntimeDbPath(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.MMX_RUNTIME_DB?.trim()) return path.resolve(env.MMX_RUNTIME_DB.trim());
+  return path.join(path.dirname(getMmxSessionsRoot()), 'sqlite', 'runtime-state.sqlite');
 }
 
 // ==================== 类型 ====================
@@ -133,14 +149,27 @@ export type MmxSessionItem = {
   createdAt: number;
   /** 取 messages.jsonl mtime 与 manifest.updatedAtMs 的较大值 */
   updatedAt: number;
-  /** agent-context 里的 YOUR WORKSPACE DIRECTORY（懒解析，可缺） */
+  /** session 工作目录：sqlite workspace_dir 优先，agent-context 兜底（可缺） */
   cwd?: string;
-  /** mtime:size 形式的便宜脏标记 */
+  /** mtime:size:cwd 形式的便宜脏标记（cwd 变化需重算 project） */
   dirtyMark: string;
   mtimeMs: number;
   size: number;
   /** canonicalTextRange 剪出的首条真实 user text（v1 用作 title） */
   firstUserText?: string;
+};
+
+/** runtime-state.sqlite 里 local_runtime_sessions 的元数据子集 */
+export type MmxSessionMeta = {
+  /** 实际工作目录（default workspace 为每 session 的临时 workspace） */
+  workspaceDir?: string;
+  /** 所属 project 的工作目录（同一 project 的 session 一致） */
+  projectWorkspaceDir?: string;
+  projectId?: string;
+  isDefaultWorkspace?: boolean;
+  title?: string;
+  status?: string;
+  archived?: boolean;
 };
 
 // ==================== 内部 helpers ====================
@@ -169,6 +198,46 @@ function fileStat(filePath: string): { mtimeMs: number; size: number } {
   } catch {
     return { mtimeMs: 0, size: 0 };
   }
+}
+
+// ==================== runtime-state.sqlite ====================
+
+const SQLITE_INSTANCE = 'mmx-runtime-state';
+
+/**
+ * 读 sessionId → 元数据映射（workspace_dir / project / title）
+ * 库不存在或表缺失时返回空 map，不影响 manifest 扫描路径
+ */
+export async function loadMmxSessionMetaMap(): Promise<Map<string, MmxSessionMeta>> {
+  const out = new Map<string, MmxSessionMeta>();
+  const dbPath = resolveMmxRuntimeDbPath();
+  if (!fs.existsSync(dbPath)) return out;
+  try {
+    await initSqliteDb(SQLITE_INSTANCE, () => dbPath, true);
+    const rows = getSqliteDb(SQLITE_INSTANCE)
+      .prepare(
+        'select session_id, workspace_dir, project_workspace_dir, is_default_workspace, project_id, title, status, archived from local_runtime_sessions',
+      )
+      .all() as Array<Record<string, any>>;
+    for (const r of rows) {
+      const id = r?.session_id ? String(r.session_id) : '';
+      if (!id) continue;
+      out.set(id, {
+        workspaceDir: r.workspace_dir || undefined,
+        projectWorkspaceDir: r.project_workspace_dir || undefined,
+        projectId: r.project_id == null ? undefined : String(r.project_id),
+        isDefaultWorkspace: Boolean(r.is_default_workspace),
+        title: r.title || undefined,
+        status: r.status || undefined,
+        archived: Boolean(r.archived),
+      });
+    }
+  } catch (e) {
+    console.warn('[mmx-code] runtime-state.sqlite 读取失败:', e);
+  } finally {
+    closeSqliteDb(SQLITE_INSTANCE);
+  }
+  return out;
 }
 
 /** 拼接 message 内所有 text part */
@@ -300,7 +369,8 @@ function peekUserInfo(messagesPath: string): { firstUserText?: string; cwd?: str
   return out;
 }
 
-function loadMmxSessionItems(opts?: { peekUser?: boolean }): MmxSessionItem[] {
+async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSessionItem[]> {
+  const metaMap = await loadMmxSessionMetaMap();
   const out: MmxSessionItem[] = [];
   for (const { sessionDir, manifestPath } of walkSessionDirs(getMmxSessionsRoot())) {
     const manifest = readJson(manifestPath) as MmxManifest | null;
@@ -312,6 +382,9 @@ function loadMmxSessionItems(opts?: { peekUser?: boolean }): MmxSessionItem[] {
     const createdAt = numTs(manifest.createdAtMs) || stat.mtimeMs;
     const updatedAt = Math.max(stat.mtimeMs || 0, numTs(manifest.updatedAtMs) || 0) || createdAt;
     const peek = opts?.peekUser ? peekUserInfo(messagesPath) : undefined;
+    const meta = metaMap.get(String(manifest.sessionId));
+    // sqlite 的 project workspace 才是 session 展示用的 project（default 项目时为临时 workspace）
+    const cwd = meta?.projectWorkspaceDir || meta?.workspaceDir || peek?.cwd;
     out.push({
       sessionId: String(manifest.sessionId),
       sessionDir,
@@ -319,8 +392,8 @@ function loadMmxSessionItems(opts?: { peekUser?: boolean }): MmxSessionItem[] {
       messagesPath,
       createdAt,
       updatedAt,
-      cwd: peek?.cwd,
-      dirtyMark: `${stat.mtimeMs}:${stat.size}`,
+      cwd,
+      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}`,
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       firstUserText: peek?.firstUserText,

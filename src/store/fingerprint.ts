@@ -67,7 +67,7 @@ export function stripPricingForPayload(session: UnifiedSessionInfo): Record<stri
 }
 
 /**
- * 内容指纹：活动边界 + 用量 + 标题 + 状态
+ * 内容指纹：活动边界 + 用量 + 标题 + 状态 + 项目/目录
  * （非密码学用途，稳定短 hash）
  */
 export function contentFingerprint(session: UnifiedSessionInfo): string {
@@ -93,6 +93,10 @@ export function contentFingerprint(session: UnifiedSessionInfo): string {
     session.interrupt_count || 0,
     session.usage_is_incomplete ? 1 : 0,
     session.parent_id || '',
+    // 项目 / 目录是投影列：来源元数据变化（如 mmx 补齐 sqlite cwd）必须触发重写
+    session.project_id || '',
+    session.project_name || '',
+    session.directory || '',
     session.total_credits || 0,
     JSON.stringify(session.meta || {}),
     JSON.stringify(usage),

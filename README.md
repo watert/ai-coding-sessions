@@ -259,7 +259,7 @@ Typical baseline on a real machine (Sep 2026, ~850 cached sessions): total run <
 | `pi` | `~/.pi/agent/sessions/*.jsonl` | Real usage/cost; pi-subagents sidecar children (`parent_id` / `spawn_group_id`) |
 | `cursor` | Cursor Desktop `state.vscdb` + `~/.cursor/projects/*/agent-transcripts` | See **Cursor limits** below |
 | `dsh` | `~/.dsh/sessions/` JSONL / `.jsonl.zstd` | Real usage; stream TTFT; subagent `parentSession`; Bun decompresses concatenated zstd frames |
-| `mmx` | `~/.minimax/v2/sessions/<Y>/<M>/<D>/<dir>/` `manifest.json` + `messages.jsonl` | Real usage; title trimmed to the real input via `canonicalTextRange`; cwd from `agent-context`'s `YOUR WORKSPACE DIRECTORY` |
+| `mmx` | `~/.minimax/v2/sessions/<Y>/<M>/<D>/<dir>/` `manifest.json` + `messages.jsonl` | Real usage; title trimmed to the real input via `canonicalTextRange`; cwd (project) from `~/.minimax/v2/sqlite/runtime-state.sqlite` (`project_workspace_dir`/`workspace_dir`), falling back to `agent-context`'s `YOUR WORKSPACE DIRECTORY` |
 | `qoder` | `~/.qoder/projects/<cwd-slug>/<sid>.jsonl` + `.../<sid>/subagents/agent-*.jsonl` | Claude-like JSONL (reuses `parseClaudeJsonl` / `reconstructClaudeMainChain`); **usage tokens are always 0, never estimated** — real billing is `usage.credits` → `total_credits` + `meta.qoder.creditsByModel`; virtual subagents from `subagents/` (`parent_id` / `spawn_group_id`); `state.json` / `.auth` never read |
 
 Missing source dirs are skipped with a warning (other sources still work).
