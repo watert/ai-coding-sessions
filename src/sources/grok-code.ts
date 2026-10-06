@@ -1811,9 +1811,20 @@ function readCompactionRequests(sessionDir: string): GrokCompactionRecord[] {
 
 // ==================== compact: 新版 segment markdown（CLI ≥ 2026-09-30） ====================
 
-/** segment 转录里的工具调用占位 id；真 id 由 updates.jsonl 的 tool_call 更新回填 */
+/** segment 转录里的工具调用占位 id 前缀；真 id 由 updates.jsonl 的 tool_call 更新回填 */
+const SEGMENT_TOOL_ID_PREFIX = 'grok-seg-';
+
+/** updates.jsonl `tool_call` 更新解析出的工具真值 */
+type GrokToolIndexEntry = {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  /** xAI 后端工具（web / x search）：正文侧常缺，靠 updates 补齐 */
+  backend: boolean;
+};
+
 function grokSegmentToolCallId(sessionId: string, segIndex: number, turn: number, i: number): string {
-  return `grok-seg-${sessionId}-${segIndex}-${turn}-${i}`;
+  return `${SEGMENT_TOOL_ID_PREFIX}${sessionId}-${segIndex}-${turn}-${i}`;
 }
 
 /**
@@ -1872,90 +1883,202 @@ function stripGrokUserPreamble(text: string): string {
 
 /**
  * updates.jsonl 的 `tool_call` 更新 → 按落盘顺序的工具真值队列（真 id / 真名 / 真参数）。
- * compact 前后的调用都在同一份 updates 里，靠顺序与 segment 转录天然对齐。
+ * compact 前后的调用都在同一份 updates 里，靠顺序与 segment 转录 / chat_history 天然对齐。
+ * 这份清单是**权威口径**：grok 自落的 `signals.toolCallCount` 与它逐条一致。
  */
-function readGrokToolCallIndex(sessionDir: string): Array<{ id: string; name: string; args: Record<string, unknown> }> {
-  const out: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+function readGrokToolCallIndex(sessionDir: string): GrokToolIndexEntry[] {
+  const out: GrokToolIndexEntry[] = [];
   for (const row of readUpdatesJsonl(sessionDir)) {
     const update = row?.params?.update;
     if (update?.sessionUpdate !== 'tool_call' || !update.toolCallId) continue;
-    const name = String(update.title || update._meta?.['x.ai/tool']?.name || '');
+    const args = parseGrokRawInput(update.rawInput);
+    const name = grokToolCallDisplayName(update, args);
     if (!name) continue;
-    out.push({ id: String(update.toolCallId), name, args: parseGrokRawInput(update.rawInput) });
+    out.push({
+      id: String(update.toolCallId),
+      name,
+      args,
+      // 只信 _meta.backend：`web_fetch` 之类虽像 web 工具，却是 grok 的本地工具，照常进转录
+      backend: update._meta?.backend === true,
+    });
   }
   return out;
 }
 
 /**
- * 工具真实状态：与 entry 循环共用 `collectToolResultsFromUpdates` 的真值表，
- * 那里已并入 events.jsonl 的 `tool_completed.outcome`（updates 的 status 恒 completed）。
+ * 工具展示名。backend_tool（xAI 的 Web search / X search）的 `title` 是
+ * `'Web search:'`（搜索词为空、名字里带冒号），真名在 `rawInput.variant`（`WebSearch` / `XSearch`）。
  */
+function grokToolCallDisplayName(update: any, args: Record<string, unknown>): string {
+  const variant = typeof args.variant === 'string' ? args.variant : '';
+  if (variant) {
+    if (/^X[A-Z]/.test(variant)) return 'x_' + variant.slice(1).toLowerCase();
+    return variant
+      .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+      .toLowerCase();
+  }
+  const title = String(update?.title || update?._meta?.['x.ai/tool']?.name || '').trim();
+  return title.replace(/[:：]\s*$/, '');
+}
 
-/** 名字序列的 LCS 配对：返回 aIndex → bIndex。长度对不齐时只保已配上的，其余保持占位。 */
+/** 工具真实状态：updates 的 `tool_call_update.status` + events 的 `tool_completed.outcome`（failed 优先） */
+function readGrokToolStatusMap(sessionDir: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const put = (id: string, status: string) => {
+    if (!id || !status) return;
+    const prev = map.get(id);
+    if (!prev || grokToolStatusRank(status) >= grokToolStatusRank(prev)) map.set(id, status);
+  };
+  for (const row of readUpdatesJsonl(sessionDir)) {
+    const update = row?.params?.update;
+    if (update?.sessionUpdate !== 'tool_call_update' || !update.toolCallId) continue;
+    put(String(update.toolCallId), typeof update.status === 'string' ? update.status : '');
+  }
+  for (const row of readGrokToolCompletedEvents(sessionDir)) {
+    if (row.outcome === 'error') put(row.id, 'failed');
+  }
+  return map;
+}
+
+/** events.jsonl 的 `tool_completed`（失败真相：updates 的 status 恒 completed） */
+function readGrokToolCompletedEvents(sessionDir: string): Array<{ id: string; outcome: string }> {
+  const out: Array<{ id: string; outcome: string }> = [];
+  for (const row of readJsonlCached(path.join(sessionDir, 'events.jsonl')) ?? []) {
+    if (row?.type !== 'tool_completed' || !row.tool_call_id) continue;
+    out.push({ id: String(row.tool_call_id), outcome: String(row.outcome || '') });
+  }
+  return out;
+}
+
+/**
+ * 名字序列对齐：返回 aIndex → bIndex。
+ *
+ * 刻意用**顺序贪心**而非 LCS：segment 转录的 `[tool_request:]` 序列与 updates 的 `tool_call`
+ * 序列实测**逐条同名、顺序一致**（pre-compact 就是 updates 的连续前缀），从 cursor 往后找第一个
+ * 同名就够。LCS 只保证长度最优、不保证位置，回溯会把靠后的调用配到 post-compact 区域去
+ * （实测 146→149、153→176），反而让真正的 pre-compact 调用被当成"缺失"再补一遍 → 重复计数。
+ *
+ * 单个名字找不到时不推进 cursor，后续继续往后找，避免一处缺失导致整段错位。
+ */
 function alignToolNameSequence(a: string[], b: string[]): Map<number, number> {
   const pairs = new Map<number, number>();
-  const n = a.length;
-  const m = b.length;
-  if (!n || !m || n * m > 4_000_000) return pairs;
-  // dp[i][j] = a[:i] 与 b[:j] 的 LCS 长度；回溯时同名字优先向上/向左跳
-  const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
-  for (let i = 1; i <= n; i++) {
-    const row = dp[i];
-    const prev = dp[i - 1];
-    for (let j = 1; j <= m; j++) {
-      row[j] = a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], row[j - 1]);
-    }
-  }
-  let i = n;
-  let j = m;
-  while (i > 0 && j > 0) {
-    if (a[i - 1] === b[j - 1]) {
-      pairs.set(i - 1, j - 1);
-      i--;
-      j--;
-    } else if (dp[i - 1][j] >= dp[i][j - 1]) i--;
-    else j--;
+  let j = 0;
+  for (let i = 0; i < a.length; i++) {
+    while (j < b.length && b[j] !== a[i]) j++;
+    if (j >= b.length) break;
+    pairs.set(i, j);
+    j++;
   }
   return pairs;
 }
 
 /**
- * 把 segment 还原出的占位工具调用换成 updates.jsonl 的真值（id / 名称 / 参数）。
- * 实测 compact 前的调用数与转录里的 `[tool_request:]` 数严格一致，故正常情况全量命中；
- * 对不上的保持占位 id，不编造参数。status 不在这里定 —— 统一由 collectToolResultsFromUpdates 给。
+ * 工具调用真值回填（对所有 grok session 生效，不限有无 compact）：
+ *
+ * 1. **占位回填** —— segment 转录还原出的 `grok-seg-*` 占位 id 换成 updates.jsonl 的真 id / 名 / 参数。
+ *    实测 compact 前的调用数与转录的 `[tool_request:]` 数严格一致，正常情况全量命中。
+ * 2. **backend 补齐** —— updates.jsonl 是工具调用的权威清单，但 backend_tool（xAI 的
+ *    `Web search` / `X search`）**不进 segment 转录，compact 时又会从 chat_history 被删**，
+ *    只剩元数据。这类按 updates 序号挂到时间上最近的前一个 assistant step 上。
+ *
+ * status 统一由 `collectToolResultsFromUpdates` 给；补进来的 backend tool 若无终态，
+ * 这里显式补 `completed` —— 不给会被 `applyGrokStaleToolTimeouts` 当成卡死而误报超时失败。
  */
-function backfillSegmentToolCalls(sessionDir: string, entries: any[]): void {
-  const toolCalls: Array<{ call: any; entry: any }> = [];
-  for (const entry of entries) {
-    if (entry?.type !== 'assistant' || !Array.isArray(entry.tool_calls)) continue;
-    for (const call of entry.tool_calls) toolCalls.push({ call, entry });
-  }
-  if (!toolCalls.length) return;
-
+function resolveGrokToolCalls(sessionDir: string, entries: any[]): void {
   const index = readGrokToolCallIndex(sessionDir);
   if (!index.length) return;
-  const pairs = alignToolNameSequence(
-    toolCalls.map((t) => String(t.call?.name || '')),
-    index.map((t) => t.name),
-  );
-  if (!pairs.size) return;
 
-  // 占位 id → 真 id，tool_result 也要跟着换（status 由 collectToolResultsFromUpdates 统一给）
-  const remap = new Map<string, string>();
-  for (const [ai, bi] of pairs) {
-    const { call } = toolCalls[ai];
-    const real = index[bi];
-    const oldId = String(call.id || '');
-    if (!oldId) continue;
-    call.id = real.id;
-    call.name = real.name;
-    if (real.args && Object.keys(real.args).length) call.arguments = real.args;
-    remap.set(oldId, real.id);
+  const toolCalls: Array<{ call: any; entry: any }> = [];
+  const assistants: any[] = [];
+  for (const entry of entries) {
+    if (entry?.type !== 'assistant') continue;
+    assistants.push(entry);
+    if (!Array.isArray(entry.tool_calls)) entry.tool_calls = [];
+    for (const call of entry.tool_calls) toolCalls.push({ call, entry });
+  }
+  if (!assistants.length) return;
+
+  // ---- 1. segment 占位 id → 真值（按工具名 LCS 对齐） ----
+  const placeholders = toolCalls.filter((t) => String(t.call?.id || '').startsWith(SEGMENT_TOOL_ID_PREFIX));
+  if (placeholders.length) {
+    const pairs = alignToolNameSequence(
+      placeholders.map((t) => String(t.call?.name || '')),
+      index.map((t) => t.name),
+    );
+    const remap = new Map<string, string>();
+    for (const [ai, bi] of pairs) {
+      const { call } = placeholders[ai];
+      const real = index[bi];
+      const oldId = String(call.id || '');
+      if (!oldId) continue;
+      call.id = real.id;
+      if (real.args && Object.keys(real.args).length) call.arguments = real.args;
+      remap.set(oldId, real.id);
+    }
+    for (const entry of entries) {
+      if (entry?.type !== 'tool_result' || !entry.tool_call_id) continue;
+      const real = remap.get(String(entry.tool_call_id));
+      if (real) entry.tool_call_id = real;
+    }
+    // 对不上的占位是**无源数据**（转录渲染了但 updates 没记），没有真 id / 参数 / 状态，
+    // 留着只污染统计。走到这里说明 updates 可用，故直接剔除。
+    const stale = new Set(placeholders.filter((_, i) => !pairs.has(i)).map((t) => t.call));
+    if (stale.size) {
+      for (const entry of assistants) {
+        entry.tool_calls = entry.tool_calls.filter((c: any) => !stale.has(c));
+      }
+    }
+  }
+
+  // ---- 2. backend_tool_call entry 的 id 与 updates 共享同一套编号（实测 17/17 全命中），
+  //         故只补它缺的参数/状态，不改 id；改 id 会与第 3 步的补挂重复计数。
+  const indexById = new Map<string, GrokToolIndexEntry>();
+  for (const t of index) indexById.set(t.id, t);
+  const statuses = readGrokToolStatusMap(sessionDir);
+  /** tool_call id → 承载它的 assistant entry（补挂时用它就近落位） */
+  const host = new Map<string, any>();
+  const covered = new Set<string>();
+  for (const t of toolCalls) {
+    const id = String(t.call?.id || '');
+    if (!id) continue;
+    covered.add(id);
+    host.set(id, t.entry);
   }
   for (const entry of entries) {
-    if (entry?.type !== 'tool_result' || !entry.tool_call_id) continue;
-    const real = remap.get(String(entry.tool_call_id));
-    if (real) entry.tool_call_id = real;
+    if (entry?.type !== 'backend_tool_call') continue;
+    const kind = (entry.kind && typeof entry.kind === 'object' ? entry.kind : {}) as Record<string, unknown>;
+    const id = String(kind.id || kind.call_id || kind.toolCallId || '');
+    if (!id) continue;
+    covered.add(id);
+    const real = indexById.get(id);
+    if (real) {
+      // entry 侧的 input 常缺；从 updates 取真参数与状态
+      if (real.args && Object.keys(real.args).length) kind.input = real.args;
+      const status = statuses.get(id);
+      if (status) entry.status = status;
+    }
+  }
+
+  // ---- 3. updates 里有、正文侧完全没出现的调用（compact 吞掉的 backend_tool）按 updates 序号补挂 ----
+  // 从前往后走，维护「最近的前一个已覆盖调用」作为补挂宿主
+  let cursor: any = null;
+  for (const real of index) {
+    if (covered.has(real.id)) {
+      cursor = host.get(real.id) || cursor;
+      continue;
+    }
+    // 就近挂到前一个已覆盖调用的 assistant step；没有就挂到第一个 assistant
+    const target = cursor || assistants[0];
+    target.tool_calls.push({
+      id: real.id,
+      name: real.name,
+      arguments: real.args,
+      // 无结果正文可给；状态缺失时补 completed，否则会被 applyGrokStaleToolTimeouts 误判超时失败
+      status: statuses.get(real.id) || 'completed',
+    });
+    covered.add(real.id);
+    host.set(real.id, target);
+    cursor = target;
   }
 }
 
@@ -1987,9 +2110,7 @@ function readCompactionSegments(sessionDir: string): GrokCompactionRecord[] {
       });
     } catch { /* 跳过损坏的段 */ }
   }
-  if (records.length > 0) {
-    backfillSegmentToolCalls(sessionDir, records.flatMap((r) => r.entries));
-  }
+  // 真 id 回填统一在 listGrokCodeMessages 里对全部 entries 做（那里才看得到 chat_history 侧）
   return records.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 }
 
@@ -2008,7 +2129,8 @@ function isCompactionPrompt(text: string): boolean {
 
 /**
  * `rawInput` 是 Python dict 字面量（`{'target_file': '/a/b'}`），不是 JSON。
- * 先试 JSON，再试单引号字符串转双引号，最后退化成 {raw}（无损，UI 仍能看到原文）。
+ * 先试 JSON，再做 Python→JSON 转换（单引号字符串 + `True/False/None` 字面量），
+ * 最后退化成 {raw}（无损，UI 仍能看到原文）。
  */
 function parseGrokRawInput(raw: unknown): Record<string, unknown> {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
@@ -2025,10 +2147,13 @@ function parseGrokRawInput(raw: unknown): Record<string, unknown> {
   if (direct) return direct;
   // Python 单引号字符串 → JSON 双引号；内部已转义的 \" \\ \n 保持原样
   const quoted = /'((?:[^'\\]|\\.)*)'/g;
-  const converted = raw.replace(quoted, (_, body: string) => {
-    const inner = body.replace(/"/g, '\\"');
-    return `"${inner}"`;
-  });
+  let converted = raw.replace(quoted, (_, body: string) => `"${body.replace(/"/g, '\\"')}"`);
+  // Python 的 True/False/None 不是合法 JSON，光换引号仍会解析失败（grok 的 rawInput 里遍地都是）。
+  // 只替换「作为 dict 值 / list 元素」位置上的裸字面量，字符串内容不受影响。
+  converted = converted.replace(
+    /([:,[]\s*)(True|False|None)(\s*[,}\]])/g,
+    (_, pre: string, kw: string, post: string) => `${pre}${kw === 'True' ? 'true' : kw === 'False' ? 'false' : 'null'}${post}`,
+  );
   const asJson = tryJson(converted);
   if (asJson) return asJson;
   return { raw };
@@ -2402,13 +2527,11 @@ function collectToolResultsFromUpdates(sessionDir: string): Map<string, GrokTool
   }
   // events.jsonl 的 `tool_completed.outcome` 才是失败真相：updates 的 status 恒为 completed，
   // 失败只落在 events 上（compact 前后的调用都在同一份 events 里，故两条路径都受益）
-  for (const row of readJsonlCached(path.join(sessionDir, 'events.jsonl')) ?? []) {
-    if (row?.type !== 'tool_completed' || row.outcome !== 'error') continue;
-    const id = typeof row.tool_call_id === 'string' ? row.tool_call_id : '';
-    if (!id) continue;
-    const prev = map.get(id);
+  for (const ev of readGrokToolCompletedEvents(sessionDir)) {
+    if (ev.outcome !== 'error') continue;
+    const prev = map.get(ev.id);
     const cls = classifyGrokToolFailure({ result: prev?.result });
-    map.set(id, mergeGrokToolResultEntry(prev, {
+    map.set(ev.id, mergeGrokToolResultEntry(prev, {
       status: 'failed',
       ...(cls.kind !== 'unknown' ? { errorKind: cls.kind, errorSeverity: cls.severity } : {}),
     }));
@@ -2689,6 +2812,8 @@ export async function listGrokCodeMessages(params: {
   } else {
     entries = chatEntries;
   }
+  // 工具真值：segment 占位 id → updates 真 id；正文侧缺失的 backend_tool 按 updates 序号补挂
+  resolveGrokToolCalls(dir, entries);
 
   const seamByEntryIndex = new Map<number, GrokCompactionRecord>();
   for (const s of compactSeamEntryIndexes) {

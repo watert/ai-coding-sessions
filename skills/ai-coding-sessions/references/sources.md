@@ -33,7 +33,12 @@
 | 缝合 | 去 system + 去末尾 compaction prompt | 段序直拼（段尾即缝合点） |
 
 - **`compaction_checkpoints/<uuid>.json` 的 `compacted_history` 不是 pre-compact** —— 只有 5 条，是 compact **后**的重建上下文（system + preamble + 最后一条 query + 续写摘要 + reminder）。「列表里只剩最后一条 prompt」就是这么来的，别拿它当 compact 前数据。
-- **工具真值不靠 markdown**：`[tool_request:]` 后面是 `- key: value` 渲染（有损）。真 id / 真名 / 真参数在 `updates.jsonl` 的 `tool_call` 更新里（`toolCallId` / `title` / `rawInput`，`rawInput` 是 **Python dict 字面量** `{'k': 'v'}` 不是 JSON），按顺序与转录的 `[tool_request:]` 序列做 LCS 对齐回填。实测 compact 前后调用数与转录严格一致，全量命中。
+- **工具真值不靠 markdown**：`[tool_request:]` 后面是 `- key: value` 渲染（有损）。真 id / 真名 / 真参数在 `updates.jsonl` 的 `tool_call` 更新里（`toolCallId` / `title` / `rawInput`）。**`updates.jsonl` 是工具调用的权威清单** —— grok 自落的 `signals.toolCallCount` 与它逐条一致，对账就拿它当基准。
+  - 对齐用**顺序贪心**（从 cursor 往后找第一个同名），不要用 LCS：LCS 只保证长度最优不保证位置，会把靠后的调用配到 post-compact 区域去（实测 146→149、153→176），真正的 pre-compact 调用反而被当成"缺失"再补一遍 → 重复计数。
+  - `rawInput` 是 **Python dict 字面量** `{'variant': 'WebSearch', 'backend': True}`，不是 JSON。`True/False/None` 必须转成小写，否则整个参数退化成 `{raw}`（grok 的 rawInput 里遍地都是布尔值）。
+  - `backend_tool`（xAI 的 `Web search` / `X search`，`_meta.backend === true`）**不进转录、compact 时还会从 chat_history 被删**，只剩 updates 元数据 → 按 updates 序号就近补挂到前一个 assistant step。它的 `title` 是 `'Web search:'`（搜索词为空），真名在 `rawInput.variant`。
+  - 补挂的调用**必须显式给 status**（缺失时补 `completed`），否则会被 `applyGrokStaleToolTimeouts` 当成卡死而误报超时失败。
+  - 转录渲染了但 updates 没记的占位（对不齐的 `grok-seg-*`）直接剔除 —— 无真 id / 参数 / 状态，留着只污染统计。
 - **失败状态在 `events.jsonl`**：`tool_completed.outcome = 'error'`；`updates.jsonl` 的 `tool_call_update.status` **恒为 `completed`**，只信它会把 tool 失败统计全算成 0。
 - **prompt 墙钟**：`updates.jsonl` 的 `_meta.turnStartMs` 覆盖 compact 前后全部轮次（`events.jsonl` 的 `turn_started` 是等价备份），第 N 个 `<user_query>` 对第 N 个 turn 起点。
 - **改了 grok 解析器后缓存不会自动失效**（grok 的 `dirty_mark` 只看 `last_active` + `updates.jsonl` 大小，解析器变更不动这两个）—— 首次上线要 `sync --full` 或 `?reconvert=1` 刷一遍，否则列表还是旧值。

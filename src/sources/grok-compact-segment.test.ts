@@ -227,12 +227,49 @@ describe('新版 compact session 还原', () => {
       postChat: [],
       toolCalls: [
         { id: 'call-b-0', name: 'read_file', rawInput: "{'target_file': '/nope'}", outcome: 'error' },
-        { id: 'call-b-1', name: 'grep', rawInput: "{'pattern': 'x'}" },
+        { id: 'call-b-1', name: 'run_terminal_command', rawInput: "{'command': 'ls'}" },
       ],
     });
     const msgs = await listGrokCodeMessages({ sessionId: 'seg-2', sessionDir: dir });
     const toolCalls = msgs.flatMap((m) => m.toolCalls || []);
     expect(toolCalls.map((t) => t.status)).toEqual(['failed', 'completed']);
+  });
+
+  it('正文侧没有的 backend_tool 从 updates 补挂，且状态缺失时补 completed（不误判超时）', async () => {
+    const dir = writeSegmentSession('seg-backend', {
+      postChat: [],
+      toolCalls: [
+        { id: 'call-c-0', name: 'read_file', rawInput: "{'target_file': '/repo/SKILL.md'}" },
+        { id: 'call-c-1', name: 'run_terminal_command', rawInput: "{'command': 'ls'}" },
+        // 两次 Web search + 一次 X search：updates 里有（_meta.backend），但转录不渲染、chat_history 也没有
+        { id: 'ws_t1_call-m-3', name: 'Web search:', rawInput: "{'variant': 'WebSearch', 'backend': True}" },
+        { id: 'ws_t1_call-m-4', name: 'Web search:', rawInput: "{'variant': 'WebSearch', 'backend': True}" },
+        { id: 'ws_t2_call-m-7', name: 'X search:', rawInput: "{'variant': 'XSearch', 'backend': True}" },
+      ],
+    });
+    const msgs = await listGrokCodeMessages({ sessionId: 'seg-backend', sessionDir: dir });
+    const toolCalls = msgs.flatMap((m) => m.toolCalls || []);
+    // 计数以 updates 权威清单为准：转录的 2 次 + 补挂的 3 次
+    expect(toolCalls).toHaveLength(5);
+    // 展示名从 rawInput.variant 归一（title 是 'Web search:' 这种空搜索词）
+    expect(toolCalls.map((t) => t.name)).toEqual([
+      'read_file', 'run_terminal_command', 'web_search', 'web_search', 'x_search',
+    ]);
+    // 补挂的都有真 id；状态缺失补 completed，避免被 applyGrokStaleToolTimeouts 判成超时失败
+    expect(toolCalls.slice(2).every((t) => t.toolCallId.startsWith('ws_'))).toBe(true);
+    expect(toolCalls.every((t) => t.status === 'completed')).toBe(true);
+  });
+
+  it('转录渲染了但 updates 没记的占位被剔除，不留无源数据', async () => {
+    // md 转录有 read_file + run_terminal_command，但 updates 只记了 read_file
+    const dir = writeSegmentSession('seg-stale', {
+      postChat: [],
+      toolCalls: [{ id: 'call-d-0', name: 'read_file', rawInput: "{'target_file': '/repo'}" }],
+    });
+    const msgs = await listGrokCodeMessages({ sessionId: 'seg-stale', sessionDir: dir });
+    const toolCalls = msgs.flatMap((m) => m.toolCalls || []);
+    expect(toolCalls).toHaveLength(1);
+    expect(toolCalls[0].toolCallId).toBe('call-d-0');
   });
 
   it('多段 segment：每段尾插一条 compact 消息', async () => {
