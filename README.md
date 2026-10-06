@@ -252,7 +252,7 @@ Typical baseline on a real machine (Sep 2026, ~850 cached sessions): total run <
 | `opencode` | OpenCode SQLite (`opencode db path`) | Full fidelity (real usage, step timing, subagents) |
 | `claude` | `~/.claude/` history + project JSONL | Subagents under session dirs; main-chain de-dup for long sessions |
 | `kimi` | `~/.kimi-code/` index + wire.jsonl | Virtual subagent sessions (`parent_id` / `spawn_group_id`) |
-| `grok` | `~/.grok/sessions/` | Real usage when present; else `usage_source=estimate` (multi-turn context accumulate) |
+| `grok` | `~/.grok/sessions/` | Real usage when present; else `usage_source=estimate` (multi-turn context accumulate). Pre-compact history from either `compaction_requests/<uuid>.json` (CLI ≤ 2026-09-29) or `compaction/segment_NNN.md` (≥ 09-30, parsed in `grok-compact-segment.ts`; tool id/args backfilled from `updates.jsonl`); tool failure from `events.jsonl` `outcome=error` |
 | `codex` | `~/.codex/` state sqlite + rollout JSONL / `.jsonl.zst` | Compact / rollback aware; zstd may need `zstd` CLI |
 | `zcode` | `~/.zcode/cli/db/db.sqlite` | |
 | `workbuddy` | `~/.workbuddy/workbuddy.db` + project JSONL | Virtual subagents (`Agent` tool → `projects/.../<sid>/subagents/agent-*.jsonl`) |

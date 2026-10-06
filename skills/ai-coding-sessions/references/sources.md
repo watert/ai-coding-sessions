@@ -7,7 +7,7 @@
 | `opencode` | OpenCode SQLite（`opencode db path`） | `opencode.ts` + 统一层 |
 | `claude` | `~/.claude/` history + project JSONL | `claude-code.ts` + `claude-main-chain.ts` + `claude-source.ts` |
 | `kimi` | `~/.kimi-code/` index + wire.jsonl | `kimi-code.ts` + `kimi-source.ts`（含 subagent 虚拟 session）。`prompt.steered` / `turn.steer(origin=user)` → `insert`；`turn.cancel` + `injection.variant=interruption` → `interrupt` |
-| `grok` | `~/.grok/sessions/` | `grok-code.ts` + `grok-source.ts`（真实 usage；cost 优先 costUsdTicks；旧 → `usage_source=estimate`）。while-working 前缀 → `insert`；`prior_turn_interrupt=mid_turn_abort` → `interrupt` |
+| `grok` | `~/.grok/sessions/` | `grok-code.ts` + `grok-source.ts`（真实 usage；cost 优先 costUsdTicks；旧 → `usage_source=estimate`）。while-working 前缀 → `insert`；`prior_turn_interrupt=mid_turn_abort` → `interrupt`。**compact 前历史双格式**（见下方「grok compact 前历史还原」） |
 | `codex` | `~/.codex/` state sqlite + rollout JSONL/`.jsonl.zst` | `codex-code.ts` + `codex-source.ts` |
 | `zcode` | `~/.zcode/cli/db/db.sqlite` | `zcode-code.ts` + `zcode-source.ts` |
 | `workbuddy` | `~/.workbuddy/workbuddy.db` + `projects/<hash>/<sid>.jsonl` + `.../<sid>/subagents/agent-*.jsonl` | `workbuddy-code.ts` + `workbuddy-source.ts`（`Agent` tool → 虚拟 subagent，`parent_id` / `spawn_group_id`）；时序/日志排查见 [workbuddy-internals.md](./workbuddy-internals.md) |
@@ -20,6 +20,23 @@
 路径均基于 `os.homedir()` + `path.join`；缺目录时跳过并 warn，其它 source 仍可用。
 
 > ⚠️ **dsh 上游处于「开发者预览」，官方明确未来会有破坏兼容性的变更**（事实快照: 2026-09-15; 上游版本 `0.1.5-rc.2`）。会话格式代会 bump（当前 `SESSION_FORMAT_VERSION = 3`）—— **解析开始报错或漏字段时，先查上游 `docs/session-format-status.zh.md` 确认格式代**，再决定要不要补 `session-format-vN-to-vM` 迁移分支，别靠改字段猜测。
+
+### grok compact 前历史还原
+
+`chat_history.jsonl` 在 compact 后只剩「续写摘要 + 之后的消息」，pre-compact 得从旁路捞。**grok CLI 换过一次落盘格式**（分界 ~2026-09-30），两条路都得认：
+
+| | 旧版（≤ 09-29） | 新版（≥ 09-30） |
+|---|---|---|
+| 落盘 | `compaction_requests/<uuid>.json` 的 `chat_history` | `compaction/segment_NNN.md` 的 `## Verbatim turns` |
+| 形态 | 完整 wire entries | markdown 转录（`### Turn N (System/Human/Assistant/Function)`） |
+| 解析 | 直接当 entries 用 | `grok-compact-segment.ts` 解析 → 合成 wire entries |
+| 缝合 | 去 system + 去末尾 compaction prompt | 段序直拼（段尾即缝合点） |
+
+- **`compaction_checkpoints/<uuid>.json` 的 `compacted_history` 不是 pre-compact** —— 只有 5 条，是 compact **后**的重建上下文（system + preamble + 最后一条 query + 续写摘要 + reminder）。「列表里只剩最后一条 prompt」就是这么来的，别拿它当 compact 前数据。
+- **工具真值不靠 markdown**：`[tool_request:]` 后面是 `- key: value` 渲染（有损）。真 id / 真名 / 真参数在 `updates.jsonl` 的 `tool_call` 更新里（`toolCallId` / `title` / `rawInput`，`rawInput` 是 **Python dict 字面量** `{'k': 'v'}` 不是 JSON），按顺序与转录的 `[tool_request:]` 序列做 LCS 对齐回填。实测 compact 前后调用数与转录严格一致，全量命中。
+- **失败状态在 `events.jsonl`**：`tool_completed.outcome = 'error'`；`updates.jsonl` 的 `tool_call_update.status` **恒为 `completed`**，只信它会把 tool 失败统计全算成 0。
+- **prompt 墙钟**：`updates.jsonl` 的 `_meta.turnStartMs` 覆盖 compact 前后全部轮次（`events.jsonl` 的 `turn_started` 是等价备份），第 N 个 `<user_query>` 对第 N 个 turn 起点。
+- **改了 grok 解析器后缓存不会自动失效**（grok 的 `dirty_mark` 只看 `last_active` + `updates.jsonl` 大小，解析器变更不动这两个）—— 首次上线要 `sync --full` 或 `?reconvert=1` 刷一遍，否则列表还是旧值。
 
 ### 环境变量覆盖（对齐 [ccusage](https://github.com/ccusage/ccusage) 习惯）
 

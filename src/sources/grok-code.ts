@@ -1,12 +1,13 @@
 /**
  * Grok Build CLI 本地数据访问服务
  * 读取 ~/.grok/sessions/<encoded-cwd>/<session-uuid>/ 下的:
- *   summary.json + chat_history.jsonl + compaction_requests/ (compact 前原始消息)
+ *   summary.json + chat_history.jsonl + compaction/ + compaction_checkpoints/ (compact 前原始消息)
  * 参考 Kimi Code 集成方式 (issues/2)
  *
- * compact 数据还原: chat_history.jsonl compact 后旧消息被替换为续写摘要;
- * compaction_requests/<uuid>.json 的 chat_history 字段保存了 compact 前的完整消息,
- * listGrokCodeMessages 会自动合并还原。
+ * compact 数据还原: chat_history.jsonl compact 后旧消息被替换为续写摘要, pre-compact 得从旁路捞回。
+ * CLI 换过两种落盘（见 grok-compact-segment.ts）, listGrokCodeMessages 按可用的一种自动合并:
+ * - 旧版 (≤ 2026-09-29): compaction_requests/<uuid>.json 的 chat_history（完整 wire entries）
+ * - 新版 (≥ 2026-09-30): compaction/segment_NNN.md 的 markdown 转录 + updates.jsonl 的 tool_call 回填
  *
  * TODO(issue #16): grok-build@3af4d5d3 (2026-07-21) 起 updates.jsonl 的 turn_completed
  * 携带真实 PromptUsage（input/output/cache/reasoning/costUsdTicks）。优先 tryReadGrokRealUsage；
@@ -23,6 +24,7 @@ import fs from 'fs';
 import path from 'path';
 import { createHash } from 'crypto';
 import { resolveDataRoot, resolveHomeDir } from '../lib/home-paths';
+import { parseGrokSegmentMarkdown, type GrokSegmentTurn } from './grok-compact-segment';
 import type { UserQueueOrigin } from './types';
 
 /** Grok sessions 根：GROK_HOME → ~/.grok/sessions（env 可指 ~/.grok 或 sessions 目录） */
@@ -257,7 +259,10 @@ export type GrokWallClockEvents = {
   toolTimes: Map<string, { start: number; end?: number }>;
 };
 
-/** compaction_requests 元数据（用于 meta + 详情缝合点消息） */
+/** compact 记录来源：`compaction_requests` = 旧版 wire 原始 chat_history；`segment_md` = 新版 markdown 转录 */
+export type GrokCompactionRecordSource = 'compaction_requests' | 'segment_md';
+
+/** compact 元数据（用于 meta + 详情缝合点消息） */
 export type GrokCompactionRecord = {
   requestId: string;
   createdAt: string;
@@ -267,6 +272,10 @@ export type GrokCompactionRecord = {
   summary?: string;
   error?: string | null;
   entries: any[];
+  /** 决定 merge 策略：旧版 entries 需剔 system/compaction prompt 并「续写摘要后追加」，新版按段序直拼 */
+  source: GrokCompactionRecordSource;
+  /** segment_NNN 的序号（仅 segment_md） */
+  index?: number;
 };
 
 export type GrokCompactionMeta = {
@@ -1220,9 +1229,10 @@ export function isGrokCompactionText(text: string): boolean {
   return /^\[Context Compacted\]/i.test((text || '').trim());
 }
 
-/** session compact 元数据：compaction_requests 优先，signals 兜底计数 */
+/** session compact 元数据：compaction_requests 优先（无则 segment markdown），signals 兜底计数 */
 export function getGrokCompactionMeta(sessionDir: string): GrokCompactionMeta {
-  const records = readCompactionRequests(sessionDir);
+  const fromRequests = readCompactionRequests(sessionDir);
+  const records = fromRequests.length > 0 ? fromRequests : readCompactionSegments(sessionDir);
   const signals = readGrokSignals(sessionDir);
   const okRecords = records.filter((r) => !r.error || r.summary);
   const fromReqs = okRecords.length;
@@ -1766,7 +1776,7 @@ async function readChatHistory(sessionDir: string): Promise<any[]> {
   return (await readJsonlCachedAsync(p)) ?? [];
 }
 
-/** 读取 compaction_requests 目录，返回按 created_at 升序的 pre-compact 记录 */
+/** 读取 compaction_requests 目录（grok CLI 旧版 ≤ 2026-09-29），返回按 created_at 升序的 pre-compact 记录 */
 function readCompactionRequests(sessionDir: string): GrokCompactionRecord[] {
   const dir = path.join(sessionDir, 'compaction_requests');
   if (!fs.existsSync(dir)) return [];
@@ -1790,12 +1800,197 @@ function readCompactionRequests(sessionDir: string): GrokCompactionRecord[] {
           summary: typeof data.summary === 'string' ? data.summary : undefined,
           error: data.error == null ? null : String(data.error),
           entries: data.chat_history,
+          source: 'compaction_requests',
         });
       } catch { /* 跳过损坏文件 */ }
     }
   } catch { return []; }
   results.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   return results;
+}
+
+// ==================== compact: 新版 segment markdown（CLI ≥ 2026-09-30） ====================
+
+/** segment 转录里的工具调用占位 id；真 id 由 updates.jsonl 的 tool_call 更新回填 */
+function grokSegmentToolCallId(sessionId: string, segIndex: number, turn: number, i: number): string {
+  return `grok-seg-${sessionId}-${segIndex}-${turn}-${i}`;
+}
+
+/**
+ * segment turn 序列 → wire 形状 entries，让下游 entry 循环零改动复用。
+ * - System / 纯 preamble 的 Human：原样带出，下游既有 isGrokSyntheticUserText 判定会跳过
+ * - Assistant：文本 + 工具调用占位（参数留空，等 updates 回填）
+ * - Function：FIFO 配给最早的未配对 tool_call（markdown 严格按「请求→回包」顺序渲染）
+ */
+function grokSegmentTurnsToEntries(
+  turns: GrokSegmentTurn[],
+  sessionId: string,
+  segIndex: number,
+): any[] {
+  const entries: any[] = [];
+  const pending: string[] = [];
+  for (let ti = 0; ti < turns.length; ti++) {
+    const turn = turns[ti];
+    if (turn.kind === 'function') {
+      const callId = pending.shift();
+      if (!callId) continue; // 无对应请求（markdown 截断）→ 丢弃，避免造出无主 tool_result
+      entries.push({ type: 'tool_result', tool_call_id: callId, content: turn.text });
+      continue;
+    }
+    if (turn.kind === 'system') {
+      entries.push({ type: 'system', content: turn.text });
+      continue;
+    }
+    if (turn.kind === 'human') {
+      // 首个 turn 可能把 <user_info>/<rules> 前言与 <user_query> 渲染进同一条 Human，
+      // 不剥前言就会被 isGrokSyntheticUserText 当 synthetic 整条丢掉（prompt 就没了）
+      const text = stripGrokUserPreamble(turn.text) || turn.text;
+      entries.push({
+        type: 'user',
+        content: [{ type: 'text', text }],
+        ...(/<user_query>/.test(text) ? {} : { synthetic_reason: 'system_reminder' }),
+      });
+      continue;
+    }
+    const toolCalls = turn.tools.map((name, i) => {
+      const id = grokSegmentToolCallId(sessionId, segIndex, turn.n, i);
+      pending.push(id);
+      return { id, name, arguments: '' };
+    });
+    entries.push({ type: 'assistant', content: turn.text, tool_calls: toolCalls });
+  }
+  return entries;
+}
+
+/** 剥掉 user 前言块（<user_info> / <system-reminder>），只留 <user_query> 等真内容 */
+function stripGrokUserPreamble(text: string): string {
+  return (text || '')
+    .replace(/<user_info>[\s\S]*?<\/user_info>/gi, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+    .trim();
+}
+
+/**
+ * updates.jsonl 的 `tool_call` 更新 → 按落盘顺序的工具真值队列（真 id / 真名 / 真参数）。
+ * compact 前后的调用都在同一份 updates 里，靠顺序与 segment 转录天然对齐。
+ */
+function readGrokToolCallIndex(sessionDir: string): Array<{ id: string; name: string; args: Record<string, unknown> }> {
+  const out: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+  for (const row of readUpdatesJsonl(sessionDir)) {
+    const update = row?.params?.update;
+    if (update?.sessionUpdate !== 'tool_call' || !update.toolCallId) continue;
+    const name = String(update.title || update._meta?.['x.ai/tool']?.name || '');
+    if (!name) continue;
+    out.push({ id: String(update.toolCallId), name, args: parseGrokRawInput(update.rawInput) });
+  }
+  return out;
+}
+
+/**
+ * 工具真实状态：与 entry 循环共用 `collectToolResultsFromUpdates` 的真值表，
+ * 那里已并入 events.jsonl 的 `tool_completed.outcome`（updates 的 status 恒 completed）。
+ */
+
+/** 名字序列的 LCS 配对：返回 aIndex → bIndex。长度对不齐时只保已配上的，其余保持占位。 */
+function alignToolNameSequence(a: string[], b: string[]): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const n = a.length;
+  const m = b.length;
+  if (!n || !m || n * m > 4_000_000) return pairs;
+  // dp[i][j] = a[:i] 与 b[:j] 的 LCS 长度；回溯时同名字优先向上/向左跳
+  const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = 1; i <= n; i++) {
+    const row = dp[i];
+    const prev = dp[i - 1];
+    for (let j = 1; j <= m; j++) {
+      row[j] = a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], row[j - 1]);
+    }
+  }
+  let i = n;
+  let j = m;
+  while (i > 0 && j > 0) {
+    if (a[i - 1] === b[j - 1]) {
+      pairs.set(i - 1, j - 1);
+      i--;
+      j--;
+    } else if (dp[i - 1][j] >= dp[i][j - 1]) i--;
+    else j--;
+  }
+  return pairs;
+}
+
+/**
+ * 把 segment 还原出的占位工具调用换成 updates.jsonl 的真值（id / 名称 / 参数）。
+ * 实测 compact 前的调用数与转录里的 `[tool_request:]` 数严格一致，故正常情况全量命中；
+ * 对不上的保持占位 id，不编造参数。status 不在这里定 —— 统一由 collectToolResultsFromUpdates 给。
+ */
+function backfillSegmentToolCalls(sessionDir: string, entries: any[]): void {
+  const toolCalls: Array<{ call: any; entry: any }> = [];
+  for (const entry of entries) {
+    if (entry?.type !== 'assistant' || !Array.isArray(entry.tool_calls)) continue;
+    for (const call of entry.tool_calls) toolCalls.push({ call, entry });
+  }
+  if (!toolCalls.length) return;
+
+  const index = readGrokToolCallIndex(sessionDir);
+  if (!index.length) return;
+  const pairs = alignToolNameSequence(
+    toolCalls.map((t) => String(t.call?.name || '')),
+    index.map((t) => t.name),
+  );
+  if (!pairs.size) return;
+
+  // 占位 id → 真 id，tool_result 也要跟着换（status 由 collectToolResultsFromUpdates 统一给）
+  const remap = new Map<string, string>();
+  for (const [ai, bi] of pairs) {
+    const { call } = toolCalls[ai];
+    const real = index[bi];
+    const oldId = String(call.id || '');
+    if (!oldId) continue;
+    call.id = real.id;
+    call.name = real.name;
+    if (real.args && Object.keys(real.args).length) call.arguments = real.args;
+    remap.set(oldId, real.id);
+  }
+  for (const entry of entries) {
+    if (entry?.type !== 'tool_result' || !entry.tool_call_id) continue;
+    const real = remap.get(String(entry.tool_call_id));
+    if (real) entry.tool_call_id = real;
+  }
+}
+
+/** 读取 compaction/segment_*.md（grok CLI 新版），每段 = 一次 compact 前的完整转录 */
+function readCompactionSegments(sessionDir: string): GrokCompactionRecord[] {
+  const dir = path.join(sessionDir, 'compaction');
+  if (!fs.existsSync(dir)) return [];
+  const records: GrokCompactionRecord[] = [];
+  let files: string[];
+  try {
+    files = fs.readdirSync(dir).filter((f) => /^segment_\d+\.md$/.test(f));
+  } catch {
+    return [];
+  }
+  for (const file of files.sort()) {
+    try {
+      const seg = parseGrokSegmentMarkdown(fs.readFileSync(path.join(dir, file), 'utf-8'), file);
+      if (!seg || !seg.turns.length) continue;
+      const entries = grokSegmentTurnsToEntries(seg.turns, path.basename(sessionDir), seg.index);
+      if (!entries.length) continue;
+      records.push({
+        requestId: `segment-${seg.index}`,
+        createdAt: seg.createdAt || '',
+        createdAtMs: seg.createdAtMs,
+        summary: seg.summary,
+        entries,
+        source: 'segment_md',
+        index: seg.index,
+      });
+    } catch { /* 跳过损坏的段 */ }
+  }
+  if (records.length > 0) {
+    backfillSegmentToolCalls(sessionDir, records.flatMap((r) => r.entries));
+  }
+  return records.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 }
 
 /** 从 entry 提取文本内容（用于判断续写摘要等） */
@@ -1809,6 +2004,34 @@ function getEntryText(e: any): string {
 /** 是否为 compaction prompt（compact 时发给 LLM 的摘要请求，不是真实用户消息） */
 function isCompactionPrompt(text: string): boolean {
   return /^Your task is to produce a faithful, concise summary/i.test((text || '').trim());
+}
+
+/**
+ * `rawInput` 是 Python dict 字面量（`{'target_file': '/a/b'}`），不是 JSON。
+ * 先试 JSON，再试单引号字符串转双引号，最后退化成 {raw}（无损，UI 仍能看到原文）。
+ */
+function parseGrokRawInput(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  const tryJson = (s: string): Record<string, unknown> | null => {
+    try {
+      const v = JSON.parse(s || '{}');
+      return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryJson(raw);
+  if (direct) return direct;
+  // Python 单引号字符串 → JSON 双引号；内部已转义的 \" \\ \n 保持原样
+  const quoted = /'((?:[^'\\]|\\.)*)'/g;
+  const converted = raw.replace(quoted, (_, body: string) => {
+    const inner = body.replace(/"/g, '\\"');
+    return `"${inner}"`;
+  });
+  const asJson = tryJson(converted);
+  if (asJson) return asJson;
+  return { raw };
 }
 
 /** updates.jsonl 的 method 两种：session/update（主流）与 _x.ai/session/update（turn_completed 等） */
@@ -2177,6 +2400,19 @@ function collectToolResultsFromUpdates(sessionDir: string): Map<string, GrokTool
       map.set(id, mergeGrokToolResultEntry(map.get(id), { result, status }));
     }
   }
+  // events.jsonl 的 `tool_completed.outcome` 才是失败真相：updates 的 status 恒为 completed，
+  // 失败只落在 events 上（compact 前后的调用都在同一份 events 里，故两条路径都受益）
+  for (const row of readJsonlCached(path.join(sessionDir, 'events.jsonl')) ?? []) {
+    if (row?.type !== 'tool_completed' || row.outcome !== 'error') continue;
+    const id = typeof row.tool_call_id === 'string' ? row.tool_call_id : '';
+    if (!id) continue;
+    const prev = map.get(id);
+    const cls = classifyGrokToolFailure({ result: prev?.result });
+    map.set(id, mergeGrokToolResultEntry(prev, {
+      status: 'failed',
+      ...(cls.kind !== 'unknown' ? { errorKind: cls.kind, errorSeverity: cls.severity } : {}),
+    }));
+  }
   return map;
 }
 
@@ -2389,8 +2625,53 @@ export async function listGrokCodeMessages(params: {
   /** 每个 compact 缝合点：处理完该 entry 下标后插入 compact 消息 */
   const compactSeamEntryIndexes: Array<{ entryIndex: number; rec: GrokCompactionRecord }> = [];
   let entries: any[];
-  if (compactionReqs.length > 0) {
-    // 最早一次 compact 的 chat_history：去 system prompt + 去末尾 compaction prompt
+  /**
+   * 后续 compact 及当前 chat_history：找到续写摘要后的新消息追加。
+   * `dedupeTailQuery` 仅 segment 路径需要：compact 后的 chat_history 会**保留 compact 前的最后一条
+   * user query**，而 segment 转录里也有它，不跳一次就会重复。老路径的 target 来自
+   * compaction_requests，不存在这个重叠，保持原行为。
+   */
+  const appendAfterContinuation = (target: any[], source: any[], dedupeTailQuery = false) => {
+    let found = false;
+    for (const e of source) {
+      if (!found) {
+        if (isGrokContinuationSummary(getEntryText(e))) { found = true; }
+        continue;
+      }
+      target.push(e);
+    }
+    // 安全兜底：若未找到续写摘要标记，退回全量追加
+    if (!found) {
+      const tail = dedupeTailQuery
+        ? [...target].reverse().find((e) => e?.type === 'user')
+        : undefined;
+      const tailText = tail ? getEntryText(tail) : '';
+      let skipped = false;
+      for (const e of source) {
+        if (e.type === 'system') continue;
+        if (!skipped && tailText && e.type === 'user' && getEntryText(e) === tailText) {
+          skipped = true;
+          continue;
+        }
+        target.push(e);
+      }
+    }
+  };
+  /** 记录缝合点：处理完 entries 末条后插入该次 compact 的合成消息 */
+  const pushSeam = (rec: GrokCompactionRecord) => {
+    if (entries.length > 0) compactSeamEntryIndexes.push({ entryIndex: entries.length - 1, rec });
+  };
+
+  if (compactionReqs.length > 0 && compactionReqs[0].source === 'segment_md') {
+    // 新版：每段 markdown 就是该次 compact 前的完整转录，段序直拼即可（段尾 = 缝合点）
+    entries = [];
+    for (const rec of compactionReqs) {
+      entries.push(...rec.entries);
+      pushSeam(rec);
+    }
+    appendAfterContinuation(entries, chatEntries, true);
+  } else if (compactionReqs.length > 0) {
+    // 旧版：最早一次 compact 的 chat_history：去 system prompt + 去末尾 compaction prompt
     const first = compactionReqs[0].entries;
     entries = first.filter((e: any, i: number) => {
       if (e.type === 'system') return false;
@@ -2399,37 +2680,10 @@ export async function listGrokCodeMessages(params: {
         && isCompactionPrompt(getEntryText(e))) return false;
       return true;
     });
-    if (entries.length > 0) {
-      compactSeamEntryIndexes.push({
-        entryIndex: entries.length - 1,
-        rec: compactionReqs[0],
-      });
-    }
-    // 后续 compact 及当前 chat_history：找到续写摘要后的新消息追加
-    const appendAfterContinuation = (target: any[], source: any[]) => {
-      let found = false;
-      for (const e of source) {
-        if (!found) {
-          if (isGrokContinuationSummary(getEntryText(e))) { found = true; }
-          continue;
-        }
-        target.push(e);
-      }
-      // 安全兜底：若未找到续写摘要标记，退回全量追加
-      if (!found) {
-        for (const e of source) {
-          if (e.type !== 'system') target.push(e);
-        }
-      }
-    };
+    pushSeam(compactionReqs[0]);
     for (let i = 1; i < compactionReqs.length; i++) {
       appendAfterContinuation(entries, compactionReqs[i].entries);
-      if (entries.length > 0) {
-        compactSeamEntryIndexes.push({
-          entryIndex: entries.length - 1,
-          rec: compactionReqs[i],
-        });
-      }
+      pushSeam(compactionReqs[i]);
     }
     appendAfterContinuation(entries, chatEntries);
   } else {
