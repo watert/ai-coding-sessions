@@ -1814,6 +1814,17 @@ function readCompactionRequests(sessionDir: string): GrokCompactionRecord[] {
 /** segment 转录里的工具调用占位 id 前缀；真 id 由 updates.jsonl 的 tool_call 更新回填 */
 const SEGMENT_TOOL_ID_PREFIX = 'grok-seg-';
 
+/**
+ * backend tool（ws_/ctc_ 前缀）子动作 id → 轮次 key，非 backend 返回 null。
+ * 服务端 agentic sampler 在一次模型响应里 fan-out 多个子动作（search/open_page 各一条），
+ * id 形如 `ws_<响应id>_call-<call组>-<全局工具序号>`；同 (类型, 响应id, call组) = 一轮搜索。
+ * （id 由服务端生成、CLI 原样透传，见 grok-build xai-grok-sampler responses.rs）
+ */
+export function grokBackendToolRoundKey(toolCallId: string): string | null {
+  const m = /^(ws|ctc)_(.+?)_(call-.+?)-\d+$/.exec(toolCallId || '');
+  return m ? `${m[1]}|${m[2]}|${m[3]}` : null;
+}
+
 /** updates.jsonl `tool_call` 更新解析出的工具真值 */
 type GrokToolIndexEntry = {
   id: string;
@@ -2052,8 +2063,20 @@ function resolveGrokToolCalls(sessionDir: string, entries: any[]): void {
     covered.add(id);
     const real = indexById.get(id);
     if (real) {
-      // entry 侧的 input 常缺；从 updates 取真参数与状态
-      if (real.args && Object.keys(real.args).length) kind.input = real.args;
+      // 参数优先用 entry 独有的 action（query/url 是子动作级真信息）；
+      // updates 的 rawInput 只有 {variant, backend}，作兜底
+      const action = (kind.action && typeof kind.action === 'object'
+        ? kind.action
+        : null) as Record<string, unknown> | null;
+      const actionArgs: Record<string, unknown> = action
+        ? {
+          ...(typeof action.type === 'string' ? { action: action.type } : {}),
+          ...(typeof action.query === 'string' ? { query: action.query } : {}),
+          ...(typeof action.url === 'string' ? { url: action.url } : {}),
+        }
+        : {};
+      if (Object.keys(actionArgs).length) kind.input = actionArgs;
+      else if (real.args && Object.keys(real.args).length) kind.input = real.args;
       const status = statuses.get(id);
       if (status) entry.status = status;
     }

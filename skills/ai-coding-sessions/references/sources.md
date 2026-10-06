@@ -36,7 +36,8 @@
 - **工具真值不靠 markdown**：`[tool_request:]` 后面是 `- key: value` 渲染（有损）。真 id / 真名 / 真参数在 `updates.jsonl` 的 `tool_call` 更新里（`toolCallId` / `title` / `rawInput`）。**`updates.jsonl` 是工具调用的权威清单** —— grok 自落的 `signals.toolCallCount` 与它逐条一致，对账就拿它当基准。
   - 对齐用**顺序贪心**（从 cursor 往后找第一个同名），不要用 LCS：LCS 只保证长度最优不保证位置，会把靠后的调用配到 post-compact 区域去（实测 146→149、153→176），真正的 pre-compact 调用反而被当成"缺失"再补一遍 → 重复计数。
   - `rawInput` 是 **Python dict 字面量** `{'variant': 'WebSearch', 'backend': True}`，不是 JSON。`True/False/None` 必须转成小写，否则整个参数退化成 `{raw}`（grok 的 rawInput 里遍地都是布尔值）。
-  - `backend_tool`（xAI 的 `Web search` / `X search`，`_meta.backend === true`）**不进转录、compact 时还会从 chat_history 被删**，只剩 updates 元数据 → 按 updates 序号就近补挂到前一个 assistant step。它的 `title` 是 `'Web search:'`（搜索词为空），真名在 `rawInput.variant`。
+  - `backend_tool`（xAI 的 `Web search` / `X search`，`_meta.backend === true`）**不进转录、compact 时还会从 chat_history 被删**，只剩 updates 元数据 → 按 updates 序号就近补挂到前一个 assistant step。它的 `title` 是 `'Web search:'`（搜索词为空），真名在 `rawInput.variant`；query/URL 在 chat_history entry 的 `kind.action` 里（补 args 时优先用它）。
+  - **子动作 fan-out**：web/x search 是服务端 agentic 工具，一次模型响应炸出 N 个子动作（search/open_page 各一条），id `ws_<响应id>_call-<call组>-<全局序号>` 由服务端直给。grok 官方 `signals.toolCallCount` 是**子动作粒度**；我们的 `total_tool_calls` 按轮折叠（`grokBackendToolRoundKey`：同 类型+响应id+call组 = 1 轮，见 `grok-source.ts foldGrokBackendToolStats`），故会比 signals 低，差值 = 子动作数 − 轮数（30 天实测 1431 → 468，≈3.1x）。messages/parts 保留子动作粒度不丢数据。
   - 补挂的调用**必须显式给 status**（缺失时补 `completed`），否则会被 `applyGrokStaleToolTimeouts` 当成卡死而误报超时失败。
   - 转录渲染了但 updates 没记的占位（对不齐的 `grok-seg-*`）直接剔除 —— 无真 id / 参数 / 状态，留着只污染统计。
 - **失败状态在 `events.jsonl`**：`tool_completed.outcome = 'error'`；`updates.jsonl` 的 `tool_call_update.status` **恒为 `completed`**，只信它会把 tool 失败统计全算成 0。

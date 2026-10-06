@@ -24,6 +24,7 @@ import {
   isGrokCompactionText,
   isGrokContinuationSummary,
   unwrapGrokUserQueryText,
+  grokBackendToolRoundKey,
   type GrokSessionItem,
   type GrokMessageItem,
   type GrokSessionUsageSummary,
@@ -626,13 +627,46 @@ function pricingFromGrokRealUsage(usage: GrokSessionUsageSummary): SessionPricin
   return { usd, cny, details };
 }
 
+/**
+ * backend 搜索子动作按轮折叠统计：服务端 agentic sampler 一次模型响应 fan-out 出
+ * N 个 ws_/ctc_ 子动作（search/open_page 各一条），同 (类型,响应id,call组) 折成 1 轮。
+ * 轮内任一子动作失败则整轮 failed；全部无终态（calling）的轮只计入 total。
+ * 注：messages/parts 仍保留子动作粒度（不丢数据），仅统计口径折叠。
+ */
+export function foldGrokBackendToolStats(
+  parts: Array<{ callID?: string; status?: string }>,
+): { total: number; success: number; failed: number } {
+  let total = 0;
+  let success = 0;
+  let failed = 0;
+  const rounds = new Map<string, { success: number; failed: number }>();
+  for (const p of parts) {
+    const key = grokBackendToolRoundKey(p.callID || '');
+    if (!key) {
+      total++;
+      if (p.status === 'completed') success++;
+      else if (p.status === 'failed' || p.status === 'error') failed++;
+      continue;
+    }
+    const r = rounds.get(key) || { success: 0, failed: 0 };
+    if (p.status === 'completed') r.success++;
+    else if (p.status === 'failed' || p.status === 'error') r.failed++;
+    rounds.set(key, r);
+  }
+  total += rounds.size;
+  for (const r of rounds.values()) {
+    if (r.failed > 0) failed++;
+    else if (r.success > 0) success++;
+  }
+  return { total, success, failed };
+}
+
 function grokSessionInfoWithMessages(
   session: GrokSessionItem,
   messages: GrokMessageItem[],
   usage?: GrokSessionUsageSummary,
 ): UnifiedSessionInfo {
   const listExtras = buildGrokListExtras(messages, session.sessionId);
-  const totalTool = messages.reduce((n, m) => n + (m.toolCalls?.length || 0), 0);
   const finalCtx = usage?.estimate?.finalContextTokens ?? 0;
   const lastAssistant = [...messages].reverse().find(m => m.role === 'assistant');
   const lastCtx = lastAssistant?.contextTokens ?? finalCtx;
@@ -672,17 +706,17 @@ function grokSessionInfoWithMessages(
     pricing = calculateSessionPricingFromUnifiedMessages(unifiedMessages);
   }
 
-  // 从 parts 状态统计 tool 成功/失败
-  let toolSuccess = 0;
-  let toolFailed = 0;
-  for (const um of unifiedMessages) {
-    for (const part of um.parts || []) {
-      if (part.type !== 'tool') continue;
-      const status = (part as any).state?.status;
-      if (status === 'completed') toolSuccess++;
-      else if (status && ['failed', 'error'].includes(status)) toolFailed++;
-    }
-  }
+  // 从 parts 状态统计 tool 成功/失败；backend 搜索子动作（ws_/ctc_）按轮折叠
+  const toolStats = foldGrokBackendToolStats(
+    unifiedMessages.flatMap((um) => (um.parts || [])
+      .filter((p) => p.type === 'tool')
+      .map((p) => ({
+        callID: String((p as any).callID || ''),
+        status: (p as any).state?.status as string | undefined,
+      }))),
+  );
+  const toolSuccess = toolStats.success;
+  const toolFailed = toolStats.failed;
 
   const models_used = collectGrokModelsUsed(messages, {
     sessionModelId: session.modelId,
@@ -697,7 +731,7 @@ function grokSessionInfoWithMessages(
     models_used,
     total_messages: messages.length,
     total_user_messages: listExtras.totalUserTurns,
-    total_tool_calls: totalTool,
+    total_tool_calls: toolStats.total,
     total_tool_calls_success: toolSuccess,
     total_tool_calls_failed: toolFailed,
     total_tokens,
