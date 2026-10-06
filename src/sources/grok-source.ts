@@ -399,6 +399,7 @@ function convertGrokSessionFromSummary(session: GrokSessionItem): UnifiedSession
     total_tool_calls: 0,
     total_tool_calls_success: 0,
     total_tool_calls_failed: 0,
+    total_tool_rounds: 0,
     total_tokens: 0,
     total_input: 0,
     total_output: 0,
@@ -628,10 +629,30 @@ function pricingFromGrokRealUsage(usage: GrokSessionUsageSummary): SessionPricin
 }
 
 /**
- * backend 搜索子动作按轮折叠统计：服务端 agentic sampler 一次模型响应 fan-out 出
- * N 个 ws_/ctc_ 子动作（search/open_page 各一条），同 (类型,响应id,call组) 折成 1 轮。
+ * 子动作粒度工具调用统计（遵循 LLM 轨迹语义/其他 source 口径）：
+ * 每个 tool part = 一次 tool call，与 messages 里可展开的 tool part 一一对应。
+ * 用于 total_tool_calls / success / failed。
+ */
+export function countGrokToolCallStats(
+  parts: Array<{ status?: string }>,
+): { total: number; success: number; failed: number } {
+  let total = 0;
+  let success = 0;
+  let failed = 0;
+  for (const p of parts) {
+    total++;
+    if (p.status === 'completed') success++;
+    else if (p.status === 'failed' || p.status === 'error') failed++;
+  }
+  return { total, success, failed };
+}
+
+/**
+ * backend 搜索「轮」粒度统计（独立指标 total_tool_rounds，不用于 total_tool_calls）：
+ * 服务端 agentic sampler 一次模型响应 fan-out 出 N 个 ws_/ctc_ 子动作
+ * （search/open_page 各一条），同 (类型,响应id,call组) 折成 1 轮；非 backend 工具各计 1 轮。
  * 轮内任一子动作失败则整轮 failed；全部无终态（calling）的轮只计入 total。
- * 注：messages/parts 仍保留子动作粒度（不丢数据），仅统计口径折叠。
+ * 注：messages/parts 保留子动作粒度，本函数只服务展示口径的「轮」。
  */
 export function foldGrokBackendToolStats(
   parts: Array<{ callID?: string; status?: string }>,
@@ -706,17 +727,18 @@ function grokSessionInfoWithMessages(
     pricing = calculateSessionPricingFromUnifiedMessages(unifiedMessages);
   }
 
-  // 从 parts 状态统计 tool 成功/失败；backend 搜索子动作（ws_/ctc_）按轮折叠
-  const toolStats = foldGrokBackendToolStats(
-    unifiedMessages.flatMap((um) => (um.parts || [])
-      .filter((p) => p.type === 'tool')
-      .map((p) => ({
-        callID: String((p as any).callID || ''),
-        status: (p as any).state?.status as string | undefined,
-      }))),
-  );
+  // tool 统计：total_tool_calls 走子动作粒度（与 LLM 轨迹/其他 source 对齐）；
+  // total_tool_rounds 另存 backend fan-out 折叠后的「轮」（独立展示口径）
+  const toolParts = unifiedMessages.flatMap((um) => (um.parts || [])
+    .filter((p) => p.type === 'tool')
+    .map((p) => ({
+      callID: String((p as any).callID || ''),
+      status: (p as any).state?.status as string | undefined,
+    })));
+  const toolStats = countGrokToolCallStats(toolParts);
   const toolSuccess = toolStats.success;
   const toolFailed = toolStats.failed;
+  const toolRounds = foldGrokBackendToolStats(toolParts).total;
 
   const models_used = collectGrokModelsUsed(messages, {
     sessionModelId: session.modelId,
@@ -734,6 +756,7 @@ function grokSessionInfoWithMessages(
     total_tool_calls: toolStats.total,
     total_tool_calls_success: toolSuccess,
     total_tool_calls_failed: toolFailed,
+    total_tool_rounds: toolRounds,
     total_tokens,
     total_input,
     total_output,

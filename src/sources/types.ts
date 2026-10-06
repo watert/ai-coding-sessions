@@ -51,6 +51,13 @@ export interface UnifiedSessionInfo {
   total_tool_calls?: number;
   total_tool_calls_success?: number;
   total_tool_calls_failed?: number;
+  /**
+   * 工具调用「轮」数（grok 专用）：
+   * 服务端 agentic sampler 一次模型响应 fan-out 的 backend 搜索子动作（ws_/ctc_）
+   * 按 (类型,响应id,call组) 折叠成 1 轮，非 backend 工具各计 1 轮。
+   * 独立于 total_tool_calls（后者遵循 LLM 轨迹 = 子动作粒度，与其他 source 对齐）。
+   */
+  total_tool_rounds?: number;
   total_tokens?: number;
   total_input?: number;
   total_output?: number;
