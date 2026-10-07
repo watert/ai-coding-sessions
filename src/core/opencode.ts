@@ -275,6 +275,27 @@ export function groupMessagesByUser(messages: OpenCodeMessage[]): Record<string,
     });
     result[uid] = { userMsg, msgs: relatedMsgs };
   });
+
+  // OpenCode v2 的 session_message 不写 parentID。没 parent 的 assistant 按时间线归到前一个 user。
+  // 有 parentID 但断链 / 成环的保持原行为（不靠顺序误挂）。
+  const claimed = new Set<string>();
+  for (const group of Object.values(result)) {
+    for (const m of group.msgs) {
+      if (m.info?.id) claimed.add(m.info.id);
+    }
+  }
+  let currentUid: string | undefined;
+  for (const msg of messages) {
+    const id = msg.info?.id;
+    if (msg.info?.role === "user") {
+      if (id) currentUid = id;
+      continue;
+    }
+    if (msg.info?.role !== "assistant" || !id || !currentUid || claimed.has(id)) continue;
+    if (msg.info.parentID) continue;
+    result[currentUid].msgs.push(msg);
+    claimed.add(id);
+  }
   return result;
 }
 

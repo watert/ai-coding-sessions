@@ -37,4 +37,17 @@ describe('groupMessagesByUser', () => {
     const grouped = groupMessagesByUser(messages);
     expect(grouped.u1.msgs.map((m) => m.info.id)).toEqual(['a1', 'a2']);
   });
+
+  it('没有 parentID 时按时间线归到前一个 user', () => {
+    const messages = [
+      msg('u1', 'user'),
+      msg('a1', 'assistant'),
+      msg('a2', 'assistant'),
+      msg('u2', 'user'),
+      msg('a3', 'assistant'),
+    ];
+    const grouped = groupMessagesByUser(messages);
+    expect(grouped.u1.msgs.map((m) => m.info.id)).toEqual(['a1', 'a2']);
+    expect(grouped.u2.msgs.map((m) => m.info.id)).toEqual(['a3']);
+  });
 });
