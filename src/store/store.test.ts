@@ -105,6 +105,66 @@ describe('fingerprint', () => {
     expect(u[0].input).toBe(60);
   });
 
+  /**
+   * 回归：pi 的 rescalePiPricingToReported 在 baselineUsd<=0 时把 pricing.details 的 token 清零
+   * （details 退化成纯 cost 载体）。旧实现把 pricing.details 当 usage 第一来源，于是好数据被挡，
+   * 缓存里 usage_by_model 落成 0，API 计价随之显示 0。source 自算的 usage_by_model 必须优先。
+   */
+  test('extractUsageByModel 优先 source 自算用量，不被清零的 pricing.details 污染', () => {
+    const s = makeSession({
+      id: 'pi-zeroed-pricing',
+      usage_by_model: [
+        {
+          provider: 'commandcode',
+          model: 'deepseek/deepseek-v4.1-flash-fast',
+          modelKey: 'commandcode/deepseek/deepseek-v4.1-flash-fast',
+          input: 63933,
+          output: 35906,
+          cache_read: 2681088,
+          cache_write: 0,
+          tokens: 2780927,
+        },
+      ],
+      pricing: {
+        usd: 0.039,
+        cny: 0.26,
+        details: [
+          { modelKey: 'commandcode/deepseek/deepseek-v4.1-flash-fast', input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0.039, cny: 0.26 },
+        ],
+      },
+    });
+    const u = extractUsageByModel(s);
+    expect(u.length).toBe(1);
+    expect(u[0].modelKey).toBe('commandcode/deepseek/deepseek-v4.1-flash-fast');
+    expect(u[0].tokens).toBe(2780927);
+    expect(u[0].input).toBe(63933);
+    expect(u[0].cache_read).toBe(2681088);
+  });
+
+  /** source 自算缺失时退到日表 byModel（day 表 token 有值），再缺才用 pricing.details */
+  test('extractUsageByModel source 缺失时回退日表，再回退 pricing.details', () => {
+    const withDay = makeSession({
+      id: 'day-fallback',
+      usage_by_model: undefined,
+      usage_by_day: [
+        {
+          date: '2026-10-10',
+          tokens: 448076,
+          byModel: [
+            { modelKey: 'opencode-go/mimo-v2.5', input: 39860, output: 5464, cacheRead: 402752, cacheWrite: 0, tokens: 448076 },
+          ],
+        },
+      ] as any,
+    });
+    const uDay = extractUsageByModel(withDay);
+    expect(uDay[0].modelKey).toBe('opencode-go/mimo-v2.5');
+    expect(uDay[0].tokens).toBe(448076);
+
+    const withPricing = makeSession({ id: 'pricing-fallback', usage_by_model: undefined, usage_by_day: [] });
+    const uPricing = extractUsageByModel(withPricing);
+    expect(uPricing[0].input).toBe(60);
+  });
+
   test('extractPrompts keeps full text', () => {
     const s = makeSession({ id: 'b' });
     const p = extractPrompts(s);

@@ -6,28 +6,39 @@ import { createHash } from 'node:crypto';
 import type { UnifiedSessionInfo } from '../sources/types';
 import type { UsageByModelEntry } from './schema';
 
-/** 从 UnifiedSessionInfo 提取 usage_by_model（不依赖 pricing 固化） */
+/** 从 UnifiedSessionInfo 提取 usage_by_model（不依赖 pricing 固化）
+ *
+ * 取值优先级（勿再改）：source 自算 usage_by_model > usage_by_day.byModel > pricing.details
+ *
+ * 背景：pi/dsh/mmx 等 source 会自己从 messages 聚合出权威的 usage_by_model（字段同 UsageByModelEntry）。
+ * 旧实现把 pricing.details 当第一来源，但 pricing 是「计价副产品」：pi 的
+ * rescalePiPricingToReported 在 baselineUsd<=0 时会把 details 的 token 清零当纯 cost 载体，
+ * 于是 token 全 0 的 pricing 反把 source 自算的真实用量挡在门外 —— 缓存里 usage_by_model 落成 0，
+ * API 层再按 0 计价，表现为「模型 cost 忽 0 忽有数」。
+ * pricing.details 降为末位兜底：它只在 source 不产出 usage_by_model、且也无 day 明细时顶一下。
+ */
 export function extractUsageByModel(session: UnifiedSessionInfo): UsageByModelEntry[] {
-  const fromPricing = session.pricing?.details;
-  if (fromPricing?.length) {
-    return fromPricing.map((d) => {
-      const parts = (d.modelKey || '').split('/');
-      const provider = parts.length > 1 ? parts[0] : 'unknown';
-      const model = parts.length > 1 ? parts.slice(1).join('/') : d.modelKey || 'unknown';
+  // 1) source 自算的权威用量（pi / dsh / mmx 等）
+  const fromSource = (session.usage_by_model || [])
+    .filter((m) => m && (m.input || m.output || m.cache_read || m.cacheRead || m.cache_write || m.cacheWrite || m.tokens))
+    .map((m) => {
+      const cacheRead = m.cache_read ?? m.cacheRead ?? 0;
+      const cacheWrite = m.cache_write ?? m.cacheWrite ?? 0;
       return {
-        provider,
-        model,
-        modelKey: d.modelKey,
-        input: d.input || 0,
-        output: d.output || 0,
-        cache_read: d.cacheRead || 0,
-        cache_write: d.cacheWrite || 0,
-        tokens: (d.input || 0) + (d.output || 0) + (d.cacheRead || 0) + (d.cacheWrite || 0),
+        provider: m.provider || 'unknown',
+        model: m.model || 'unknown',
+        modelKey: m.modelKey,
+        input: m.input || 0,
+        output: m.output || 0,
+        cache_read: cacheRead,
+        cache_write: cacheWrite,
+        reasoning: m.reasoning,
+        tokens: m.tokens ?? (m.input || 0) + (m.output || 0) + cacheRead + cacheWrite,
       };
     });
-  }
+  if (fromSource.length) return fromSource;
 
-  // 从 usage_by_day.byModel 聚合
+  // 2) 日表 byModel 聚合
   const map = new Map<string, UsageByModelEntry>();
   for (const day of session.usage_by_day || []) {
     for (const m of day.byModel || []) {
@@ -53,7 +64,29 @@ export function extractUsageByModel(session: UnifiedSessionInfo): UsageByModelEn
       map.set(key, cur);
     }
   }
-  return Array.from(map.values());
+  if (map.size) return Array.from(map.values());
+
+  // 3) pricing.details 兜底（token 可能已被 rescale 清零，仅当别处都没有时用）
+  const fromPricing = session.pricing?.details;
+  if (fromPricing?.length) {
+    return fromPricing.map((d) => {
+      const parts = (d.modelKey || '').split('/');
+      const provider = parts.length > 1 ? parts[0] : 'unknown';
+      const model = parts.length > 1 ? parts.slice(1).join('/') : d.modelKey || 'unknown';
+      return {
+        provider,
+        model,
+        modelKey: d.modelKey,
+        input: d.input || 0,
+        output: d.output || 0,
+        cache_read: d.cacheRead || 0,
+        cache_write: d.cacheWrite || 0,
+        tokens: (d.input || 0) + (d.output || 0) + (d.cacheRead || 0) + (d.cacheWrite || 0),
+      };
+    });
+  }
+
+  return [];
 }
 
 /** 列表 payload：剔除 pricing（缓存链路不固化价） */
