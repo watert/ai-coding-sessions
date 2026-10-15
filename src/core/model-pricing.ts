@@ -57,6 +57,16 @@ export const AI_MODEL_PRICING_TABLE: ModelPricing[] = [
     ],
   },
   {
+    // grok-4.7-build-fast：models.dev 未收录（CLI wire id）；官方定价 = 2× grok-4.7
+    // 而 grok-4.7 与 grok-4.6 同价（2/6/0.5，≥200k 档 4/12/1）→ build-fast 为 4/12/1 / 8/24/2
+    id: "grok-4.7-build-fast", name: "xAI Grok 4.7 Build Fast", totalContext: "500K", maxOutput: "64K",
+    priceCurrency: 'USD', inputPrice: 4.0, outputPrice: 12.0, cacheReadPrice: 1.0,
+    prices: [
+      { currency: 'USD', maxContext: 199_999, inputPrice: 4.0, outputPrice: 12.0, cacheReadPrice: 1.0 },
+      { currency: 'USD', maxContext: Infinity, inputPrice: 8.0, outputPrice: 24.0, cacheReadPrice: 2.0 },
+    ],
+  },
+  {
     id: "grok-composer-2.5-fast", name: "xAI Grok Composer 2.5 Fast", totalContext: "256K", maxOutput: "128K",
     priceCurrency: 'USD', inputPrice: 0.5, outputPrice: 2.5, cacheReadPrice: 0.2,
     // priceCurrency: 'USD', inputPrice: 3, outputPrice: 15, cacheReadPrice: 0.5,
