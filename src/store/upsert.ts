@@ -36,6 +36,23 @@ export function getCachedDirtyMark(source: SourceId, sessionId: string): string 
 }
 
 /**
+ * 缓存中标记 in-progress 且已静默超期的 session。
+ * 状态可按时间自愈（如 grok 首 token 前死掉的会话降级 unknown），
+ * 但文件 mtime 不变 → dirty_mark 不脏，需靠这条时间判据强制重 convert。
+ */
+export function getStaleInProgressSessionIds(source: SourceId, beforeMs: number): Set<string> {
+  const db = getStoreDb();
+  const rows = db
+    .prepare(
+      `SELECT session_id FROM sessions
+       WHERE source = ? AND status = 'in-progress'
+         AND (last_active_at IS NULL OR last_active_at < ?)`,
+    )
+    .all(source, beforeMs) as Array<{ session_id: string }>;
+  return new Set(rows.map((r) => r.session_id));
+}
+
+/**
  * 写入单 session（同一事务：投影列 + payload + prompts 重写 + usage_by_day 重写）
  */
 export function upsertSession(

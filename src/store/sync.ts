@@ -27,6 +27,7 @@ import {
   markOrphans,
   countStats,
   getCachedDirtyMark,
+  getStaleInProgressSessionIds,
 } from './upsert';
 import { queryCached, getCachedSession } from './query';
 import { extractSkillReads, replaceSkillReads, getSkillReadsBuiltAt } from './session-skill-reads';
@@ -36,6 +37,13 @@ import { extractSkillReads, replaceSkillReads, getSkillReadsBuiltAt } from './se
  * 增量按条 convert 每源都有一次 catalog 扫描的固定开销，量大了不如全量批处理。
  */
 const INCREMENTAL_DIRTY_MAX = 120;
+
+/**
+ * 缓存里 in-progress 但静默超过此时长 → 强制重 convert（状态可能实际已终态）。
+ * 与 grok 首 token 前死掉的判定窗口一致；文件 mtime 不变时 dirty_mark 不脏，
+ * 纯 mtime 脏检会漏掉这类「按时间自愈」的状态。
+ */
+const STALE_IN_PROGRESS_RECONVERT_MS = 5 * 60_000;
 
 export interface SyncOptions {
   /** 回溯天数，默认 7；与 startDate 二选一，startDate 优先 */
@@ -201,9 +209,13 @@ async function syncOneSource(
 
     const dirtyIds: string[] = [];
     const upsertedIds: string[] = [];
+    // 时间自愈：静默超期的 in-progress 缓存行即使 dirty_mark 未变也重 convert
+    const staleInProgress = opts.full
+      ? null
+      : getStaleInProgressSessionIds(source, Date.now() - STALE_IN_PROGRESS_RECONVERT_MS);
     for (const r of refs) {
       const cached = getCachedDirtyMark(source, r.session_id);
-      if (opts.full || cached == null || cached !== r.dirty_mark) {
+      if (opts.full || cached == null || cached !== r.dirty_mark || staleInProgress?.has(r.session_id)) {
         dirtyIds.push(r.session_id);
       }
     }

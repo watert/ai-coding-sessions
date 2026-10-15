@@ -25,6 +25,7 @@ import {
   isGrokContinuationSummary,
   unwrapGrokUserQueryText,
   grokBackendToolRoundKey,
+  isGrokStaleBeforeFirstToken,
   type GrokSessionItem,
   type GrokMessageItem,
   type GrokSessionUsageSummary,
@@ -951,11 +952,25 @@ function resolveGrokFirstActiveMs(
   return first || createdMs;
 }
 
+/**
+ * 首 token 前死掉的会话降级 unknown（判定见 isGrokStaleBeforeFirstToken）；
+ * 只动 in-progress，避免影响其它终态。
+ */
+function resolveGrokSessionStatus(
+  unifiedMessages: UnifiedMessage[],
+  sessionDir: string,
+): UnifiedSessionInfo['session_status'] {
+  const status = checkSessionStatus(unifiedMessages);
+  if (status !== 'in-progress') return status;
+  const hasAssistantOutput = unifiedMessages.some((m) => m.info?.role === 'assistant');
+  return isGrokStaleBeforeFirstToken(sessionDir, hasAssistantOutput) ? 'unknown' : status;
+}
+
 export async function convertGrokSession(session: GrokSessionItem): Promise<UnifiedSessionInfo> {
   const messages = await listGrokCodeMessages({ sessionId: session.sessionId, sessionDir: session.sessionDir });
   const usage = await getGrokSessionStats(session, messages);
   const unifiedMessages = messages.map(m => convertGrokMessage(m, session.sessionId));
-  const session_status = checkSessionStatus(unifiedMessages);
+  const session_status = resolveGrokSessionStatus(unifiedMessages, session.sessionDir);
   const activity = buildActivitySpanFromUnifiedMessages(
     unifiedMessages,
     session.updatedAt,
@@ -1058,7 +1073,7 @@ export async function getGrokSessionDetail(sessionId: string): Promise<UnifiedSe
   const usage = await getGrokSessionStats(session, messages);
   const unifiedMessages = messages.map(m => convertGrokMessage(m, sessionId));
   const editDiffs = calculateEditDiffsFromGrokMessages(unifiedMessages);
-  const session_status = checkSessionStatus(unifiedMessages);
+  const session_status = resolveGrokSessionStatus(unifiedMessages, session.sessionDir);
   // last_active：summary 心跳会漂，优先 updates 最后 turn 墙钟
   const createdMs = session.createdAt || 0;
   let lastActivityMs = session.createdAt;

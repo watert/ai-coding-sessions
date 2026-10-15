@@ -2680,6 +2680,44 @@ function grokUpdatesLastActivityMs(sessionDir: string): number {
   return last;
 }
 
+/** 首 token 之前就静默超过此时长：进程大概率死在 waiting_for_model（与 tool timeout 同档） */
+export const GROK_NEVER_TOKEN_STALE_MS = 5 * 60_000;
+
+function grokFileMtimeMs(p: string): number {
+  try { return fs.statSync(p).mtimeMs; } catch { return 0; }
+}
+
+/**
+ * 会话在首 token 之前死掉：events.jsonl 有 turn_started/loop_started 却从无 first_token，
+ * 且 updates/events 心跳静默超过 GROK_NEVER_TOKEN_STALE_MS。此时末条停在 user，
+ * checkSessionStatus 会一直误判 in-progress —— 既无 retry_state、也无 tool call，
+ * 两条既有兜底（retry 终态 / tool timeout）都不命中。
+ * updates 末尾为 retry_state 时交回 retry 兜底（isGrokRetryStateTerminal），不抢判。
+ * 保守兜底：已有 assistant 输出、无 events（旧会话）、心跳仍新鲜 → 一律不判。
+ */
+export function isGrokStaleBeforeFirstToken(
+  sessionDir: string,
+  hasAssistantOutput: boolean,
+  now = Date.now(),
+): boolean {
+  if (hasAssistantOutput || !sessionDir) return false;
+  const eventsPath = path.join(sessionDir, 'events.jsonl');
+  if (!fs.existsSync(eventsPath)) return false;
+  let started = false;
+  for (const row of readJsonlCached(eventsPath) ?? []) {
+    if (row?.type === 'first_token') return false;
+    if (row?.type === 'turn_started' || row?.type === 'loop_started') started = true;
+  }
+  if (!started) return false;
+  if (readGrokLastRetryState(sessionDir)) return false;
+  const lastMs = Math.max(
+    grokUpdatesLastActivityMs(sessionDir),
+    grokFileMtimeMs(eventsPath),
+    grokFileMtimeMs(path.join(sessionDir, 'updates.jsonl')),
+  );
+  return lastMs > 0 && now - lastMs > GROK_NEVER_TOKEN_STALE_MS;
+}
+
 function isGrokCallingLikeStatus(status?: string): boolean {
   const s = (status || '').toLowerCase();
   return !s || s === 'calling' || s === 'pending' || s === 'in_progress';
@@ -2714,6 +2752,24 @@ function applyGrokStaleToolTimeouts(
         message: `${timed.join(', ')} timed out`,
       };
     }
+  }
+}
+
+/**
+ * user_cancel：用户/harness 取消工具执行时，chat_history 落一条 tool_result
+ * `Tool execution was halted by the harness (user_cancel); the tool ... was not executed.`
+ * （区别于 auto mode blocked 的 soft 拦截，故只认 user_cancel / halted by the harness）。
+ * 缺此标记时最后一步停在 finish=tool-calls，checkSessionStatus 全局无终态 tool 便误判 in-progress。
+ * 给承载该步的 assistant 补 MessageAbortedError，使会话终态归 aborted。
+ */
+function applyGrokUserCancelTerminal(messages: GrokMessageItem[]): void {
+  for (const m of messages) {
+    if (m.role !== 'assistant' || m.error) continue;
+    const cancelled = (m.toolCalls || []).filter(
+      (tc) => typeof tc.result === 'string' && /halted by the harness|user_cancel/i.test(tc.result),
+    );
+    if (!cancelled.length) continue;
+    m.error = { name: 'MessageAbortedError', message: 'user cancelled tool execution' };
   }
 }
 
@@ -3136,6 +3192,8 @@ export async function listGrokCodeMessages(params: {
     compactionMeta.tokensBefore,
   );
 
+  // user_cancel：工具被取消（tool_result 文本），补终态避免停在 tool-calls 误判 in-progress
+  applyGrokUserCancelTerminal(messages);
   // calling 过期：tool timeout 后进程死掉，避免全局扫描误判 in-progress
   applyGrokStaleToolTimeouts(messages, dir, baseTime);
   // 请求失败 / 重试中途死掉：补一条 error assistant，避免最后停在 user → 误判 in-progress
