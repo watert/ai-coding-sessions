@@ -19,6 +19,7 @@ import {
   type MessageTimingStat,
   type MessageOutputWindow,
   getOpencodeDb,
+  getOpencodeDbPath,
   checkSessionStatus,
   calculateEditDiffs,
   isOpencodeCompactionMessage,
@@ -35,7 +36,8 @@ import {
 } from './opencode';
 import { classifySoftToolError } from './tool-error-soft';
 import { calculateSessionPricing } from '../pricing';
-import { stripOpencodeUserPromptInjection } from '../core';
+import { stripOpencodeUserPromptInjection, sumUserPromptActiveMs, type ActiveSpanEvent } from '../core';
+import { hasSqliteDb, toReadonlyUri } from '../lib/sqlite';
 import { inferDeliverableSignals } from './deliverable-signals';
 
 // ==================== v2 原始行类型 ====================
@@ -890,6 +892,7 @@ export function getSessionListV2(
         deliverableSignals: post.deliverableSignals,
         session_status: post.sessionStatus,
         pricing: post.pricing,
+        active_duration_ms: post.activeDurationMs,
         ...(spawnGroupId ? { spawn_group_id: spawnGroupId } : {}),
       } as SessionListItem;
     }
@@ -922,6 +925,7 @@ export function getSessionListV2(
       deliverableSignals: post.deliverableSignals,
       session_status: post.sessionStatus,
       pricing: post.pricing,
+      active_duration_ms: post.activeDurationMs,
       ...(spawnGroupId ? { spawn_group_id: spawnGroupId } : {}),
     } as SessionListItem;
   });
@@ -1063,4 +1067,154 @@ export function getSessionStatsV2(days: number = 60): {
     }));
 
   return { data };
+}
+
+const OC_SKIP_TYPES = new Set([
+  'shell', 'skill', 'system',
+  'agent-switched', 'model-switched', 'location-switched',
+]);
+const OC_LOOKUP_CHUNK = 400;
+
+interface OcActiveCacheHit {
+  ms: number | null;
+  at: number;
+  mark: string;
+}
+
+const ocActiveCache = new Map<string, OcActiveCacheHit>();
+
+/** 列表请求时共享连接往往还没 initOpencodeDb, 这里单独只读开一份 */
+let lookupFallbackDb: any | null | undefined;
+
+function dbForActiveLookup(): any | null {
+  if (hasSqliteDb('opencode')) return getOpencodeDb();
+  if (lookupFallbackDb !== undefined) return lookupFallbackDb;
+  try {
+    const { Database } = require('bun:sqlite') as { Database: new (p: string, opts?: object) => any };
+    const dbPath = getOpencodeDbPath();
+    try {
+      const db = new Database(toReadonlyUri(dbPath), { readonly: true });
+      db.prepare('SELECT 1').get();
+      lookupFallbackDb = db;
+    } catch {
+      lookupFallbackDb = new Database(dbPath, { readwrite: true, create: false });
+    }
+  } catch {
+    lookupFallbackDb = null;
+  }
+  return lookupFallbackDb;
+}
+
+interface OcMsgRow {
+  session_id: string;
+  type: string;
+  time_created: number;
+  time_updated: number;
+  created: number | null;
+  completed: number | null;
+}
+
+function tableExists(db: ReturnType<typeof getOpencodeDb>, name: string): boolean {
+  const row = db.prepare(
+    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?",
+  ).get(name) as { ok: number } | undefined;
+  return !!row;
+}
+
+function readOcRows(
+  db: ReturnType<typeof getOpencodeDb>,
+  table: 'session_message' | 'message',
+  ids: string[],
+): OcMsgRow[] {
+  const out: OcMsgRow[] = [];
+  for (let i = 0; i < ids.length; i += OC_LOOKUP_CHUNK) {
+    const chunk = ids.slice(i, i + OC_LOOKUP_CHUNK);
+    const ph = chunk.map(() => '?').join(',');
+    const sql = table === 'session_message'
+      ? `SELECT session_id, type, time_created, time_updated,
+           json_extract(data, '$.time.created') AS created,
+           json_extract(data, '$.time.completed') AS completed
+         FROM session_message
+         WHERE session_id IN (${ph}) AND type NOT IN ('shell', 'skill', 'system', 'agent-switched')`
+      : `SELECT session_id, json_extract(data, '$.role') AS type, time_created, time_updated,
+           json_extract(data, '$.time.created') AS created,
+           json_extract(data, '$.time.completed') AS completed
+         FROM message
+         WHERE session_id IN (${ph})`;
+    out.push(...db.prepare(sql).all(...chunk) as OcMsgRow[]);
+  }
+  return out;
+}
+
+function rowsToActiveMs(rows: OcMsgRow[], inProgress: boolean, now: number): number | null {
+  const events: ActiveSpanEvent[] = [];
+  for (const r of rows) {
+    if (OC_SKIP_TYPES.has(r.type)) continue;
+    const start = r.created || r.time_created || 0;
+    if (!start) continue;
+    if (r.type === 'idle') {
+      events.push({ role: 'idle', start, end: start });
+      continue;
+    }
+    // synthetic 是 subagent 结果注入: 父会话往往已经 idle, 这条要另起一段执行, 不能把等待补进去
+    if (r.type === 'user' || r.type === 'synthetic') {
+      events.push({ role: 'user', start, end: start });
+      continue;
+    }
+    const end = r.completed && r.completed > start ? r.completed : (r.time_updated || start);
+    events.push({ role: 'assistant', start, end });
+  }
+  return sumUserPromptActiveMs(events, { inProgress, now });
+}
+
+/**
+ * 缓存列表没有 textParts 时, 用 OpenCode 消息表补执行时长.
+ * 已结束的会话按 id + lastActive 记在进程内, 进行中 10s 复用.
+ */
+export function lookupOpencodeActiveDurations(
+  items: Array<{ id: string; mark: string; inProgress?: boolean }>,
+  now = Date.now(),
+): Map<string, number> {
+  const out = new Map<string, number>();
+  const need: Array<{ id: string; mark: string; inProgress?: boolean }> = [];
+  for (const it of items) {
+    const hit = ocActiveCache.get(it.id);
+    const fresh = hit && hit.mark === it.mark && (!it.inProgress || now - hit.at < 10_000);
+    if (fresh) {
+      if (hit.ms != null) out.set(it.id, hit.ms);
+      continue;
+    }
+    need.push(it);
+  }
+  if (!need.length) return out;
+
+  const db = dbForActiveLookup();
+  if (!db) return out;
+
+  const ids = need.map((it) => it.id);
+  const byId = new Map<string, OcMsgRow[]>();
+  const v2Ids = new Set<string>();
+  if (tableExists(db, 'session_message')) {
+    for (const row of readOcRows(db, 'session_message', ids)) {
+      v2Ids.add(row.session_id);
+      const list = byId.get(row.session_id) || [];
+      list.push(row);
+      byId.set(row.session_id, list);
+    }
+  }
+  if (tableExists(db, 'message')) {
+    for (const row of readOcRows(db, 'message', ids)) {
+      if (v2Ids.has(row.session_id)) continue;
+      const list = byId.get(row.session_id) || [];
+      list.push(row);
+      byId.set(row.session_id, list);
+    }
+  }
+
+  for (const it of need) {
+    const ms = rowsToActiveMs(byId.get(it.id) || [], !!it.inProgress, now);
+    ocActiveCache.set(it.id, { ms, at: now, mark: it.mark });
+    if (ms != null) out.set(it.id, ms);
+  }
+  return out;
 }

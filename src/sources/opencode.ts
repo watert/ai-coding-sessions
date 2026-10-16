@@ -12,6 +12,7 @@ import {
   stripOpencodeUserPromptInjection,
   sampleUserPartsForList,
   countUserPartsByDay,
+  sumUserPromptActiveMs,
 } from '../core';
 import { initSqliteDb, getSqliteDb, closeSqliteDb } from '../lib/sqlite';
 import { resolveHomeDir } from '../lib/home-paths';
@@ -27,7 +28,8 @@ import {
   summarizeTimingLists,
   MAX_DECODE_TPS,
 } from '../lib/timing-stats';
-import { getSessionListV2, getSessionDetailV2, getSessionStatsV2 } from './opencode-v2';
+import { getSessionListV2, getSessionDetailV2, getSessionStatsV2, lookupOpencodeActiveDurations } from './opencode-v2';
+export { lookupOpencodeActiveDurations };
 
 // TTFT / decode TPS 口径与护栏统一在 lib/timing-stats.ts；本文件只做窗口提取
 const MAX_LATENCY_MS = 300_000; // 单步 TTFT 上限 5min
@@ -265,6 +267,8 @@ const SessionListItemSchema = z.object({
   editDiffs: EditDiffsSchema.optional(), // edit diff统计
   deliverableSignals: DeliverableSignalsSchema.optional(), // 交付物嗅探
   session_status: z.enum(['in-progress', 'done', 'error', 'aborted', 'unknown']), // 会话状态
+  /** 按 user prompt 切轮的执行时长 ms, 不含等用户的空档 */
+  active_duration_ms: z.number().optional(),
 });
 
 // ==================== 导出类型 ====================
@@ -1022,6 +1026,8 @@ export interface OpencodeListPostResult {
   sessionStatus: OpencodeSessionStatus;
   activity?: ActivitySpan;
   lastActiveIso: string;
+  /** 按 user prompt 切轮后的执行时长; 没有 assistant 活动时缺省 */
+  activeDurationMs?: number;
 }
 
 /**
@@ -1063,9 +1069,16 @@ export function buildOpencodeListPost(input: OpencodeListPostInput): OpencodeLis
   const activity = input.withActivity
     ? buildActivitySpanFromTimingStats(timingStats, fallbackLast, input.sessionCreated || fallbackLast)
     : undefined;
+  // timingStats 不含 idle. 等用户的空档这里可能被算进去, 列表展示改走消息表.
+  const activeDurationMs = sumUserPromptActiveMs(sortedStats.map((s) => ({
+    role: s.role,
+    start: s.created || 0,
+    end: s.completed && s.completed > (s.created || 0) ? s.completed : s.created,
+  }))) ?? undefined;
 
   return {
     timing: summarizeTimingLists(timingLists),
+    activeDurationMs,
     editDiffs: calculateEditDiffs(toolParts),
     bashSignals: input.withBashSignals ? classifyBashCommands(extractBashCommands(toolParts)) : undefined,
     deliverableSignals: inferDeliverableSignals(input.deliverable),
@@ -1372,6 +1385,7 @@ export function getSessionList(
         deliverableSignals,
         session_status: sessionStatus,
         pricing,
+        active_duration_ms: post.activeDurationMs,
         ...(spawn_group_id ? { spawn_group_id } : {}),
       };
     });
@@ -1533,6 +1547,7 @@ export function getSessionList(
       deliverableSignals,
       session_status: sessionStatus,
       pricing,
+      active_duration_ms: post.activeDurationMs,
       ...(spawn_group_id ? { spawn_group_id } : {}),
     };
   });

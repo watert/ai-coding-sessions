@@ -122,6 +122,11 @@ export interface UnifiedSessionInfo {
   /** 缺 cost 的 model call 数（有则暴露） */
   cost_missing_calls?: number;
 
+  /**
+   * 执行时长 ms: 按 user prompt 切轮后相加, 不含轮次之间等用户的空档.
+   * 列表缓存可能没有; 缺了由 payload 活动点或 OpenCode 消息表现算.
+   */
+  active_duration_ms?: number;
   /** 首次活动时间 ISO（message 最早时间） */
   first_active_at_iso?: string;
   /** 跨自然日数（含首尾），>=2 表示跨天 */

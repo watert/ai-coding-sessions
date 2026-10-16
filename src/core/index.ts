@@ -9,3 +9,4 @@ export * from './opencode';
 export * from './format-ai-stats';
 export * from './user-message-text';
 export * from './user-part-list-preview';
+export * from './active-duration';
