@@ -36,7 +36,7 @@ import {
 } from './opencode';
 import { classifySoftToolError } from './tool-error-soft';
 import { calculateSessionPricing } from '../pricing';
-import { stripOpencodeUserPromptInjection, sumUserPromptActiveMs, type ActiveSpanEvent } from '../core';
+import { punchWaitHoles, stripOpencodeUserPromptInjection, sumUserPromptActiveMs, type ActiveSpanEvent, type WaitHole } from '../core';
 import { hasSqliteDb, toReadonlyUri } from '../lib/sqlite';
 import { inferDeliverableSignals } from './deliverable-signals';
 
@@ -1146,7 +1146,52 @@ function readOcRows(
   return out;
 }
 
-function rowsToActiveMs(rows: OcMsgRow[], inProgress: boolean, now: number): number | null {
+/** 父会话里干等 subagent / 向用户提问的工具, 这段不是父会话自己在执行 */
+const OC_WAIT_TOOL_SQL = `('subagent','task','question')`;
+
+interface OcWaitHole extends WaitHole {
+  session_id: string;
+}
+
+function readOcWaitHoles(
+  db: ReturnType<typeof getOpencodeDb>,
+  table: 'session_message' | 'part',
+  ids: string[],
+): OcWaitHole[] {
+  const out: OcWaitHole[] = [];
+  for (let i = 0; i < ids.length; i += OC_LOOKUP_CHUNK) {
+    const chunk = ids.slice(i, i + OC_LOOKUP_CHUNK);
+    const ph = chunk.map(() => '?').join(',');
+    const sql = table === 'session_message'
+      ? `SELECT m.session_id AS session_id,
+           json_extract(j.value, '$.time.created') AS start,
+           COALESCE(json_extract(j.value, '$.time.completed'), 0) AS end
+         FROM session_message m, json_each(json_extract(m.data, '$.content')) j
+         WHERE m.session_id IN (${ph}) AND m.type = 'assistant'
+           AND json_extract(j.value, '$.type') = 'tool'
+           AND COALESCE(json_extract(j.value, '$.name'), json_extract(j.value, '$.tool')) IN ${OC_WAIT_TOOL_SQL}
+           AND json_extract(j.value, '$.time.created') > 0
+           AND (
+             json_extract(j.value, '$.time.completed') > json_extract(j.value, '$.time.created')
+             OR json_extract(j.value, '$.time.completed') IS NULL
+           )`
+      : `SELECT session_id,
+           json_extract(data, '$.state.time.start') AS start,
+           COALESCE(json_extract(data, '$.state.time.end'), 0) AS end
+         FROM part
+         WHERE session_id IN (${ph})
+           AND json_extract(data, '$.tool') IN ${OC_WAIT_TOOL_SQL}
+           AND json_extract(data, '$.state.time.start') > 0
+           AND (
+             json_extract(data, '$.state.time.end') > json_extract(data, '$.state.time.start')
+             OR json_extract(data, '$.state.time.end') IS NULL
+           )`;
+    out.push(...db.prepare(sql).all(...chunk) as OcWaitHole[]);
+  }
+  return out;
+}
+
+function rowsToActiveMs(rows: OcMsgRow[], holes: WaitHole[], inProgress: boolean, now: number): number | null {
   const events: ActiveSpanEvent[] = [];
   for (const r of rows) {
     if (OC_SKIP_TYPES.has(r.type)) continue;
@@ -1162,7 +1207,7 @@ function rowsToActiveMs(rows: OcMsgRow[], inProgress: boolean, now: number): num
       continue;
     }
     const end = r.completed && r.completed > start ? r.completed : (r.time_updated || start);
-    events.push({ role: 'assistant', start, end });
+    events.push(...(holes.length ? punchWaitHoles(start, end, holes) : [{ role: 'assistant', start, end }]));
   }
   return sumUserPromptActiveMs(events, { inProgress, now });
 }
@@ -1193,7 +1238,13 @@ export function lookupOpencodeActiveDurations(
 
   const ids = need.map((it) => it.id);
   const byId = new Map<string, OcMsgRow[]>();
+  const holesById = new Map<string, WaitHole[]>();
   const v2Ids = new Set<string>();
+  const addHole = (h: OcWaitHole) => {
+    const list = holesById.get(h.session_id) || [];
+    list.push({ start: h.start, end: h.end });
+    holesById.set(h.session_id, list);
+  };
   if (tableExists(db, 'session_message')) {
     for (const row of readOcRows(db, 'session_message', ids)) {
       v2Ids.add(row.session_id);
@@ -1201,18 +1252,22 @@ export function lookupOpencodeActiveDurations(
       list.push(row);
       byId.set(row.session_id, list);
     }
+    for (const hole of readOcWaitHoles(db, 'session_message', ids)) addHole(hole);
   }
   if (tableExists(db, 'message')) {
-    for (const row of readOcRows(db, 'message', ids)) {
-      if (v2Ids.has(row.session_id)) continue;
+    const v1Ids = ids.filter((id) => !v2Ids.has(id));
+    for (const row of readOcRows(db, 'message', v1Ids)) {
       const list = byId.get(row.session_id) || [];
       list.push(row);
       byId.set(row.session_id, list);
     }
+    if (v1Ids.length && tableExists(db, 'part')) {
+      for (const hole of readOcWaitHoles(db, 'part', v1Ids)) addHole(hole);
+    }
   }
 
   for (const it of need) {
-    const ms = rowsToActiveMs(byId.get(it.id) || [], !!it.inProgress, now);
+    const ms = rowsToActiveMs(byId.get(it.id) || [], holesById.get(it.id) || [], !!it.inProgress, now);
     ocActiveCache.set(it.id, { ms, at: now, mark: it.mark });
     if (ms != null) out.set(it.id, ms);
   }

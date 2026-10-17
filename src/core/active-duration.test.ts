@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { activeDurationFromSession, sumUserPromptActiveMs } from './active-duration';
+import { activeDurationFromSession, punchWaitHoles, sumUserPromptActiveMs } from './active-duration';
 
 describe('user prompt active duration', () => {
   const t = (m: number) => m * 60_000;
@@ -53,6 +53,24 @@ describe('user prompt active duration', () => {
       { role: 'idle', start: 5_500 },
       { role: 'assistant', start: 100_000, end: 103_000 },
     ])).toBe(4_500 + 3_000);
+  });
+
+  it('subagent / question 的等待从本轮里挖掉, 未完成的也不补到 now', () => {
+    const punched = punchWaitHoles(1_000, 9_000, [
+      { start: 2_000, end: 8_000 },
+      { start: 3_000, end: 6_000 },
+    ]);
+    expect(sumUserPromptActiveMs([
+      { role: 'user', start: 1_000 },
+      ...punched,
+      { role: 'assistant', start: 8_000, end: 9_500 },
+    ])).toBe(1_000 + 1_500);
+
+    const open = punchWaitHoles(1_000, 9_000, [{ start: 2_000, end: 0 }]);
+    expect(sumUserPromptActiveMs([
+      { role: 'user', start: 1_000 },
+      ...open,
+    ], { inProgress: true, now: 9_000 + 60 * 60_000 })).toBe(1_000);
   });
 
   it('进行中且活动还新鲜时, 当前轮补到 now', () => {

@@ -30,6 +30,41 @@ function isPromptBoundary(ev: ActiveSpanEvent): boolean {
   return ev.role === 'user' && ev.origin !== 'insert' && ev.origin !== 'queued';
 }
 
+export interface WaitHole {
+  /** 等待开始 (subagent / question 工具发起) */
+  start: number;
+  /** 等待结束; <= start 表示还没返回, 挖到本段末尾 */
+  end: number;
+}
+
+/**
+ * 从一段 assistant 活动里挖掉等待洞.
+ * 洞的起点用 idle 封口, 后面的活动另起一段, 避免 turn 的 [start,end] 把洞补平.
+ */
+export function punchWaitHoles(start: number, end: number, holes: WaitHole[]): ActiveSpanEvent[] {
+  const merged: WaitHole[] = [];
+  const sorted = holes
+    .filter((h) => Number.isFinite(h.start) && h.start >= start && h.start < end)
+    .map((h) => ({ start: h.start, end: h.end > h.start ? Math.min(h.end, end) : end }))
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  for (const h of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && h.start <= last.end) last.end = Math.max(last.end, h.end);
+    else merged.push({ ...h });
+  }
+
+  const events: ActiveSpanEvent[] = [];
+  let cursor = start;
+  for (const h of merged) {
+    if (h.start > cursor) events.push({ role: 'assistant', start: cursor, end: h.start });
+    events.push({ role: 'idle', start: h.start, end: h.start });
+    cursor = h.end;
+  }
+  if (end > cursor) events.push({ role: 'assistant', start: cursor, end });
+  if (!events.length) events.push({ role: 'assistant', start, end });
+  return events;
+}
+
 /**
  * 各轮执行时长之和. 没有任何非 user 活动 (无法判断轮次何时结束) 时返回 null.
  */
