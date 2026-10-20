@@ -225,6 +225,8 @@ export type GrokMessageItem = {
     /** tool 墙钟 start/end（updates agentTimestampMs） */
     startMs?: number;
     endMs?: number;
+    /** tool 执行跨度：首次 tool_call → 最后一次 tool_call_update（任意 status，ms）；end 缺失=该 tool 无 update */
+    toolSpan?: { start: number; end?: number };
   }>;
   model?: string;
   /** reasoning effort（chat_history 顶层 reasoning_effort，或 summary 兜底） */
@@ -262,6 +264,8 @@ export type GrokWallClockEvents = {
   /** 每个 model step 的首个 tool_call / agent_message 时间 */
   assistantStarts: number[];
   toolTimes: Map<string, { start: number; end?: number }>;
+  /** tool 执行跨度（首次 tool_call → 最后一次 tool_call_update，任意 status）；与 toolTimes 的终态 end 区分 */
+  toolSpans: Map<string, { start: number; end?: number }>;
 };
 
 /** compact 记录来源：`compaction_requests` = 旧版 wire 原始 chat_history；`segment_md` = 新版 markdown 转录 */
@@ -976,6 +980,7 @@ export function readGrokWallClockEvents(sessionDir: string): GrokWallClockEvents
   const turnEnds: number[] = [];
   const assistantStarts: number[] = [];
   const toolTimes = new Map<string, { start: number; end?: number }>();
+  const toolSpans = new Map<string, { start: number; end?: number }>();
 
   const rows = readUpdatesJsonl(sessionDir)
     .map((row) => ({ row, t: eventWallMs(row) }))
@@ -1027,6 +1032,9 @@ export function readGrokWallClockEvents(sessionDir: string): GrokWallClockEvents
         if (!prev || t < prev.start) {
           toolTimes.set(id, { start: t, end: prev?.end });
         }
+        const span = toolSpans.get(id);
+        if (!span) toolSpans.set(id, { start: t });
+        else if (t < span.start) span.start = t;
       }
       continue;
     }
@@ -1042,6 +1050,10 @@ export function readGrokWallClockEvents(sessionDir: string): GrokWallClockEvents
           openTools.delete(id);
         }
         toolTimes.set(id, prev);
+        // 跨度取最后一次 update（不看 status）：流式中/中断的工具也有可解释的结束时刻
+        const span = toolSpans.get(id) || { start: t };
+        span.end = span.end != null ? Math.max(span.end, t) : t;
+        toolSpans.set(id, span);
         openAssistantStep(prev.start);
         stepHadTools = true;
       }
@@ -1062,7 +1074,7 @@ export function readGrokWallClockEvents(sessionDir: string): GrokWallClockEvents
     }
   }
 
-  return { userStarts, turnEnds, assistantStarts, toolTimes };
+  return { userStarts, turnEnds, assistantStarts, toolTimes, toolSpans };
 }
 
 /**
@@ -1090,6 +1102,16 @@ export function attachGrokWallClockTimestamps(
         if (!tt) continue;
         tc.startMs = tt.start;
         if (tt.end != null) tc.endMs = tt.end;
+      }
+    }
+  }
+
+  if (wall?.toolSpans?.size) {
+    for (const m of messages) {
+      for (const tc of m.toolCalls || []) {
+        const span = wall.toolSpans.get(tc.toolCallId);
+        if (!span) continue;
+        tc.toolSpan = { start: span.start, ...(span.end != null ? { end: span.end } : {}) };
       }
     }
   }

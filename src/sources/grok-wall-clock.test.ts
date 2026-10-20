@@ -59,6 +59,7 @@ describe('readGrokWallClockEvents', () => {
     expect(w.turnEnds).toEqual([t0 + 600]);
     expect(w.toolTimes.get('c1')).toEqual({ start: t0 + 300, end: t0 + 500 });
     expect(w.toolTimes.get('c2')).toEqual({ start: t0 + 301, end: t0 + 510 });
+    expect(w.toolSpans.get('c1')).toEqual({ start: t0 + 300, end: t0 + 500 });
   });
 
   it('tools 完成后下一批 tool_call 新 step', () => {
@@ -118,5 +119,21 @@ describe('readGrokWallClockEvents', () => {
     expect(w.assistantStarts).toEqual([]);
     expect(w.turnEnds).toEqual([]);
     expect(w.toolTimes.size).toBe(0);
+    expect(w.toolSpans.size).toBe(0);
+  });
+
+  it('toolSpans 的 end 取最后一次 update（任意 status），与 toolTimes 终态 end 区分', () => {
+    const dir = writeUpdates('span-last-update', [
+      row('tool_call', t0, { toolCallId: 's1' }),
+      row('tool_call_update', t0 + 200, { toolCallId: 's1' }),
+      row('tool_call_update', t0 + 900, { toolCallId: 's1', status: 'completed' }),
+      row('tool_call', t0 + 1000, { toolCallId: 's2' }),
+      row('tool_call_update', t0 + 1200, { toolCallId: 's2' }),
+    ]);
+    const w = readGrokWallClockEvents(dir);
+    expect(w.toolSpans.get('s1')).toEqual({ start: t0, end: t0 + 900 });
+    // s2 无终态 update：toolTimes 无 end，toolSpans 有最后 update 时刻
+    expect(w.toolTimes.get('s2')?.end).toBeUndefined();
+    expect(w.toolSpans.get('s2')).toEqual({ start: t0 + 1000, end: t0 + 1200 });
   });
 });

@@ -171,7 +171,8 @@ function mapGrokToolPartStatus(tc: {
   return tc.result !== undefined ? 'completed' : 'calling';
 }
 
-function convertGrokMessage(msg: GrokMessageItem, sessionId: string): UnifiedMessage {
+/** GrokMessageItem（chat_history + updates 墙钟合并）→ UnifiedMessage（导出供 tool part 字段测试） */
+export function convertGrokMessage(msg: GrokMessageItem, sessionId: string): UnifiedMessage {
   const ts = msg.timestamp || Date.now();
   const done = msg.completedAt != null && msg.completedAt >= ts ? msg.completedAt : undefined;
   const hasTools = (msg.toolCalls || []).length > 0;
@@ -300,6 +301,11 @@ function convertGrokMessage(msg: GrokMessageItem, sessionId: string): UnifiedMes
         end: tc.endMs != null && tc.endMs >= tc.startMs ? tc.endMs : tc.startMs,
       }
       : undefined;
+    // tool 执行跨度（updates: 首次 tool_call → 最后一次 tool_call_update）→ state.time（tool-calls 的 dur_ms 口径）。
+    // 秒级 updates 同秒多次时 end == start（dur=0）；end 缺失/倒挂则不写，不估算。
+    const toolStateTime = tc.toolSpan && tc.toolSpan.end != null && tc.toolSpan.end >= tc.toolSpan.start
+      ? { start: tc.toolSpan.start, end: tc.toolSpan.end }
+      : undefined;
     parts.push({
       type: 'tool',
       id: msg.uuid + '-tool-' + idx,
@@ -313,6 +319,7 @@ function convertGrokMessage(msg: GrokMessageItem, sessionId: string): UnifiedMes
         input: tc.args,
         output: tc.result,
         title: tc.name,
+        ...(toolStateTime ? { time: toolStateTime } : {}),
         // hard fail：供 tool-error-stats 取 error 文本
         ...((status === 'failed' || status === 'error') && tc.result != null
           ? { error: tc.result }
