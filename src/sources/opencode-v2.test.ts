@@ -368,4 +368,44 @@ describe('OpenCode v2 (session_v2 / session_message)', () => {
     expect(done.idleOutcome).toBe('succeeded');
     expect(determineV2SessionStatus(done.messages, done.idleOutcome)).toBe('done');
   });
+
+  it('tool 耗时：正常 tool 用 ran→completed；缺 ran 的中断残留不给 state.time', () => {
+    // 缺 ran 时若拿 created 顶，dur 会吞掉整轮模型生成时间（真机曾把 read 虚报成 2900s）
+    const mk = (id: string, data: unknown): V2MessageRow => ({
+      id, session_id: 'ses_t', type: 'assistant', seq: 1, time_created: 1000, time_updated: 9000, data: JSON.stringify(data),
+    });
+    const { messages } = normalizeV2Messages([
+      mk('m1', {
+        time: { created: 1000, completed: 9000 }, finish: 'tool-calls',
+        model: { providerID: 'p', modelID: 'm' }, tokens: { input: 1, output: 1 },
+        content: [
+          { type: 'tool', id: 'c1', name: 'shell', state: { status: 'completed', input: { command: 'ls' } }, time: { created: 1100, ran: 1200, completed: 1700 } },
+          // 中断残留：无 ran、无 input、status=error
+          { type: 'tool', id: 'c2', name: 'read', state: { status: 'error' }, time: { created: 1100, completed: 9000 } },
+        ],
+      }),
+    ]);
+    const parts = (messages[0].parts as any[]).filter(p => p.type === 'tool');
+    expect(parts[0].state.time).toEqual({ start: 1200, end: 1700 });
+    expect(parts[1].state.time).toBeUndefined();
+  });
+
+  it('tool 耗时兜底：v2 缺 ran 时用 v1 part 表传入的 callID→time（迁移数据）', () => {
+    const mk = (data: unknown): V2MessageRow => ({
+      id: 'm1', session_id: 'ses_m', type: 'assistant', seq: 1, time_created: 1000, time_updated: 9000, data: JSON.stringify(data),
+    });
+    const rows = [mk({
+      time: { created: 1000, completed: 9000 }, finish: 'tool-calls',
+      model: { providerID: 'p', modelID: 'm' }, tokens: { input: 1, output: 1 },
+      content: [
+        // 迁移数据：只有 created/completed，无 ran
+        { type: 'tool', id: 'call_x', name: 'edit', state: { status: 'completed', input: { filePath: 'a.ts' } }, time: { created: 1100, completed: 1600 } },
+      ],
+    })];
+    const partsOf = (v1Times?: Map<string, { start: number; end?: number }>) =>
+      (normalizeV2Messages(rows, v1Times).messages[0].parts as any[]).filter(p => p.type === 'tool')[0];
+    // 有 v1 盾牌 → 用 v1 的执行窗口；无盾牌 → 不臆测
+    expect(partsOf(new Map([['call_x', { start: 1100, end: 1600 }]])).state.time).toEqual({ start: 1100, end: 1600 });
+    expect(partsOf().state.time).toBeUndefined();
+  });
 });

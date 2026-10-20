@@ -212,7 +212,38 @@ function contentToOutput(content: V2ToolOutputContent[] | undefined): string {
  * 关键：tool 的 time 放 state.time **不放 part.time** —— v1 口径里"带 part.time 的即模型解码段"，
  * tool 若带 part.time 会污染 TTFT/decode 窗口（v1 里 tool part 本就无 data.time）。
  */
-function normalizeContent(content: V2Content[] | undefined, base: { sessionID: string; messageID: string }): OpenCodePart[] {
+/** v1 part 表兜底 map：callID → 执行窗口（只含 v1 有权威 state.time 的工具） */
+type V1ToolTimes = Map<string, { start: number; end?: number }>;
+
+/**
+ * 从 v1 `part` 表捞同会话的 tool 执行窗口。
+ * 2026-08 及更早的会话已整批迁进 session_message，v2 content 只有 created/completed、**无 ran**，
+ * 但同一份 tool call 在 v1 part 里留着权威 state.time（真机校验迁移数据的 created 恒等于 v1 的 start）。
+ * 故只在 v2 缺 ran 时兜底，v2 原生的中断记录（v1 无对应行）继续不给耗时，不臆测。
+ */
+function lookupV1ToolTimes(sessionId: string): V1ToolTimes {
+  const out: V1ToolTimes = new Map();
+  try {
+    const rows = getOpencodeDb().prepare(`
+      SELECT json_extract(data, '$.callID') AS callID,
+             json_extract(data, '$.state.time.start') AS start,
+             json_extract(data, '$.state.time.end') AS end
+      FROM part
+      WHERE session_id = ?
+        AND json_extract(data, '$.type') = 'tool'
+        AND json_extract(data, '$.state.time.start') IS NOT NULL
+    `).all(sessionId) as any[];
+    for (const r of rows) {
+      if (!r.callID || typeof r.start !== 'number') continue;
+      out.set(String(r.callID), { start: r.start, ...(typeof r.end === 'number' ? { end: r.end } : {}) });
+    }
+  } catch {
+    // 纯 v2 安装没有 part 表 / 查询异常 → 无兜底
+  }
+  return out;
+}
+
+function normalizeContent(content: V2Content[] | undefined, base: { sessionID: string; messageID: string }, v1Times?: V1ToolTimes): OpenCodePart[] {
   if (!Array.isArray(content)) return [];
   const parts: OpenCodePart[] = [];
   content.forEach((c, idx) => {
@@ -260,15 +291,15 @@ function normalizeContent(content: V2Content[] | undefined, base: { sessionID: s
               ? { filediff: { path: filePath, additions: parsed.additions, deletions: parsed.deletions } }
               : {}),
           },
-          // v1 ToolState time 在 state.time（start/end），非 part.time
-          ...(t
-            ? {
-              time: {
-                ...((t.ran ?? t.created) != null ? { start: t.ran ?? t.created } : {}),
-                ...(t.completed != null ? { end: t.completed } : {}),
-              },
-            }
-            : {}),
+          // v1 ToolState time 在 state.time（start/end），非 part.time。
+          // start 只认 ran（真正开跑时刻）：v2 原生的中断/未执行 tool 只有 created + completed、无 ran，
+          // 拿 created 顶会把整轮模型生成与其它并行调用算进耗时（实测把 read 虚报成 2900s）。
+          // 迁移数据（无 ran）走 v1 part 表兜底，那里的 start/end 才是执行窗口。
+          ...(t?.ran != null
+            ? { time: { start: t.ran, ...(t.completed != null ? { end: t.completed } : {}) } }
+            : v1Times?.has(id)
+              ? { time: { ...v1Times.get(id)! } as { start: number; end?: number } }
+              : {}),
         },
       } as OpenCodePart);
       return;
@@ -285,6 +316,7 @@ function normalizeContent(content: V2Content[] | undefined, base: { sessionID: s
 export function normalizeV2Message(
   row: V2MessageRow,
   idleOutcome?: { value?: string },
+  v1Times?: V1ToolTimes,
 ): OpenCodeMessage | null {
   if (SKIP_TYPES.has(row.type)) return null;
   let data: V2MessageData;
@@ -400,7 +432,7 @@ export function normalizeV2Message(
   // ---- assistant ----
   if (row.type !== 'assistant') return null;
   const content = data.content;
-  const parts = normalizeContent(content, base);
+  const parts = normalizeContent(content, base, v1Times);
 
   // 解码窗口：v2 text 无 time、tool 有 time（但 tool 不算解码）；reasoning.time + time.streamed 是可靠来源
   const reasoningTimes = (content || [])
@@ -445,14 +477,14 @@ export function normalizeV2Message(
 }
 
 /** 批量归一化：解析行 + 收集 idle outcome（idle 后出现新消息 = 新一轮已开始，旧 idle 作废） */
-export function normalizeV2Messages(rows: V2MessageRow[]): {
+export function normalizeV2Messages(rows: V2MessageRow[], v1Times?: V1ToolTimes): {
   messages: OpenCodeMessage[];
   idleOutcome?: string;
 } {
   const idle: { value?: string } = {};
   const messages: OpenCodeMessage[] = [];
   for (const row of rows) {
-    const m = normalizeV2Message(row, idle);
+    const m = normalizeV2Message(row, idle, v1Times);
     if (m) {
       messages.push(m);
       idle.value = undefined;
@@ -518,8 +550,9 @@ function* chunked<T>(items: T[], size: number): Generator<T[]> {
   for (let i = 0; i < items.length; i += size) yield items.slice(i, i + size);
 }
 
-/** 批量加载 session_message 并按 session 归一化（一次查库，避免 N+1） */
-function loadV2Bundles(sessionIds: string[]): Map<string, V2Bundle> {
+/** 批量加载 session_message 并按 session 归一化（一次查库，避免 N+1）
+ *  @param withV1ToolTimes 补 v1 part 兜底的 tool 耗时（只给 detail / tool-calls 用；list 不需要，省一次全表扫） */
+function loadV2Bundles(sessionIds: string[], withV1ToolTimes = false): Map<string, V2Bundle> {
   const out = new Map<string, V2Bundle>();
   if (sessionIds.length === 0) return out;
   const db = getOpencodeDb();
@@ -539,7 +572,10 @@ function loadV2Bundles(sessionIds: string[]): Map<string, V2Bundle> {
     }
   }
   for (const sid of sessionIds) {
-    const { messages, idleOutcome } = normalizeV2Messages(bySession.get(sid) || []);
+    const { messages, idleOutcome } = normalizeV2Messages(
+      bySession.get(sid) || [],
+      withV1ToolTimes ? lookupV1ToolTimes(sid) : undefined,
+    );
     out.set(sid, makeBundle(sid, messages, idleOutcome));
   }
   return out;
@@ -955,7 +991,7 @@ export function getSessionDetailV2(sessionId: string): OpenCodeSessionExport | n
   `).get(sessionId) as any;
   if (!session) return null;
 
-  const bundle = loadV2Bundles([sessionId]).get(sessionId)!;
+  const bundle = loadV2Bundles([sessionId], true).get(sessionId)!;
   const messages: OpenCodeMessage[] = bundle.messages.map((m) => {
     if (m.parts.some((p) => p.type === 'compaction')) {
       return { ...m, parts: enrichOpencodeCompactionUserParts(m.parts) };
