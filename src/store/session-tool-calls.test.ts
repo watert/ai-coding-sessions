@@ -97,6 +97,45 @@ describe('session-tool-calls', () => {
   });
 });
 
+describe('tool call 耗时 (dur_ms)', () => {
+  test('extractToolCalls: state.time{start,end} → dur_ms; 缺产值/倒序 → null', () => {
+    const messages = [
+      msg({ role: 'user', id: 'u1' }, [{ type: 'text', text: 'go' }]),
+      msg(
+        { role: 'assistant', id: 'a1', parentID: 'u1' },
+        [
+          // opencode 形态: part.state.time.start/end
+          { type: 'tool', tool: 'bash', state: { status: 'completed', input: { command: 'sleep 2' }, time: { start: 1000, end: 3000 } } },
+          // v2 半归一（只有 start）→ 无耗时
+          { type: 'tool', tool: 'read', state: { status: 'completed', input: {}, time: { start: 1000 } } },
+          // 倒序（时钟回拨）→ null
+          { type: 'tool', tool: 'edit', state: { status: 'completed', input: {}, time: { start: 3000, end: 1000 } } },
+          // 无 time → null
+          { type: 'tool', tool: 'grep', state: { status: 'completed', input: {} } },
+        ],
+      ),
+    ];
+    const rows = extractToolCalls(messages);
+    expect(rows.map((r) => r.dur_ms)).toEqual([2000, null, null, null]);
+  });
+
+  test('物化表 roundtrip: dur_ms 落库读回一致', () => {
+    const rows = extractToolCalls([
+      msg({ role: 'user', id: 'u1' }, [{ type: 'text', text: 'go' }]),
+      msg(
+        { role: 'assistant', id: 'a1', parentID: 'u1' },
+        [
+          { type: 'tool', tool: 'bash', state: { status: 'completed', input: { command: 'sleep 2' }, time: { start: 1000, end: 3000 } } },
+          { type: 'tool', tool: 'read', state: { status: 'completed', input: {} } },
+        ],
+      ),
+    ]);
+    replaceToolCalls('opencode', 's-dur', rows, 1_700_000_400_000);
+    const back = queryToolCallsBySession('opencode', 's-dur');
+    expect(back.map((r) => r.dur_ms)).toEqual([2000, null]);
+  });
+});
+
 describe('tool call 行归因 (model / day)', () => {
   const withDay = {
     usage_by_day: [

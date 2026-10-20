@@ -99,6 +99,14 @@ function migrateIfNeeded(db: any): void {
 
   // v7 → v8：session_texts 物化表（SCHEMA_SQL 先行且 IF NOT EXISTS 已覆盖，此处仅记版本）
 
+  // v8 → v9：tool_calls.dur_ms（tool 耗时；老行留 NULL，需 tool-calls --build --full 重建）；以列存在性为准
+  {
+    const cols = tableColumns(db, 'tool_calls');
+    if (!cols.has('dur_ms')) {
+      db.exec('ALTER TABLE tool_calls ADD COLUMN dur_ms INTEGER');
+    }
+  }
+
   if (cur >= SCHEMA_VERSION) return;
 
   db.prepare(

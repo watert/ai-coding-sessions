@@ -5,7 +5,7 @@
  *   （tool-calls --build / skill-reads --build / texts --build 按需构建）
  */
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /** sessions / prompts / usage_by_day / schema_meta */
 export const SCHEMA_SQL = `
@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   input TEXT,
   input_len INTEGER,
   output_len INTEGER,
+  dur_ms INTEGER,
   error TEXT,
   created_at INTEGER,
   built_at INTEGER NOT NULL,

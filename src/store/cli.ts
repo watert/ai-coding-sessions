@@ -27,6 +27,7 @@
  *   bun src/store/cli.ts scan --grep='kimi -p' --days=90 --limit=20
  *   bun src/store/cli.ts tool-calls --build --days=90
  *   bun src/store/cli.ts tool-calls --days=90 --out=tc.jsonl
+ *   bun src/store/cli.ts tool-calls --days=30 --sort=dur --min-dur=1000
  *
  * 兼容旧 flag-only 调用（无子命令 = sync）
  *
@@ -229,6 +230,10 @@ interface CliArgs {
   regex: boolean;
   /** tool-calls: live 提取并物化到缓存表 (增量) */
   build: boolean;
+  /** tool-calls: 只导出 dur_ms >= N 的行 */
+  minDur?: number;
+  /** tool-calls: 排序 (dur = dur_ms 降序) */
+  sort?: string;
   /** skill-reads: skill 名过滤 (= / 前缀模糊 %) */
   skill?: string;
   /** texts: 导出粒度 part(默认, 一行一 part) | session(一行一 session, 正文拼接) */
@@ -382,6 +387,8 @@ function parseArgs(argv: string[]): CliArgs {
     else if (a.startsWith('--per=')) out.per = a.slice('--per='.length);
     else if (a.startsWith('--max-chars=')) out.maxChars = Number(a.slice('--max-chars='.length));
     else if (a.startsWith('--status=')) out.status = a.slice('--status='.length);
+    else if (a.startsWith('--min-dur=')) out.minDur = Number(a.slice('--min-dur='.length));
+    else if (a.startsWith('--sort=')) out.sort = a.slice('--sort='.length);
     else if (a.startsWith('--out=') || a.startsWith('--output=')) {
       out.out = a.includes('--output=')
         ? a.slice('--output='.length)
@@ -481,6 +488,9 @@ Tool calls export (数据出口与检索解耦; jsonl 每行自含 session 归�
   tool-calls --days=90 --out=tc.jsonl                  # cache-first 导出 jsonl
   tool-calls --days=14 --tool=Bash | grep 'grok -m'    # 管道直查
   tool-calls --days=7 --live --io --max-output-chars=500   # 跳过物化表 live 直读 + 附 output preview
+  tool-calls --days=30 --sort=dur | head -20           # 最慢 tool call (dur_ms 降序)
+  tool-calls --days=12 --min-dur=30000 --out=slow.jsonl   # 只导 dur_ms>=30000 的行
+  # 每行带 dur_ms (tool 耗时; pi=toolResult.durationMs, opencode=part.state.time; 无耗时信息为 null)
   # 默认 cache-first (先 --build); --limit=N 行上限 (默认 5000); --format=json 包装数组
 
 Skill reads (skill 使用轨迹: Skill tool 调用 + read 类工具读 skills/<name>/ 文件; 三阶段: build 物化 / cache 导出 / live 兜底):
@@ -556,6 +566,8 @@ Options:
   --include-user      texts: 收录 user role 的 text part (默认只 assistant)
   --with-prompts      texts --per=session: 附带 user prompts (缓存 prompts 表)
   --tool=NAME --status=STATUS  tool-calls/filter tools (error|soft|hard|completed)
+  --min-dur=MS        tool-calls: 只导出 dur_ms >= MS 的行 (dur_ms 为 null 的丢弃)
+  --sort=dur          tool-calls: 按 dur_ms 降序 (默认原 idx 顺序)
   --skill=NAME        skill-reads: skill 名过滤 (= / 前缀模糊 %)
   --reasoning         trace: include reasoning_preview
   --tool=NAME --status=STATUS  filter tools (error|soft|hard|completed)
@@ -1106,6 +1118,7 @@ async function cmdScan(args: CliArgs) {
  */
 async function cmdToolCalls(args: CliArgs) {
   if (!args.startDate && !args.endDate && args.days == null) args.days = 7;
+  if (args.sort != null && args.sort !== 'dur') throw new Error(`--sort expects dur, got ${args.sort}`);
   const { startDate, endDate } = resolveWindow(args);
 
   await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
@@ -1131,7 +1144,8 @@ async function cmdToolCalls(args: CliArgs) {
         const source = s.source as SourceId;
         const lastActiveMs = s.last_active_at_iso ? Date.parse(s.last_active_at_iso) : 0;
         const builtAt = getToolCallsBuiltAt(source, s.id);
-        if (builtAt != null && lastActiveMs <= builtAt) {
+        // --full 绕过 built_at 短路（老缓存补 dur_ms 列 / 修识别漏接）
+        if (!args.full && builtAt != null && lastActiveMs <= builtAt) {
           skipped += 1;
           continue;
         }
@@ -1140,6 +1154,7 @@ async function cmdToolCalls(args: CliArgs) {
         totalRows += replaceToolCalls(source, s.id, rows);
         built += 1;
       }
+      const coverage = toolCallsCoverage(args.source);
       printJson(
         {
           ok: true,
@@ -1149,7 +1164,11 @@ async function cmdToolCalls(args: CliArgs) {
             skipped,
             total_rows: totalRows,
             /** 全表覆盖（含历史 build）: 一眼看出是否补齐窗口 / 是否空表 */
-            coverage: toolCallsCoverage(args.source),
+            coverage,
+            /** 老缓存（schema<9 建成）dur_ms 为 NULL：提示重建 */
+            ...(coverage.rows > coverage.dur_rows
+              ? { hint: 'dur_ms 有 NULL 行 (老缓存 schema<9); 用 tool-calls --build --full 重建' }
+              : {}),
           },
         },
         args.pretty,
@@ -1168,28 +1187,41 @@ async function cmdToolCalls(args: CliArgs) {
     JSON.stringify({ ...toolCallHeader(s), day: toolCallDay(row.created_at as number | null), ...row });
 
   const collect = async (): Promise<string> => {
-    const lines: string[] = [];
-    let count = 0;
+    const picked: Array<{ s: UnifiedSessionInfo; row: Record<string, any> }> = [];
     const limit = args.limit ?? 5000;
+    const sortDur = args.sort === 'dur';
+    /** 收集一行; 返回 true 表示无排序场景已满 limit（可提前停） */
+    const push = (s: UnifiedSessionInfo, row: Record<string, any>): boolean => {
+      if (args.minDur != null && (typeof row.dur_ms !== 'number' || row.dur_ms < args.minDur)) return false;
+      picked.push({ s, row });
+      return !sortDur && picked.length >= limit;
+    };
     if (args.live) await initAiCodingStats();
+    let done = false;
     for (const s of sessions) {
+      if (done) break;
       if (!isSourceId(String(s.source))) continue;
       const source = s.source as SourceId;
-      let rows: Record<string, unknown>[];
+      let rows: Record<string, any>[];
       if (args.live) {
         const detail = await getSessionDetail({ sessionId: s.id, source });
         rows = extractToolCalls(detail?.messages, { tool: args.tool, maxOutputChars }) as any;
-        if (args.status) rows = rows.filter((r) => String(r.status) === args.status) as any;
+        if (args.status) rows = rows.filter((r) => String(r.status) === args.status);
       } else {
         rows = queryToolCallsBySession(source, s.id, filters) as any;
       }
       for (const r of rows) {
-        lines.push(emitRow(s, r));
-        count += 1;
-        if (count >= limit) return lines.join('\n');
+        if (push(s, r)) {
+          done = true;
+          break;
+        }
       }
     }
-    return lines.join('\n');
+    // --sort=dur: 全量收集后按 dur_ms 降序（null 排最后），再截 limit
+    const finalRows = sortDur
+      ? picked.sort((a, b) => (b.row.dur_ms ?? -1) - (a.row.dur_ms ?? -1)).slice(0, limit)
+      : picked;
+    return finalRows.map(({ s, row }) => emitRow(s, row)).join('\n');
   };
 
   try {
@@ -2242,7 +2274,7 @@ const TABLE_SEMANTICS: Record<string, string> = {
   usage_by_day:
     '一行一 (session, day); day 为 YYYY-MM-DD(按消息时间归天, 与 list --days 的 last_active_at 口径不同); usage_by_model 是 JSON 数组, 查库需 json_each 展开',
   tool_calls:
-    '一行一 tool call(tool-calls --build 物化); msg_idx = 统一 messages 数组下标, 同一 msg_idx 多条 = 一个 assistant message 内的并行调用; created_at 为 ms epoch',
+    '一行一 tool call(tool-calls --build 物化); msg_idx = 统一 messages 数组下标, 同一 msg_idx 多条 = 一个 assistant message 内的并行调用; created_at 为 ms epoch; dur_ms 为 tool 耗时(源侧无耗时信息为 NULL)',
   prompts: '缓存 user prompts; origin = insert/queued/interrupt(普通轮次为 NULL)',
   skill_reads: '一行一 skill 命中(Skill tool 调用 + read 类工具命中 skills/<name>/); reads 为 JSON 列',
   session_texts:
