@@ -350,6 +350,13 @@ export function convertPiEventsToMessages(
           if (part && part.state) {
             part.state.output = text;
             part.state.status = isError ? 'error' : 'completed';
+            // pi ≥ 2026-10-08 的 toolResult 落 durationMs（毫秒）: 回填真实 tool 耗时窗口
+            // （更早版本无该字段 → 保持 toolCall 时刻占位, 不臆测）
+            const durMs = m.durationMs;
+            if (typeof durMs === 'number' && Number.isFinite(durMs) && durMs >= 0) {
+              const end = msgMs || completed;
+              part.state.time = { start: end - durMs, end };
+            }
           }
         }
       }

@@ -110,6 +110,8 @@ export type PiMessageEnvelope = {
     toolCallId?: string;
     toolName?: string;
     isError?: boolean;
+    /** toolResult 工具执行耗时 (ms; pi ≥ 2026-10-08 才有, 更早版本缺省) */
+    durationMs?: number;
     /** toolResult timestamp (ms) */
     timestamp2?: number;
   };

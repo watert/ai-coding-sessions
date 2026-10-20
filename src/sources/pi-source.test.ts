@@ -295,6 +295,54 @@ describe('convertPiEventsToMessages', () => {
     expect(tool.state.input).toEqual({ path: '/tmp/p/README.md' });
   });
 
+  test('toolResult.durationMs 回填 tool part 真实耗时窗口', () => {
+    const toolTs = T0 + 5000;
+    const base = {
+      type: 'message' as const,
+      parentId: null,
+      timestamp: new Date(T0).toISOString(),
+    };
+    const mkEvents = (durationMs?: number): any[] => [
+      { ...base, id: 'u1', message: { role: 'user', content: [{ type: 'text', text: 'sleep 30' }] } },
+      {
+        ...base,
+        id: 'a1',
+        parentId: 'u1',
+        timestamp: new Date(T0 + 1000).toISOString(),
+        message: {
+          role: 'assistant',
+          content: [{ type: 'toolCall', id: 'tc1', name: 'bash', arguments: { command: 'sleep 30' } }],
+          provider: 'opencode-go',
+          model: 'kimi-k2.6',
+          stopReason: 'toolUse',
+        },
+      },
+      {
+        ...base,
+        id: 'tr1',
+        parentId: 'a1',
+        timestamp: new Date(toolTs).toISOString(),
+        message: {
+          role: 'toolResult',
+          toolCallId: 'tc1',
+          content: [{ type: 'text', text: 'ok' }],
+          isError: false,
+          timestamp: toolTs,
+          ...(durationMs == null ? {} : { durationMs }),
+        },
+      },
+    ];
+
+    const withDur = convertPiEventsToMessages('pi-dur', mkEvents(1234) as PiEvent[]);
+    const tool = (withDur.messages[1].parts as any[]).find((p) => p.type === 'tool');
+    expect(tool.state.time).toEqual({ start: toolTs - 1234, end: toolTs });
+
+    // 无 durationMs（pi < 2026-10-08 落盘）: 保持 toolCall 时刻占位，不臆测
+    const noDur = convertPiEventsToMessages('pi-nodur', mkEvents() as PiEvent[]);
+    const placeholder = (noDur.messages[1].parts as any[]).find((p) => p.type === 'tool');
+    expect(placeholder.state.time).toEqual({ start: T0 + 1000, end: T0 + 1000 });
+  });
+
   test('unknown event types are skipped', () => {
     const tmp = mkFixtureDir('acs-pi-unknown-');
     const fx = writePiSample(tmp, {
