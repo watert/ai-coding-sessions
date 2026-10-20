@@ -27,7 +27,7 @@ bun packages/ai-coding-sessions/src/store/cli.ts <command> [options]
 | `stats` | **多维度聚合**：`bySource` / `by_model` / `tokensByDay` / `costByDay` / root-vs-subagent split / `tool_fail`；**`--model=` 子串过滤** · **`--by=model,day` 模型×日交叉** |
 | `sync` | 增量同步缓存（`--reconcile` / `--full`） |
 | `scan` | **跨 session prompt 检索**（`--grep=` · `--regex`；缓存 prompts 表, cache-first） |
-| `tool-calls` | **跨 session tool call 导出 jsonl**（每行自含归因：`source`/`session_id`/`model`(主导)/`day`/`msg_idx`；`--build` 物化(增量, 回报 `coverage` 覆盖区间) / `--live` 直读 / `--tool=` / `--status=` / `--out=`；分析交给 grep/jq/python） |
+| `tool-calls` | **跨 session tool call 导出 jsonl**（每行自含归因：`source`/`session_id`/`model`(主导)/`day`/`msg_idx`；**`dur_ms` = tool 耗时**；`--build` 物化(增量, 回报 `coverage` 含 `dur_rows`) / `--live` 直读 / `--tool=` / `--status=` / `--min-dur=` / `--sort=dur` / `--out=`；分析交给 grep/jq/python） |
 | `skill-reads` | **skill 使用轨迹**（Skill tool 调用 + `skills/<name>/` 文件读取；`--build` 物化 / `--live` / `--skill=` / `--out=`） |
 | `texts` | **会话正文导出**（assistant 可见 text part，排除 reasoning/tool；`--build` 物化 / `--per=part\|session` / `--max-chars=` / `--include-user` / `--with-prompts` / `--live` / `--out=`；语料侧首选 `--per=session`） |
 | `refs` | listRefs（无 convert/write） |
@@ -163,6 +163,29 @@ bun src/store/cli.ts texts --days=30 --max-chars=20000 --include-user
 - 缺 `session_texts` 数据时导出会提示先 `--build`；`--build --out=` 同一条命令不落盘（分两步）
 - 典型下游：vault 的 content-search 新 source 直接吃 `--per=session` 的产出（一行一 session → 一条 doc）
 
+### tool call 导出与耗时（tool-calls）
+
+```bash
+bun src/store/cli.ts tool-calls --build --days=30                    # 第一步: 物化 (增量; --full 强制重提)
+bun src/store/cli.ts tool-calls --days=30 --out=/tmp/tc.jsonl        # 第二步: 导出 (cache-first)
+bun src/store/cli.ts tool-calls --days=30 --sort=dur | head -20      # 最慢 tool call (dur_ms 降序)
+bun src/store/cli.ts tool-calls --days=12 --min-dur=30000            # 只导 >=30s 的行 (dur_ms 为 null 的丢弃)
+bun src/store/cli.ts tool-calls --days=7 --live --io                 # 兜底: 跳过物化表 live 直读
+```
+
+**`dur_ms` 口径**（每行一个数, 单位 ms; `state.time.end - state.time.start`, `end < start` 为 null）:
+
+| source | 来源 |
+|--------|------|
+| `pi` | toolResult 消息的 `durationMs`（回填到 tool part 的 `state.time = {start: ts-durationMs, end: ts}`） |
+| `opencode` v1 | part 的 `state.time`（`{start,end}`） |
+| `opencode` v2 | `content.time.{ran,created,completed}` 归一化后的 `state.time` |
+
+- **pi 2026-10-08 之前落盘的数据没有 `durationMs` 字段 → `dur_ms` 为 `null`**（实测 60 天窗口覆盖率 ~70%, 12 天窗口 100%）
+- `dur_ms = 0` 表示 `start == end`（瞬间完成的 tool），与 `null` 语义不同
+- 老缓存（schema<9 建成的 `tool_calls` 行, 含 `--build` 窗口外的历史行）`dur_ms` 全是 NULL：`--build` 输出的 `coverage.dur_rows < rows` 时会给 `hint`，用 `tool-calls --build --full` 重建
+- `--min-dur=MS` 与 `--sort=dur` 只影响导出侧，不改物化数据；`--sort=dur` 会先全量收集再排序（`null` 排最后）后才截 `--limit`
+
 ### 直查 sqlite（CLI 聚合不够用时）
 
 缓存库 `~/data/ai-coding-sessions.sqlite`（`AI_CODING_SESSIONS_DB` 可覆盖）。直查比逐 session `detail`（live）快几个数量级，分位数 / 自定义窗口分析首选。先跑 `cli.ts schema` 打一份表结构 + 口径，省得自己摸 `PRAGMA`。
@@ -171,7 +194,7 @@ bun src/store/cli.ts texts --days=30 --max-chars=20000 --include-user
 |----|------|
 | `sessions` | 一行一 session；`payload` 是 `UnifiedSessionInfo` JSON（`parent_id` / `spawn_group_id` / `thinking_effort` / `total_*` 都在里面）；`models` 逗号拼接 |
 | `usage_by_day` | 一行一 `(session, day)`；`day` 为 `YYYY-MM-DD`；`usage_by_model` 是 **JSON 数组**，需 `json_each` 展开 |
-| `tool_calls` | 一行一 tool call（需先 `--build` 物化）；**`msg_idx` = 统一 messages 下标**，同 `msg_idx` 多条 = 一个 assistant message 里的并行 tool call（判断批量写 / 并行度的关键） |
+| `tool_calls` | 一行一 tool call（需先 `--build` 物化）；**`msg_idx` = 统一 messages 下标**，同 `msg_idx` 多条 = 一个 assistant message 里的并行 tool call（判断批量写 / 并行度的关键）；`dur_ms` = tool 耗时（ms, 源侧无耗时信息为 NULL） |
 | `prompts` | 缓存 user prompts；`origin` = `insert` / `queued` / `interrupt`（普通轮次为 NULL） |
 | `skill_reads` | 一行一 session 的 skill 命中（`skill-reads --build` 物化）；`reads` 为 JSON 列 |
 | `session_texts` | 一行一 session 的可见正文（`texts --build` 物化）；`texts` 为 JSON 列 `[{idx,role,text,msg_idx,turn,created_at}]`（只含 text part），`chars` 为字符和，`built_at` 为增量判据；查正文用 `json_each(texts)` 展开 |

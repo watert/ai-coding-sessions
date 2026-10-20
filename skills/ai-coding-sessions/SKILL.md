@@ -168,7 +168,7 @@ bun packages/ai-coding-sessions/src/store/cli.ts <cmd> …
 | `title-review` | 标题审查候选：`title` + prompt count + truncated prompts（`--prompt-count=` / `--prompt-chars=` / `--include-empty`） |
 | `stats` | **多维度聚合**：`by_model` / `tokensByDay` / `costByDay` / `split`(root vs subagent) / `tool_fail` / `quality`；**`--model=` 子串过滤** · **`--by=model,day` 模型×日交叉** |
 | `scan` | **跨 session prompt 检索**（缓存 prompts 表, cache-first; `--grep=` · `--regex` · `--days=`） |
-| `tool-calls` | **跨 session tool call 导出 jsonl**（每行自含归因: `model` 主导模型 / `day` / `msg_idx` 统一 messages 下标——同 idx 多条 = 一个 msg 内的并行调用; `--build` 物化并回报 `coverage` / `--live` 直读 / `--tool=` / `--out=`; 落盘后 grep/jq/python 接管分析） |
+| `tool-calls` | **跨 session tool call 导出 jsonl**（每行自含归因: `model` 主导模型 / `day` / `msg_idx` 统一 messages 下标——同 idx 多条 = 一个 msg 内的并行调用; **`dur_ms` tool 耗时**（null = 源侧无耗时信息）; `--build` 物化并回报 `coverage`(含 `dur_rows`) / `--live` 直读 / `--tool=` / `--status=` / **`--min-dur=` 只导 `dur_ms>=`** / **`--sort=dur` 按耗时降序** / `--out=`; 落盘后 grep/jq/python 接管分析） |
 | `skill-reads` | **skill 使用频次盘点**（`--build` 物化 / 默认 cache 导出 / `--live` 直读 / `--full` 强制重建 / `--skill=` / `--out=`; 三阶段见「审计 / 盘点」段） |
 | `texts` | **会话正文导出**（assistant 可见 text part，排除 reasoning/tool；`--build` 物化 / `--per=part\|session` / `--max-chars=` / `--include-user` / `--with-prompts` / `--live`；三阶段见「会话正文语料」段） |
 | `sync` | 增量同步（`--reconcile` · `--full`） |
@@ -213,6 +213,8 @@ bun src/store/cli.ts scan --grep='kimi -p' --days=90                      # prom
 bun src/store/cli.ts tool-calls --build --days=90                          # tool call 物化 (增量)
 bun src/store/cli.ts tool-calls --days=90 --out=tc.jsonl                   # 导出 jsonl (0.1s 级) → grep/jq/python
 bun src/store/cli.ts tool-calls --days=14 --tool=Bash | grep 'grok -m'     # 管道直查
+bun src/store/cli.ts tool-calls --days=30 --sort=dur | head -20            # 最慢 tool call (dur_ms 降序)
+bun src/store/cli.ts tool-calls --days=12 --min-dur=30000 --out=slow.jsonl # 只导 >=30s 的行
 bun src/store/cli.ts sync --days=7 --source=all --reconcile
 ```
 
