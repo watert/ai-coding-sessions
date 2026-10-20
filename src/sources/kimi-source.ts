@@ -13,6 +13,7 @@ import {
   parseKimiVirtualSessionId,
   buildKimiSubagentToolMetadata,
   collectKimiModelsUsed,
+  normalizeKimiToolTime,
   type KimiSessionItem,
   type KimiMessageItem,
   type KimiSubagentMeta,
@@ -143,6 +144,8 @@ function convertKimiToolCallToPart(
     ...(subMeta || {}),
     ...(soft.soft ? { errorSeverity: 'soft', errorKind: soft.kind } : {}),
   };
+  // 工具耗时走 state.time（顶层 time 是模型解码窗口口径），配对不上就不给
+  const stateTime = normalizeKimiToolTime(toolCall.stateTime?.start, toolCall.stateTime?.end);
   return {
     type: 'tool',
     // 稳定 id：同一 toolCallId 轮询重拉保持一致
@@ -158,6 +161,7 @@ function convertKimiToolCallToPart(
       input: toolCall.args,
       output: result,
       title: toolCall.description,
+      ...(stateTime ? { time: stateTime } : {}),
       ...(hardFail ? { error: result } : {}),
       ...(Object.keys(metadata).length ? { metadata } : {}),
     },
@@ -288,6 +292,7 @@ function convertKimiMessage(
           args: input,
           result: output,
         });
+        const stateTime = normalizeKimiToolTime(p.state?.time?.start, p.state?.time?.end);
         parts.push({
           type: 'tool',
           id: `${msg.uuid}-tool-${p.callID || i}`,
@@ -300,6 +305,7 @@ function convertKimiMessage(
             input,
             output,
             title: p.state?.title,
+            ...(stateTime ? { time: stateTime } : {}),
             ...(subMeta ? { metadata: subMeta } : {}),
           },
         });

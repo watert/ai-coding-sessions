@@ -160,7 +160,19 @@ export type KimiToolCallItem = {
   args: Record<string, unknown>;
   result?: unknown;
   description?: string;
+  /** tool.call → tool.result 的毫秒区间（wire 外层 time 配对，拿不全则缺省） */
+  stateTime?: { start: number; end: number };
 };
+
+/**
+ * tool 耗时区间：两端都是有限毫秒时间戳且不倒序才成立。
+ * 拿不全就不给 —— 用 message/step 时间估算会把 LLM 解码时间混进工具耗时。
+ */
+export function normalizeKimiToolTime(start: unknown, end: unknown): { start: number; end: number } | undefined {
+  if (typeof start !== 'number' || typeof end !== 'number') return undefined;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  return { start, end };
+}
 
 export type KimiMessageItem = {
   uuid: string;
@@ -1173,12 +1185,18 @@ export async function listKimiCodeMessages(params: {
   // tool.result 通常只有 parentUuid/toolCallId，无 stepUuid，需回挂到对应 tool.call 的 step
   const stepsByUuid = new Map<string, any[]>();
   const toolCallStepMap = new Map<string, string>(); // toolCallId -> stepUuid
+  // tool.call 的外层 time(ms)，tool.result 按 toolCallId(次选 uuid) 配成 state.time
+  const toolCallTimeById = new Map<string, number>();
   for (const e of loopEvents) {
     const evt = { ...e.event, _outerTime: e.time };
     if (evt.type === 'tool.call') {
       const callId = evt.toolCallId || evt.uuid;
       const callStep = evt.stepUuid;
       if (callId && callStep) toolCallStepMap.set(callId, callStep);
+      if (typeof e.time === 'number' && Number.isFinite(e.time)) {
+        if (evt.toolCallId) toolCallTimeById.set(evt.toolCallId, e.time);
+        if (evt.uuid && evt.uuid !== evt.toolCallId) toolCallTimeById.set(evt.uuid, e.time);
+      }
     }
   }
   for (const e of loopEvents) {
@@ -1355,6 +1373,12 @@ export async function listKimiCodeMessages(params: {
           parts.push(toolPart);
         } else if (evt.type === 'tool.result') {
           const tcId = evt.toolCallId || evt.parentUuid;
+          // toolCallId 优先，退而用 parentUuid 指向的 tool.call uuid
+          const callTime = tcId ? toolCallTimeById.get(tcId) : undefined;
+          const toolTime = normalizeKimiToolTime(
+            callTime ?? (evt.parentUuid ? toolCallTimeById.get(evt.parentUuid) : undefined),
+            evt._outerTime,
+          );
           const isError = !!(evt.result && typeof evt.result === 'object' && (evt.result as any).isError);
           const soft = isError
             ? classifySoftToolError({ result: evt.result })
@@ -1364,11 +1388,13 @@ export async function listKimiCodeMessages(params: {
           const tc = pendingToolCalls.get(tcId);
           if (tc) {
             tc.result = evt.result;
+            if (toolTime) tc.stateTime = toolTime;
           } else {
             // 尝试在全局 toolCalls 中回填（跨 step 的 tool result）
             const existing = toolCalls.find(t => t.toolCallId === tcId);
             if (existing) {
               existing.result = evt.result;
+              if (toolTime) existing.stateTime = toolTime;
             }
           }
           // 回填 parts 中对应的 tool part
@@ -1378,6 +1404,7 @@ export async function listKimiCodeMessages(params: {
             if (toolPart && toolPart.type === 'tool') {
               toolPart.state.status = status;
               toolPart.state.output = evt.result;
+              if (toolTime) toolPart.state.time = toolTime;
               if (isError && !soft.soft) toolPart.state.error = evt.result;
               if (soft.soft) {
                 toolPart.state.metadata = {
