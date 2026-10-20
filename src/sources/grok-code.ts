@@ -25,6 +25,7 @@ import path from 'path';
 import { createHash } from 'crypto';
 import { resolveDataRoot, resolveHomeDir } from '../lib/home-paths';
 import { parseGrokSegmentMarkdown, type GrokSegmentTurn } from './grok-compact-segment';
+import { normalizeThinkingEffort } from '../core';
 import type { UserQueueOrigin } from './types';
 
 /** Grok sessions 根：GROK_HOME → ~/.grok/sessions（env 可指 ~/.grok 或 sessions 目录） */
@@ -138,6 +139,8 @@ export type GrokSessionItem = {
   numMessages?: number;
   numChatMessages?: number;
   modelId?: string;
+  /** summary.reasoning_effort（session 级；chat_history 每条也会冗余落） */
+  reasoningEffort?: string;
   parentId?: string;
   subagentMeta?: GrokSubagentMeta;
   /** 该 session 作为 parent 时，其直接 subagent 的元数据 */
@@ -224,6 +227,8 @@ export type GrokMessageItem = {
     endMs?: number;
   }>;
   model?: string;
+  /** reasoning effort（chat_history 顶层 reasoning_effort，或 summary 兜底） */
+  thinkingEffort?: string;
   parentID?: string;
   parts?: GrokMessagePart[];
   /** context compact 合成消息（对齐 Kimi [Context Compacted]） */
@@ -510,6 +515,7 @@ export async function listGrokCodeSessions(opts?: { fresh?: boolean; ttlMs?: num
         numMessages: sum.num_messages,
         numChatMessages: sum.num_chat_messages,
         modelId: sum.current_model_id,
+        reasoningEffort: sum.reasoning_effort,
         parentId: subagentMeta?.parentId,
         subagentMeta,
         subagentChildren: childrenByParent.get(sessionId),
@@ -632,6 +638,7 @@ export async function getGrokSessionItemsByIds(sessionIds: string[]): Promise<Gr
       numMessages: sum.num_messages,
       numChatMessages: sum.num_chat_messages,
       modelId: sum.current_model_id,
+      reasoningEffort: sum.reasoning_effort,
       parentId: subagentMeta?.parentId,
       subagentMeta,
       subagentChildren: childrenByParent.get(sessionId),
@@ -3071,6 +3078,8 @@ export async function listGrokCodeMessages(params: {
         sessionDefaultModel,
       );
       item.timestamp = t;
+      const effort = normalizeThinkingEffort((e as any).reasoning_effort);
+      if (effort) item.thinkingEffort = effort;
       continue;
     }
     // 新格式：backend_tool_call（x_search 等），result 来自 updates tool_call_update
@@ -3198,6 +3207,14 @@ export async function listGrokCodeMessages(params: {
   applyGrokStaleToolTimeouts(messages, dir, baseTime);
   // 请求失败 / 重试中途死掉：补一条 error assistant，避免最后停在 user → 误判 in-progress
   appendGrokRetryErrorMessage(messages, sessionId, dir);
+
+  // chat_history 未带 reasoning_effort 时，用 summary 的 session 级值兜底
+  const defaultEffort = normalizeThinkingEffort(sum?.reasoning_effort);
+  if (defaultEffort) {
+    for (const m of messages) {
+      if (m.role === 'assistant' && !m.thinkingEffort) m.thinkingEffort = defaultEffort;
+    }
+  }
 
   return messages;
 }

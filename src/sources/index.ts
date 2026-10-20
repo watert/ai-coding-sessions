@@ -34,7 +34,7 @@ import {
   OpenCodeSessionExportSchema,
 } from './opencode';
 import { ensureModelsDevData, calculateSessionPricingFromUnifiedMessages } from '../pricing';
-import { withConcurrencyLimit } from './utils';
+import { withConcurrencyLimit, thinkingEffortFields } from './utils';
 import { filterActivityOverlap, filterTimestampInRange, getSessionActivityBounds } from '../lib/date-utils';
 import { convertClaudeSession, getClaudeSessionDetail } from './claude-source';
 import { convertKimiSession, convertKimiSubagentSession, getKimiSessionDetail } from './kimi-source';
@@ -471,6 +471,7 @@ function mapOpencodeListItem(s: any): UnifiedSessionInfo {
     span_days: s.span_days,
     usage_by_day: s.usage_by_day,
     models_used: s.models_used,
+    thinking_effort: s.thinking_effort,
     last_message_tokens: s.last_message_tokens,
     max_context_tokens: s.max_context_tokens || undefined,
     compact_count: s.compact_count || undefined,
@@ -635,6 +636,7 @@ export async function getSessionDetail(
         ...detail.info,
         source: 'opencode',
         pricing,
+        ...thinkingEffortFields(detail.messages),
         session_status: detail.info.session_status ?? checkSessionStatus(detail.messages),
       },
       pricing,

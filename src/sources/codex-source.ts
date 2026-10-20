@@ -16,7 +16,7 @@ import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage } from '.
 import type { BashSignals } from '../core';
 import { classifyBashCommands, extractBashCommands, EMPTY_BASH_SIGNALS } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
-import { asToolPartState, maxContextFromUnifiedMessages, sanitizeUserTextParts } from './utils';
+import { asToolPartState, maxContextFromUnifiedMessages, sanitizeUserTextParts, thinkingEffortFields } from './utils';
 import { buildActivitySpanFromUnifiedMessages } from './usage-by-day';
 import {
   createTimingLists,
@@ -75,6 +75,8 @@ function convertCodexMessage(
       messageInfo.model = { providerID: 'codex', modelID: msg.model };
     }
   }
+
+  if (msg.thinkingEffort) messageInfo.thinkingEffort = msg.thinkingEffort;
 
   if (msg.usage) {
     messageInfo.tokens = convertCodexUsageToTokens(msg.usage);
@@ -466,6 +468,7 @@ export async function convertCodexSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...thinkingEffortFields(unifiedMessages),
     session_status,
     last_message_tokens: stats.last_message_tokens,
     max_context_tokens: stats.max_context_tokens,

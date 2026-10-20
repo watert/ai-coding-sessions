@@ -36,7 +36,7 @@ import {
 } from './opencode';
 import { classifySoftToolError } from './tool-error-soft';
 import { calculateSessionPricing } from '../pricing';
-import { punchWaitHoles, stripOpencodeUserPromptInjection, sumUserPromptActiveMs, type ActiveSpanEvent, type WaitHole } from '../core';
+import { normalizeThinkingEffort, punchWaitHoles, stripOpencodeUserPromptInjection, sumUserPromptActiveMs, type ActiveSpanEvent, type WaitHole } from '../core';
 import { hasSqliteDb, toReadonlyUri } from '../lib/sqlite';
 import { inferDeliverableSignals } from './deliverable-signals';
 
@@ -349,6 +349,7 @@ export function normalizeV2Message(
             : {}),
           ...(data.cost != null ? { cost: data.cost } : {}),
           ...(withTotal(data.tokens) ? { tokens: withTotal(data.tokens)! } : {}),
+          ...(normalizeThinkingEffort(modelRef.variant) ? { thinkingEffort: normalizeThinkingEffort(modelRef.variant)! } : {}),
         } as OpenCodeMessageInfo,
         parts: [{
           id: `${row.id}_s`,
@@ -435,6 +436,7 @@ export function normalizeV2Message(
     ...(data.finish ? { finish: data.finish } : {}),
     ...(data.cost != null ? { cost: data.cost } : {}),
     ...(withTotal(data.tokens) ? { tokens: withTotal(data.tokens)! } : {}),
+    ...(normalizeThinkingEffort(modelRef.variant) ? { thinkingEffort: normalizeThinkingEffort(modelRef.variant)! } : {}),
     ...(data.error != null ? { error: mapV2Error(data.error) } : {}),
     ...(isOpencodeCompactionMessage({ ...data, role: 'assistant' }, parts) ? { compaction: true } : {}),
   } as OpenCodeMessageInfo;
@@ -575,6 +577,8 @@ interface V2Aggregate {
   compact_count: number;
   time_compacting: number | null;
   models_used: string;
+  /** model.variant 归一后的 effort 序列（逗号分隔） */
+  thinking_effort?: string;
   last_message?: Record<string, unknown>;
   last_message_tokens?: number;
   lastTokenInfo?: { input: number; cacheRead: number; output: number; reasoning: number; total: number };
@@ -639,6 +643,7 @@ function aggregateV2Bundle(
   let totalCacheWrite = 0;
   let maxContext = 0;
   const models = new Set<string>();
+  const efforts: string[] = [];
 
   for (const m of b.messages) {
     if (isSynthetic(m)) continue;
@@ -662,6 +667,8 @@ function aggregateV2Bundle(
     }
     const modelID = info.modelID || info.model?.modelID;
     if (modelID) models.add(modelID);
+    const effort = normalizeThinkingEffort(info.thinkingEffort);
+    if (effort && !efforts.includes(effort)) efforts.push(effort);
   }
 
   const preAggTotal = totals
@@ -715,6 +722,7 @@ function aggregateV2Bundle(
     compact_count: compactCount,
     time_compacting: sessionTimeCompacting || deriveOpencodeTimeCompacting(b.messages) || null,
     models_used: [...models].join(','),
+    ...(efforts.length ? { thinking_effort: efforts.join(',') } : {}),
     ...(pick ? { last_message: { ...pick.info } as Record<string, unknown> } : {}),
     ...(pick?.info.tokens?.total ? { last_message_tokens: pick.info.tokens.total } : {}),
     ...(lastTokenInfo ? { lastTokenInfo } : {}),

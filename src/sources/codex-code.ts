@@ -84,6 +84,8 @@ export type CodexMessageItem = {
   parts?: any[];
   usage?: CodexUsage;
   model?: string;
+  /** turn_context / thread_settings 的 reasoning effort */
+  thinkingEffort?: string;
   latencyMs?: number;
   streamDurationMs?: number;
   parentID?: string;
@@ -474,6 +476,7 @@ export async function listCodexMessages(params: {
   const messages: CodexMessageItem[] = [];
 
   let currentModel: string | undefined;
+  let currentEffort: string | undefined;
   let currentTurnId: string | undefined;
   let turnStartedAtMs = 0;
   let lastUserUuid: string | undefined;
@@ -526,6 +529,7 @@ export async function listCodexMessages(params: {
       parts,
       usage: pendingUsage,
       model: currentModel,
+      ...(currentEffort ? { thinkingEffort: currentEffort } : {}),
       latencyMs: pendingLatencyMs,
       streamDurationMs: pendingStreamMs,
       parentID: lastUserUuid,
@@ -556,10 +560,18 @@ export async function listCodexMessages(params: {
     if (ev.type === 'turn_context') {
       if (pl.model) currentModel = pl.model;
       if (pl.turn_id) currentTurnId = pl.turn_id;
+      const effort = pl.collaboration_mode?.settings?.reasoning_effort ?? pl.effort;
+      if (typeof effort === 'string' && effort.trim()) currentEffort = effort.trim().toLowerCase();
       continue;
     }
 
     if (ev.type === 'event_msg') {
+      // thread_settings 是 session 默认档；turn_context 会按 turn 覆盖
+      const threadEffort = pl.thread_settings?.reasoning_effort
+        ?? pl.thread_settings?.collaboration_mode?.settings?.reasoning_effort;
+      if (typeof threadEffort === 'string' && threadEffort.trim() && !currentEffort) {
+        currentEffort = threadEffort.trim().toLowerCase();
+      }
       const subtype = pl.type;
 
       if (subtype === 'task_started') {

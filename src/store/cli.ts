@@ -656,6 +656,7 @@ function compactSession(s: UnifiedSessionInfo) {
     spawn_group_id: s.spawn_group_id ?? null,
     session_status: s.session_status ?? null,
     models_used: s.models_used ?? null,
+    thinking_effort: s.thinking_effort ?? null,
     total_tokens: s.total_tokens ?? 0,
     total_input: s.total_input ?? 0,
     total_output: s.total_output ?? 0,
@@ -1678,6 +1679,7 @@ async function cmdDetail(args: CliArgs) {
       ok: true,
       source,
       id,
+      thinking_effort: (detail.info as UnifiedSessionInfo)?.thinking_effort ?? null,
       info: args.compact ? compactSession(detail.info) : detail.info,
       editDiffs: detail.editDiffs,
       pricing: detail.pricing ?? null,
@@ -1758,6 +1760,7 @@ async function cmdTrace(args: CliArgs) {
       parent_id: detail.info?.parent_id ?? null,
       spawn_group_id: detail.info?.spawn_group_id ?? null,
       session_status: detail.info?.session_status ?? null,
+      thinking_effort: detail.info?.thinking_effort ?? null,
       message_count: detail.messages?.length ?? 0,
       step_count: steps.length,
       tool_summary,
@@ -2235,7 +2238,7 @@ async function cmdStats(args: CliArgs) {
 /** 缓存表口径（Agent 裸查 sqlite 的第一站; 与 references/cli.md「直查 sqlite」同源） */
 const TABLE_SEMANTICS: Record<string, string> = {
   sessions:
-    '一行一 session; payload 是 UnifiedSessionInfo JSON(parent_id/spawn_group_id/total_* 在里头); models 为逗号拼接的 modelKey; custom_title 是本地 overlay(sync 不覆盖)',
+    '一行一 session; payload 是 UnifiedSessionInfo JSON(parent_id/spawn_group_id/total_* 在里头); models 为逗号拼接的 modelKey; thinking_effort 为逗号拼接的 effort 序列; custom_title 是本地 overlay(sync 不覆盖)',
   usage_by_day:
     '一行一 (session, day); day 为 YYYY-MM-DD(按消息时间归天, 与 list --days 的 last_active_at 口径不同); usage_by_model 是 JSON 数组, 查库需 json_each 展开',
   tool_calls:

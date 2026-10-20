@@ -203,7 +203,7 @@ bun src/store/cli.ts help
 
 **Trace / detail flags:** `--io` · `--reasoning` · `--tools-only` · `--no-reasoning` · `--max-output-chars=N` · `--from=`/`--to=` · `--tool=` · `--status=` · `--jsonl` · `--format=json\|jsonl\|md` · `--out=PATH` · `--with-children` · `--max-steps=`
 
-**Trace step timing (stable across sources):** `lag_ms` (TTFT) · `prefill_tps` · `decode_tps` · `duration_ms`. Detail/trace also expose session-level `timing` (`avg_latency_ms` / `avg_prefill_tps` / `avg_tps`).
+**Trace step timing (stable across sources):** `lag_ms` (TTFT) · `prefill_tps` · `decode_tps` · `duration_ms`. Detail/trace also expose session-level `timing` (`avg_latency_ms` / `avg_prefill_tps` / `avg_tps`) and thinking / reasoning effort (`thinking_effort`, per-step in trace).
 
 **Recommended Agent workflow**
 
@@ -284,7 +284,7 @@ Cursor is **Desktop-only** (local `state.vscdb` + agent-transcripts). Not cloud 
 | Models | Often `default` / `auto` under provider `cursor` |
 | Subagents | No parent/spawn graph equivalent to kimi/opencode |
 
-Unified session fields (subset): `id`, `title`, `source_title`, `custom_title`, `title_is_custom`, `source`, `parent_id`, `spawn_group_id`, token totals, `avg_tps` / `avg_latency_ms`, `session_status`, `usage_by_model`, `usage_by_day`, `bashSignals`, `deliverableSignals`, optional `pricing`. `title` is `custom_title || source_title` after cache overlay.
+Unified session fields (subset): `id`, `title`, `source_title`, `custom_title`, `title_is_custom`, `source`, `parent_id`, `spawn_group_id`, `thinking_effort` (comma-separated effort sequence), token totals, `avg_tps` / `avg_latency_ms`, `session_status`, `usage_by_model`, `usage_by_day`, `bashSignals`, `deliverableSignals`, optional `pricing`. `title` is `custom_title || source_title` after cache overlay.
 
 ## Dependencies
 

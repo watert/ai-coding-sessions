@@ -23,7 +23,9 @@
  *   故 completed 兜底为 created、不采样 latency/tps（宁缺勿造）
  */
 
+import fs from 'fs';
 import path from 'path';
+import { normalizeThinkingEffort } from '../core';
 import {
   listMmxCodeSessions,
   readMmxMessages,
@@ -620,6 +622,15 @@ export async function convertMmxSession(
 
   const title = deriveMmxTitle(firstUserText, session.sessionId);
 
+  // llm-call.json 是 session 级快照（thinkingLevel: default/medium/...）
+  let thinkingEffort: string | undefined;
+  try {
+    const llmCall = JSON.parse(fs.readFileSync(path.join(session.sessionDir, 'llm-call.json'), 'utf-8'));
+    thinkingEffort = normalizeThinkingEffort(llmCall?.thinkingLevel);
+  } catch {
+    // 无 llm-call.json 的旧 session 直接跳过
+  }
+
   return {
     id: session.sessionId,
     project_id: cwd || session.sessionDir,
@@ -651,6 +662,7 @@ export async function convertMmxSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
     usage_by_model: stats.usage_by_model,
     session_status,
     insert_count: stats.insert_count || undefined,

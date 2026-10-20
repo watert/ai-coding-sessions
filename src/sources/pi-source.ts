@@ -39,13 +39,14 @@ import {
 import { checkSessionStatus } from './opencode';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage, UserQueueOrigin } from './types';
-import type { BashSignals } from '../core';
+import { normalizeThinkingEffort, type BashSignals } from '../core';
 import { classifyBashCommands, extractBashCommands, EMPTY_BASH_SIGNALS } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
 import {
   maxContextFromUnifiedMessages,
   sanitizeUserTextParts,
   buildLastTokenInfo,
+  thinkingEffortFields,
 } from './utils';
 import { buildActivitySpanFromUnifiedMessages } from './usage-by-day';
 import {
@@ -213,6 +214,8 @@ export function convertPiEventsToMessages(
   let lastAssistantFinish: string | undefined;
   let lastAssistantCreated = 0;
   let lastAssistantCompleted = 0;
+  /** thinking_level_change 事件驱动的当前档位 */
+  let currentThinkingLevel: string | undefined;
 
   let partCounter = 0;
   const newPartId = (msgId: string, prefix: string) => `${msgId}-${prefix}${partCounter++}`;
@@ -266,6 +269,12 @@ export function convertPiEventsToMessages(
         parts: [{ id: newPartId(envId, 't'), type: 'text', text, sessionID: sessionId, messageID: envId }],
       });
       lastStopReason = 'stop';
+      continue;
+    }
+
+    if (ev.type === 'thinking_level_change') {
+      const level = normalizeThinkingEffort((ev as any).thinkingLevel);
+      if (level) currentThinkingLevel = level;
       continue;
     }
 
@@ -368,6 +377,7 @@ export function convertPiEventsToMessages(
         messageInfo.providerID = model.providerID;
         messageInfo.modelID = model.modelID;
       }
+      if (currentThinkingLevel) messageInfo.thinkingEffort = currentThinkingLevel;
 
       // usage → tokens
       const usage = m.usage;
@@ -1045,6 +1055,7 @@ export async function convertPiSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...thinkingEffortFields(unifiedMessages),
     usage_by_model: stats.usage_by_model,
     session_status,
     compact_count: stats.compact_count || undefined,

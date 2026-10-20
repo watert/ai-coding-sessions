@@ -16,13 +16,14 @@ import {
 import { checkSessionStatus } from './opencode';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage, UserQueueOrigin } from './types';
-import type { BashSignals } from '../core';
+import { normalizeThinkingEffort, type BashSignals } from '../core';
 import { classifyBashCommands, extractBashCommands, EMPTY_BASH_SIGNALS } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
 import {
   maxContextFromUnifiedMessages,
   sanitizeUserTextParts,
   buildLastTokenInfo,
+  thinkingEffortFields,
 } from './utils';
 import { buildActivitySpanFromUnifiedMessages } from './usage-by-day';
 import {
@@ -244,6 +245,15 @@ export function convertZcodeMessage(msg: ZcodeMessageItem): UnifiedMessage {
     messageInfo.providerID = model.providerID;
     messageInfo.modelID = model.modelID;
   }
+
+  // variant: enabled/disabled 是旧式思考开关，映射到 on/off；其余直接当 effort
+  const rawVariant = String(usage?.variant || '').toLowerCase();
+  const effort = rawVariant === 'enabled'
+    ? 'on'
+    : rawVariant === 'disabled'
+      ? undefined
+      : normalizeThinkingEffort(rawVariant);
+  if (effort) messageInfo.thinkingEffort = effort;
 
   if (tokens) {
     messageInfo.tokens = tokens;
@@ -560,6 +570,7 @@ export async function convertZcodeSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...thinkingEffortFields(unifiedMessages),
     session_status,
     last_message_tokens: stats.last_message_tokens,
     max_context_tokens: stats.max_context_tokens,

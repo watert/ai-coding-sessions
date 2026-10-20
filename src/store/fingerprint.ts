@@ -115,6 +115,7 @@ export function contentFingerprint(session: UnifiedSessionInfo): string {
     session.first_active_at_iso || '',
     session.session_status || '',
     session.models_used || '',
+    session.thinking_effort || '',
     session.total_tokens || 0,
     session.total_input || 0,
     session.total_output || 0,

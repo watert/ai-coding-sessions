@@ -45,7 +45,7 @@ import { groupMessagesByUser } from '../core';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage, UserQueueOrigin } from './types';
 import { inferDeliverableSignals } from './deliverable-signals';
 import { classifyBashCommands, extractBashCommands } from './bash-signals';
-import { maxContextFromUnifiedMessages, sanitizeUserTextParts, buildLastTokenInfo } from './utils';
+import { maxContextFromUnifiedMessages, sanitizeUserTextParts, buildLastTokenInfo, thinkingEffortFields } from './utils';
 import { buildActivitySpanFromUnifiedMessages, type UsageByDay } from './usage-by-day';
 import {
   createTimingLists,
@@ -243,6 +243,7 @@ function convertGrokMessage(msg: GrokMessageItem, sessionId: string): UnifiedMes
     info.providerID = 'xai';
     info.modelID = msg.model;
   }
+  if (msg.thinkingEffort) info.thinkingEffort = msg.thinkingEffort;
   const parts: any[] = [];
   const structured = msg.parts && msg.parts.length > 0;
   if (structured) {
@@ -405,6 +406,7 @@ function convertGrokSessionFromSummary(session: GrokSessionItem): UnifiedSession
     total_input: 0,
     total_output: 0,
     models_used: normalizeGrokModelId(session.modelId) || 'unknown',
+    ...(session.reasoningEffort ? { thinking_effort: session.reasoningEffort } : {}),
     last_active_at_iso: dayjs(session.updatedAt).toISOString(),
     last_active_at: dayjs(session.updatedAt).toISOString(),
     session_status: 'done',
@@ -752,6 +754,7 @@ function grokSessionInfoWithMessages(
   return {
     ...convertGrokSessionFromSummary(session),
     models_used,
+    ...thinkingEffortFields(unifiedMessages),
     total_messages: messages.length,
     total_user_messages: listExtras.totalUserTurns,
     total_tool_calls: toolStats.total,

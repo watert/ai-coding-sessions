@@ -91,6 +91,8 @@ export interface TraceStep {
   prefill_tps: number | null;
   decode_tps: number | null;
   model: string | null;
+  /** thinking / reasoning effort（该 step 生效档位） */
+  thinking_effort?: string | null;
   tokens: {
     input: number;
     output: number;
@@ -497,6 +499,7 @@ export function buildTraceSteps(messages: any[] | undefined | null, opts: TraceB
       prefill_tps: timing.prefill_tps,
       decode_tps: timing.decode_tps,
       model: info.model?.modelID || info.modelID || null,
+      ...(info.thinkingEffort ? { thinking_effort: info.thinkingEffort } : {}),
       tokens: msgTokens(info),
       tps: timing.tps,
       cost: info.cost ?? info.costUSD ?? null,
@@ -818,8 +821,8 @@ export function formatTraceMarkdown(
 
   lines.push('## Steps');
   lines.push('');
-  lines.push('| i | turn | role | lag_ms | decode_tps | tools | ms | preview |');
-  lines.push('|---|------|------|--------|------------|-------|----|---------|');
+  lines.push('| i | turn | role | model | effort | lag_ms | decode_tps | tools | ms | preview |');
+  lines.push('|---|------|------|-------|--------|--------|------------|-------|----|---------|');
   for (const s of steps) {
     const tools = s.tools.length
       ? s.tools.map((t) => {
@@ -829,7 +832,7 @@ export function formatTraceMarkdown(
       : '—';
     const preview = (s.text_preview || '').replace(/\|/g, '\\|').slice(0, 80) || '—';
     lines.push(
-      `| ${s.i} | ${s.turn} | ${s.role} | ${s.lag_ms ?? '—'} | ${s.decode_tps ?? s.tps ?? '—'} | ${tools} | ${s.duration_ms ?? '—'} | ${preview} |`,
+      `| ${s.i} | ${s.turn} | ${s.role} | ${s.model ?? '—'} | ${s.thinking_effort ?? '—'} | ${s.lag_ms ?? '—'} | ${s.decode_tps ?? s.tps ?? '—'} | ${tools} | ${s.duration_ms ?? '—'} | ${preview} |`,
     );
   }
   lines.push('');

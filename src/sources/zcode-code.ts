@@ -68,6 +68,8 @@ export type ZcodeModelUsage = {
   querySource: string;
   providerId: string;
   modelId: string;
+  /** thinking effort 档位（model_usage.variant: high/max/low/enabled/disabled） */
+  variant?: string;
   status: string;
   startedAt: number;
   firstTokenAt?: number;
@@ -220,6 +222,7 @@ function rowToModelUsage(r: any): ZcodeModelUsage {
     querySource: r.query_source || '',
     providerId: r.provider_id || '',
     modelId: r.model_id || '',
+    variant: r.variant || undefined,
     status: r.status || '',
     startedAt: r.started_at || 0,
     firstTokenAt: r.first_token_at ?? undefined,

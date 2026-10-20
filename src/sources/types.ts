@@ -72,6 +72,8 @@ export interface UnifiedSessionInfo {
   /** 最后活跃时间 ISO 8601，供前端 dayjs 解析 */
   last_active_at_iso?: string;
   models_used?: string;
+  /** session 内出现过的 thinking / reasoning effort（逗号分隔、去重、按出现顺序） */
+  thinking_effort?: string;
   session_status?: 'in-progress' | 'done' | 'error' | 'aborted' | 'unknown';
   last_message_tokens?: number;
   /** session 内最大 context window（input+cacheRead；compact 前峰值） */

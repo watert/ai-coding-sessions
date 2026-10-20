@@ -27,7 +27,7 @@ import type { BashSignals } from '../core';
 import { classifyBashCommands, extractBashCommands, EMPTY_BASH_SIGNALS } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
 import { classifySoftToolError } from './tool-error-soft';
-import { maxContextFromUnifiedMessages, sanitizeUserTextParts, buildLastTokenInfo } from './utils';
+import { maxContextFromUnifiedMessages, sanitizeUserTextParts, buildLastTokenInfo, thinkingEffortFields } from './utils';
 import { buildActivitySpanFromUnifiedMessages } from './usage-by-day';
 import {
   createTimingLists,
@@ -739,6 +739,7 @@ export async function convertKimiSubagentSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...thinkingEffortFields(unifiedMessages),
     session_status,
     last_message_tokens: stats.last_message_tokens,
     lastTokenInfo: stats.lastTokenInfo,
@@ -832,6 +833,7 @@ export async function convertKimiSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...thinkingEffortFields(unifiedMessages),
     session_status,
     last_message_tokens: stats.last_message_tokens,
     lastTokenInfo: stats.lastTokenInfo,

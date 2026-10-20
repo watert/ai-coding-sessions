@@ -5,6 +5,21 @@
 export { isTimestamp, filterTimestampInRange } from '../lib/date-utils';
 export { sanitizeUserTextParts } from '../core';
 
+import { collectThinkingEfforts, joinThinkingEfforts } from '../core';
+import type { UnifiedMessage } from './types';
+
+/**
+ * 从消息流聚合 session 级 thinking effort 字段。
+ * 各 source 的 convert 返回对象里 spread 使用；无 effort 时返回空对象。
+ */
+export function thinkingEffortFields(messages: UnifiedMessage[] | undefined | null): {
+  thinking_effort?: string;
+} {
+  const summary = collectThinkingEfforts(messages);
+  const value = joinThinkingEfforts(summary);
+  return value ? { thinking_effort: value } : {};
+}
+
 /**
  * part.state 在 wire 上有两种形态：字符串（如 'done'）或对象（工具详情）。
  * 取对象形态；字符串 / 空值时返回 undefined，与 `strState?.input` 的运行时行为一致。

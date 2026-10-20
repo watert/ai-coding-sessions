@@ -24,7 +24,7 @@ import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage, UserQueu
 import type { BashSignals } from '../core';
 import { classifyBashCommands, extractBashCommands } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
-import { maxContextFromUnifiedMessages, sanitizeUserTextParts, buildLastTokenInfo } from './utils';
+import { maxContextFromUnifiedMessages, sanitizeUserTextParts, buildLastTokenInfo, thinkingEffortFields } from './utils';
 import { buildActivitySpanFromUnifiedMessages } from './usage-by-day';
 import {
   createTimingLists,
@@ -119,6 +119,7 @@ export function convertDshEventsToMessages(
   let lastTurnReason: string | undefined;
   let lastStepKey = '';
   const stepStart = new Map<string, number>();
+  let currentEffort: string | undefined;
   let partN = 0;
   const pid = (msgId: string, p: string) => `${msgId}-${p}${partN++}`;
 
@@ -128,6 +129,18 @@ export function convertDshEventsToMessages(
     if (cut >= 0 && seq >= 0 && seq < cut) continue;
     const t = n(ev.time);
     const d = ev.data || {};
+
+    // reasoning effort：request/header 每次模型请求都带，model/selection 是切档来源
+    if (ev.type === 'request/header') {
+      const effort = d.header?.config?.reasoningEffort;
+      if (typeof effort === 'string' && effort.trim()) currentEffort = effort.trim().toLowerCase();
+      continue;
+    }
+    if (ev.type === 'model/selection') {
+      const effort = d.reasoningEffort;
+      if (typeof effort === 'string' && effort.trim()) currentEffort = effort.trim().toLowerCase();
+      continue;
+    }
 
     if (ev.type === 'turn/start') { turnOpen = true; continue; }
     if (ev.type === 'turn/end') {
@@ -242,6 +255,7 @@ export function convertDshEventsToMessages(
         };
       }
       if (finish) info.finish = finish;
+      if (currentEffort) info.thinkingEffort = currentEffort;
 
       const latencyMs = decodeStart > created ? decodeStart - created : 0;
       const decodeMs = decodeEnd > decodeStart ? decodeEnd - decodeStart : 0;
@@ -623,6 +637,7 @@ export async function convertDshSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...thinkingEffortFields(messages),
     usage_by_model: stats.usage_by_model,
     session_status: mapDshStatus(messages, lastTurnReason, turnOpen),
     compact_count: stats.compact_count,

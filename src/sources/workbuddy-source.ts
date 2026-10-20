@@ -25,13 +25,14 @@ import {
 } from './workbuddy-code';import { checkSessionStatus } from './opencode';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage } from './types';
-import type { BashSignals } from '../core';
+import { normalizeThinkingEffort, type BashSignals } from '../core';
 import { classifyBashCommands, extractBashCommands, EMPTY_BASH_SIGNALS } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
 import {
   maxContextFromUnifiedMessages,
   sanitizeUserTextParts,
   buildLastTokenInfo,
+  thinkingEffortFields,
 } from './utils';
 import { buildActivitySpanFromUnifiedMessages } from './usage-by-day';
 import {
@@ -115,6 +116,8 @@ export function convertWorkbuddyEventsToMessages(
   events: WorkbuddyJsonlEvent[],
   fallbackCwd?: string,
   fallbackModel?: string,
+  /** session 级 thinking effort（sessions.thought_level） */
+  fallbackEffort?: string,
 ): UnifiedMessage[] {
   type ToolPending = {
     callId: string;
@@ -389,6 +392,7 @@ export function convertWorkbuddyEventsToMessages(
       model,
       providerID: model.providerID,
       modelID: model.modelID,
+      ...(normalizeThinkingEffort(fallbackEffort) ? { thinkingEffort: normalizeThinkingEffort(fallbackEffort)! } : {}),
     };
 
     if (tok) {
@@ -490,7 +494,13 @@ function calculateEditDiffs(messages: UnifiedMessage[]): {
 
 function loadUnifiedMessages(session: WorkbuddySessionItem): UnifiedMessage[] {
   const events = readWorkbuddyJsonl(session.sessionId, session.jsonlPath);
-  return convertWorkbuddyEventsToMessages(session.sessionId, events, session.cwd, session.model);
+  return convertWorkbuddyEventsToMessages(
+    session.sessionId,
+    events,
+    session.cwd,
+    session.model,
+    session.thoughtLevel,
+  );
 }
 
 /**
@@ -801,6 +811,7 @@ export async function convertWorkbuddySession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...thinkingEffortFields(unifiedMessages),
     session_status,
     last_message_tokens: stats.last_message_tokens,
     max_context_tokens: stats.max_context_tokens,
@@ -926,6 +937,7 @@ export async function convertWorkbuddySubagentSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...thinkingEffortFields(unifiedMessages),
     session_status,
     last_message_tokens: stats.last_message_tokens,
     max_context_tokens: stats.max_context_tokens,

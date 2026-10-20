@@ -169,7 +169,7 @@ bun src/store/cli.ts texts --days=30 --max-chars=20000 --include-user
 
 | 表 | 语义 |
 |----|------|
-| `sessions` | 一行一 session；`payload` 是 `UnifiedSessionInfo` JSON（`parent_id` / `spawn_group_id` / `total_*` 都在里面）；`models` 逗号拼接 |
+| `sessions` | 一行一 session；`payload` 是 `UnifiedSessionInfo` JSON（`parent_id` / `spawn_group_id` / `thinking_effort` / `total_*` 都在里面）；`models` 逗号拼接 |
 | `usage_by_day` | 一行一 `(session, day)`；`day` 为 `YYYY-MM-DD`；`usage_by_model` 是 **JSON 数组**，需 `json_each` 展开 |
 | `tool_calls` | 一行一 tool call（需先 `--build` 物化）；**`msg_idx` = 统一 messages 下标**，同 `msg_idx` 多条 = 一个 assistant message 里的并行 tool call（判断批量写 / 并行度的关键） |
 | `prompts` | 缓存 user prompts；`origin` = `insert` / `queued` / `interrupt`（普通轮次为 NULL） |

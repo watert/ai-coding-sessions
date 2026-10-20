@@ -286,7 +286,7 @@ bun src/store/cli.ts perf --days=30 --limit=8 --source=grok   # 定向检查
 | 模型 | 常见 `default` / `auto`，provider `cursor` |
 | Subagent | 无 kimi/opencode 式 parent/spawn 图 |
 
-统一 session 字段（节选）：`id`、`title`、`source_title`、`custom_title`、`title_is_custom`、`source`、`parent_id`、`spawn_group_id`、token 合计、`avg_tps` / `avg_latency_ms`、`session_status`、`usage_by_model`、`usage_by_day`、`bashSignals`、`deliverableSignals`、可选 `pricing`。overlay 后 `title` = `custom_title || source_title`。
+统一 session 字段（节选）：`id`、`title`、`source_title`、`custom_title`、`title_is_custom`、`source`、`parent_id`、`spawn_group_id`、`thinking_effort`（逗号分隔的 thinking / reasoning effort 序列）、token 合计、`avg_tps` / `avg_latency_ms`、`session_status`、`usage_by_model`、`usage_by_day`、`bashSignals`、`deliverableSignals`、可选 `pricing`。overlay 后 `title` = `custom_title || source_title`。
 
 ## 依赖
 

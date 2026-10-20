@@ -59,6 +59,8 @@ export type WorkbuddySessionItem = {
   lastActivityAt?: number;
   model?: string;
   mode?: string;
+  /** sessions.thought_level（session 级 thinking effort） */
+  thoughtLevel?: string;
   projectId?: string;
   deletedAt?: number;
   /** session_usage.used — context 占用近似 */
@@ -273,12 +275,15 @@ function parseDbCredits(creditJson: string | null | undefined): number | undefin
 export async function listWorkbuddySessions(): Promise<WorkbuddySessionItem[]> {
   if (!(await ensureDb())) return [];
   const db = getWorkbuddyDb();
+  // 旧版 DB / 测试 fixture 可能没有 thought_level 列
+  const hasThoughtLevel = (db.prepare('PRAGMA table_info(sessions)').all() as any[])
+    .some((c) => c.name === 'thought_level');
 
   const rows = db.prepare(`
     SELECT
       s.id, s.cwd, s.title, s.custom_title, s.status,
       s.created_at, s.updated_at, s.last_activity_at, s.deleted_at,
-      s.model, s.mode, s.project_id,
+      s.model, s.mode, ${hasThoughtLevel ? 's.thought_level' : 'NULL AS thought_level'}, s.project_id,
       u.used as usage_used, u.size as usage_size, u.credit_json
     FROM sessions s
     LEFT JOIN session_usage u ON u.session_id = s.id
@@ -301,6 +306,7 @@ export async function listWorkbuddySessions(): Promise<WorkbuddySessionItem[]> {
       lastActivityAt: r.last_activity_at || undefined,
       model: r.model || undefined,
       mode: r.mode || undefined,
+      thoughtLevel: r.thought_level || undefined,
       projectId: r.project_id || undefined,
       deletedAt: r.deleted_at || undefined,
       contextUsed: r.usage_used ?? undefined,

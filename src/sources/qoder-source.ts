@@ -31,7 +31,7 @@ import { reconstructClaudeMainChain } from './claude-main-chain';
 import { checkSessionStatus } from './opencode';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage } from './types';
-import type { BashSignals } from '../core';
+import { normalizeThinkingEffort, type BashSignals } from '../core';
 import { classifyBashCommands, extractBashCommands, EMPTY_BASH_SIGNALS } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
 import { sanitizeUserTextParts, buildLastTokenInfo, maxContextFromUnifiedMessages } from './utils';
@@ -105,6 +105,17 @@ function recordTs(v: unknown): number {
     if (Number.isFinite(d)) return d;
   }
   return 0;
+}
+
+/** runtime-config.reasoningEffort 序列（qoder 记录档位变化；null 视为未设置） */
+function collectThinkingEffortsFromRecords(records: any[]): string[] {
+  const out: string[] = [];
+  for (const r of records) {
+    if (r?.type !== 'runtime-config') continue;
+    const effort = normalizeThinkingEffort(r.reasoningEffort);
+    if (effort && !out.includes(effort)) out.push(effort);
+  }
+  return out;
 }
 
 /** runtime-config.contextWindow 时间线（随会话/档位变化：实测 dfmodel 200000、经济档 128000） */
@@ -828,6 +839,7 @@ export async function convertQoderSession(
     });
   const { cwd, version } = deriveQoderSessionFields(records);
   const { stats, pricing } = getQoderSessionStats(messages);
+  const efforts = collectThinkingEffortsFromRecords(records);
 
   const session_status = checkSessionStatus(messages);
   const firstUserText = messages.find((m) => m.info.role === 'user')
@@ -872,6 +884,7 @@ export async function convertQoderSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...(efforts.length ? { thinking_effort: efforts.join(',') } : {}),
     session_status,
     last_message_tokens: stats.last_message_tokens,
     max_context_tokens: stats.max_context_tokens,
@@ -925,6 +938,7 @@ export async function convertQoderSubagentSession(
   const messages = preloaded || loadQoderSubagentMessages(parent, meta);
   const records = readQoderJsonl(meta.jsonlPath);
   const { cwd, version } = deriveQoderSessionFields(records);
+  const efforts = collectThinkingEffortsFromRecords(records);
   const { stats, pricing } = getQoderSessionStats(messages, meta.resolvedModel);
 
   const outcome = subagentOutcome(meta);
@@ -972,6 +986,7 @@ export async function convertQoderSubagentSession(
     span_days: activity.span_days,
     usage_by_day: activity.usage_by_day,
     models_used: stats.models_used,
+    ...(efforts.length ? { thinking_effort: efforts.join(',') } : {}),
     session_status,
     last_message_tokens: stats.last_message_tokens,
     max_context_tokens: stats.max_context_tokens,

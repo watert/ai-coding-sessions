@@ -241,6 +241,8 @@ const SessionListItemSchema = z.object({
   last_active_at_iso: z.string().optional(),
   last_active_at: z.string(), // 最后活跃时间 ISO
   models_used: z.string(), // 使用的模型 (逗号分隔)
+  /** thinking / reasoning effort 序列（逗号分隔） */
+  thinking_effort: z.string().optional(),
   last_message_tokens: z.number().optional(), // 最后一条消息的token数
   /** session 内最大 context window（input+cacheRead；compact 前峰值） */
   max_context_tokens: z.number().optional(),
