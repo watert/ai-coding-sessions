@@ -215,7 +215,7 @@ async function syncOneSource(
       : getStaleInProgressSessionIds(source, Date.now() - STALE_IN_PROGRESS_RECONVERT_MS);
     for (const r of refs) {
       const cached = getCachedDirtyMark(source, r.session_id);
-      if (opts.full || cached == null || cached !== r.dirty_mark || staleInProgress?.has(r.session_id)) {
+      if (opts.full || opts.reconvert || cached == null || cached !== r.dirty_mark || staleInProgress?.has(r.session_id)) {
         dirtyIds.push(r.session_id);
       }
     }

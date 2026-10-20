@@ -1,15 +1,15 @@
 /**
  * thinking / reasoning effort 归一与聚合
  * - 各 source 字段命名不一：variant / reasoning_effort / reasoningEffort / thinkingLevel
- * - 值为 default / off 时视为未显式设置，不展示
+ * - default 是有效档位（模型默认思考强度），保留展示；off/none/disabled 视为关闭
  */
 
-/** 归一 effort 值：小写、trim；default/off/none 等占位值返回 undefined */
+/** 归一 effort 值：小写、trim；off/none/disabled 返回 undefined */
 export function normalizeThinkingEffort(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const v = value.trim().toLowerCase();
   if (!v) return undefined;
-  if (v === 'default' || v === 'off' || v === 'none' || v === 'disabled') return undefined;
+  if (v === 'off' || v === 'none' || v === 'disabled') return undefined;
   return v;
 }
 

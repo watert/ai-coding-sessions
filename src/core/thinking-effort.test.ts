@@ -9,7 +9,7 @@ import {
 describe('thinking effort 归一与聚合', () => {
   it('归一化与占位值过滤', () => {
     expect(normalizeThinkingEffort(' High ')).toBe('high');
-    expect(normalizeThinkingEffort('default')).toBeUndefined();
+    expect(normalizeThinkingEffort('default')).toBe('default');
     expect(normalizeThinkingEffort('off')).toBeUndefined();
     expect(normalizeThinkingEffort(123)).toBeUndefined();
   });
@@ -28,6 +28,6 @@ describe('thinking effort 归一与聚合', () => {
   it('无 effort 时返回空', () => {
     expect(collectThinkingEfforts([{ info: {} }, null])).toEqual({ all: [] });
     expect(splitThinkingEfforts('')).toEqual([]);
-    expect(splitThinkingEfforts('high, default, max')).toEqual(['high', 'max']);
+    expect(splitThinkingEfforts('high, default, max')).toEqual(['high', 'default', 'max']);
   });
 });

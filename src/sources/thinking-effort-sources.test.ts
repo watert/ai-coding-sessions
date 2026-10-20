@@ -31,7 +31,7 @@ describe('各 source thinking effort 提取', () => {
       time_updated: 2000,
       data: JSON.stringify({ model: { id: 'm', variant: 'default' }, content: [] }),
     });
-    expect(fallback?.info.thinkingEffort).toBeUndefined();
+    expect(fallback?.info.thinkingEffort).toBe('default');
   });
 
   it('pi: thinking_level_change 回放到后续 assistant', () => {
