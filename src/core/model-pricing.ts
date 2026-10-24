@@ -31,7 +31,16 @@ export const DEFAULT_AI_MODEL_PRICING_ID = 'kimi-k2.6';
 export const AI_MODEL_PRICING_TABLE: ModelPricing[] = [
   {
     id: "k3", name: "Kimi K3", totalContext: "1M", maxOutput: "128K",
-    priceCurrency: 'CNY', inputPrice: 20, outputPrice: 100, cacheReadPrice: 2,
+    priceCurrency: 'CNY', inputPrice: 20, outputPrice: 100, cacheReadPrice: 2, cacheWritePrice: 20,
+  },
+  // K3.1 Pro 官方人民币价(platform.kimi.com): 13/68, cache 读 1.3, cache 写(5min) 13; highspeed 翻倍
+  {
+    id: "k3.1-pro", name: "Kimi K3.1 Pro", totalContext: "1M", maxOutput: "1M",
+    priceCurrency: 'CNY', inputPrice: 13, outputPrice: 68, cacheReadPrice: 1.3, cacheWritePrice: 13,
+  },
+  {
+    id: "k3.1-pro-highspeed", name: "Kimi K3.1 Pro Highspeed", totalContext: "1M", maxOutput: "1M",
+    priceCurrency: 'CNY', inputPrice: 26, outputPrice: 136, cacheReadPrice: 1.3, cacheWritePrice: 26,
   },
   {
     id: "kimi-k2.6", name: "Kimi K2.6", totalContext: "262K", maxOutput: "32K",
