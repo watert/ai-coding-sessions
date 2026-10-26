@@ -44,7 +44,7 @@ const SKILL_PATH_RE = /(?:^|\/)skills\/([A-Za-z0-9_.-]+)\//;
 function extractFilePath(input: any): string | null {
   if (input == null) return null;
   if (typeof input === 'string') return input;
-  const v = input.file_path ?? input.filePath ?? input.path ?? input.file ?? input.filename;
+  const v = input.file_path ?? input.filePath ?? input.path ?? input.file ?? input.filename ?? input.target_file;
   return typeof v === 'string' ? v : null;
 }
 

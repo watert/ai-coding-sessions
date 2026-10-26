@@ -133,6 +133,46 @@ bun packages/ai-coding-sessions/src/store/cli.ts texts --days=30 --max-chars=200
 - `--build` 回报 `{built, skipped, empty, total_parts, chars, coverage}`：`empty` = detail 拿到了但确无 text part（仍写 `built_at`，避免每轮重拉）；detail 拉取失败则计入 `skipped` 且不写。`--full` / `--force-rebuild` 绕过 `built_at` 短路
 - 与 `skill-reads` / `tool-calls` 同构：live → 物化（增量）→ cache-first 导出，`--build --out=` 合写不落盘（分两步）
 
+## 配方：agent-tip-card 历史审计
+
+想回答「某段时间 agent 到底吐了几张 tip card」时，**卡片输出（texts）与 skill 加载（skill-reads）是两条独立证据，不能互相替代**：
+
+- `skill-reads`：`kind=skill-tool` 是显式 Skill tool 调用；`kind=skill-file` 只是**文件加载候选**（agent 直接 read 了 `skills/<name>/SKILL.md`，pi 走的就是这条）。后者**不能一概当成「没触发」**，它同样说明 skill 内容进了上下文；但也**不等于显式调用**（可能是顺手读文件）。
+- `texts`：只有 assistant 正文里真出现卡片才算输出，判定用 `(?m)^> AGENT-TIP: `（行首锚定，避免正文里顺手提到这个词造成假命中）。
+
+```bash
+cd packages/ai-coding-sessions
+# ① 物化（build 与导出分两步；窗口前后必须一致）
+bun src/store/cli.ts skill-reads --build --days=90
+bun src/store/cli.ts texts --build --days=90
+# ② 导出（texts 用 per=part + 不截断，保留完整卡片与归因）
+bun src/store/cli.ts skill-reads --days=90 --skill=agent-tip-card --limit=200000 --out=/tmp/skill-reads.jsonl
+bun src/store/cli.ts texts --days=90 --per=part --max-chars=0 --limit=200000 --out=/tmp/texts.jsonl
+```
+
+```bash
+# ③ 判卡片输出（per=part 一行一 part，直接对 text 字段跑多行正则）
+python3 - <<'PY'
+import json, re
+CARD = re.compile(r'(?m)^> AGENT-TIP: ')
+COMPACT = re.compile(r'^(?:This session is being continued|\[Context Compacted\])')
+total = 0
+sessions = set()
+for line in open('/tmp/texts.jsonl', encoding='utf-8'):
+    r = json.loads(line)
+    if COMPACT.match(r['text'].lstrip()): continue   # compact 续写摘要是模型自己的总结, 不是卡片
+    count = len(CARD.findall(r['text']))             # 一个 text part 也可能含多张卡
+    if count:
+        total += count
+        sessions.add(r['session_id'])
+print(total, len(sessions))
+PY
+```
+
+- **输出不反推触发**：卡片只证明 assistant 输出了该标记，也可能来自格式仿写或用户手写 prompt；skill-tool / skill-file 与卡片标记分别报告，不用一方推算另一方。统计 `skill-file` 时只看 `/SKILL.md` 主文件并按 `source + session_id + turn` 去重，references 重读不算多次加载。
+- **识别器更新后必须 `--build --full`**：`skill_reads` / `session_texts` 都按 `built_at` 做增量短路，改 extractor（如给 grok 补 `target_file`）后老行不会自动重算，窗口内需 `skill-reads --build --days=N --full`（`texts` 同理）。
+- **覆盖盲区**（结论要带上这些限定）：导出只从**缓存窗口内** session 取行（`--days/--source` 与 build 不一致即漏）；`--limit` 默认 5000 行**静默截断**（`--format=json` 看 `truncated`）；detail 拉取失败计 `skipped` 且不写行；grok 上游已剥离 compact 续写摘要、其它 source 未剥离的需按上面 `COMPACT` 自行排除；`texts` 只取 assistant 可见 text part，卡片若走 tool 输出/备注形态则不在此口径内。
+
 ## 数据模型要点
 
 - 列表：`id`, `title`, `source`, `parent_id`, `spawn_group_id`, `total_*`, `avg_tps`, `avg_latency_ms`, `session_status`, `thinking_effort`, `usage_by_model`, `usage_by_day`, `editDiffs`, `usage_source`, `usage_is_incomplete`, `cost_is_partial`, `insert_count`, `queued_count`, `interrupt_count` …

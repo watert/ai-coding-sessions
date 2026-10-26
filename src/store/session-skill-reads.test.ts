@@ -95,6 +95,33 @@ describe('session-skill-reads', () => {
     expect(extractSkillReads([msg({ role: 'user' }, [{ type: 'text', text: 'hi' }])])).toEqual([]);
   });
 
+  // grok read_file 的路径字段是 target_file（rawInput 为 Python dict 字面量，解析后即该键），
+  // 不补这个键则 grok 侧 skill 文件读取全部漏识别。
+  test('extractSkillReads: grok read_file 的 target_file 命中 skills/ 路径', () => {
+    const grokDetail = detailOf([
+      msg({ role: 'user', id: 'g-u1' }, [{ type: 'text', text: '读一下 skill' }]),
+      msg(
+        { role: 'assistant', id: 'g-a1' },
+        [
+          { type: 'tool', tool: 'read_file', state: { status: 'completed', input: { target_file: '/repo/.agents/skills/agent-tip-card/SKILL.md' } } },
+          // target_file 未命中 skills/ 路径 → 忽略
+          { type: 'tool', tool: 'read_file', state: { status: 'completed', input: { target_file: '/repo/src/index.ts' } } },
+        ],
+      ),
+    ]);
+
+    const rows = extractSkillReads(grokDetail.messages);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      kind: 'skill-file',
+      skill: 'agent-tip-card',
+      tool: 'read_file',
+      status: 'completed',
+      file: '/repo/.agents/skills/agent-tip-card/SKILL.md',
+      turn: 0,
+    });
+  });
+
   test('物化表 roundtrip: replace → getSkillReads JSON 还原 + built_at 增量判断', () => {
     const rows = extractSkillReads(fixtureDetail.messages);
     expect(replaceSkillReads('zcode', 's-skill', rows, 1_700_000_100_000)).toBe(5);
