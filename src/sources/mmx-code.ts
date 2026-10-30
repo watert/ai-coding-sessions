@@ -243,7 +243,11 @@ export async function loadMmxSessionMetaMap(): Promise<Map<string, MmxSessionMet
 /** 拼接 message 内所有 text part */
 export function mmxTextOf(message: MmxMessage | undefined): string {
   if (!message) return '';
-  return (message.content || [])
+  // 少数 mmx envelope 把 content 落成纯字符串（而非 text part 数组），直接 .map 会炸
+  const content: any = message.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
     .map((c) => (c && c.type === 'text' && typeof c.text === 'string' ? c.text : ''))
     .filter(Boolean)
     .join('\n');
