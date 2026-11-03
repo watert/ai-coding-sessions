@@ -56,7 +56,7 @@ import {
 await initAiCodingStats();
 
 const { sessions, total, bySource } = await listSessions({
-  source: 'all',           // 或 claude|opencode|kimi|grok|codex|zcode|workbuddy|cursor|pi|dsh|mmx|qoder
+  source: 'all',           // 或 claude|opencode|kimi|grok|codex|zcode|workbuddy|cursor|pi|dsh|mmx|qoder|doubao
   startDate: '2026-07-01', // 可选 YYYY-MM-DD
   endDate: '2026-07-31',
 });
@@ -263,6 +263,7 @@ bun src/store/cli.ts perf --days=30 --limit=8 --source=grok   # 定向检查
 | `dsh` | `~/.dsh/sessions/` JSONL / `.jsonl.zstd` | 真实 usage；stream TTFT；子会话 `parentSession`；Bun 解拼接 zstd 帧 |
 | `mmx` | `~/.minimax/v2/sessions/<Y>/<M>/<D>/<dir>/` `manifest.json` + `messages.jsonl` | 真实 usage；title 按 `canonicalTextRange` 剪掉注入提示词；cwd（project）取 `~/.minimax/v2/sqlite/runtime-state.sqlite` 的 `project_workspace_dir`/`workspace_dir`，无库时回退 `agent-context` 的 `YOUR WORKSPACE DIRECTORY` |
 | `qoder` | `~/.qoder/projects/<cwd-slug>/<sid>.jsonl` + `.../<sid>/subagents/agent-*.jsonl` | 类 claude JSONL（复用 `parseClaudeJsonl` / `reconstructClaudeMainChain`）；**usage token 恒为 0，不做估算** —— 真实计费在 `usage.credits` → `total_credits` + `meta.qoder.creditsByModel`；`subagents/` 展开虚拟子会话（`parent_id` / `spawn_group_id`）；`state.json` / `.auth` 不读 |
+| `doubao` | `~/Library/Application Support/Doubao/Default/.doubao/agent_mode/workspace/.sessions/<convId>/` | 豆包桌面版 coding agent：`agents/*/system/assignment.md`（turn 时间戳）+ `trajectory.jsonl`（OpenAI 格式消息）+ `coding/snapshot/**`（execution 文件变更）；**无 usage/模型上报，token 恒 0 且 `cost_is_partial=true`**；消息时间按 turn 时间戳在同一轮内均分（推断值） |
 
 某 source 目录不存在会告警并跳过（其它源仍可用）。
 

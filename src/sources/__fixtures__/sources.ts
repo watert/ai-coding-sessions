@@ -1108,4 +1108,34 @@ export function createQoderBranchFixture(dir?: string) {
   return { root, projectDir, jsonlPath, sessionId, cwd: QODER_CWD };
 }
 
+// ---------- Doubao (Desktop coding agent) ----------
+export function createDoubaoFixture(dir?: string) {
+  const root = dir || mkFixtureDir('acs-doubao-');
+  const sessionId = 'doubao-conv-fixture-001';
+  const sys = path.join(root, sessionId, 'agents', 'm_fixture', 'system');
+  const ts = (ms: number) => new Date(ms).toISOString();
+  const t0 = T0;
+  const t1 = T0 + 60_000;
+
+  fs.mkdirSync(sys, { recursive: true });
+  fs.writeFileSync(path.join(root, sessionId, 'board.md'), '# board', 'utf-8');
+  fs.writeFileSync(
+    path.join(sys, 'assignment.md'),
+    ['# Assignment', '- Agent ID: m_fixture', '- Role: main', '',
+      `## [${ts(t0)}] 需求`, '帮我看看图片搜索', '', `## [${ts(t1)}] 需求`, '继续'].join('\n'),
+    'utf-8',
+  );
+  writeJsonl(path.join(sys, 'trajectory.jsonl'), [
+    { role: 'user', content: '帮我看看图片搜索' },
+    { role: 'assistant', content: '我先查目录', tool_calls: [
+      { id: 'call_1', type: 'function', function: { name: 'Bash', arguments: { command: 'ls ~/docs' } } },
+    ] },
+    { role: 'tool', content: "Command 'ls ~/docs' exited with code 0. stdout: novels", tool_call_id: 'call_1' },
+    { role: 'assistant', content: '目录里有 novels' },
+    { role: 'user', content: '继续' },
+    { role: 'assistant', content: '好的' },
+  ]);
+  return { root, sessionId, sys, t0, t1 };
+}
+
 export { createOpencodeFixtureDb } from './opencode';

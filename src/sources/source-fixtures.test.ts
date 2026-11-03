@@ -2,6 +2,7 @@
  * 各 source list + convert 主路径（hermetic fixture，无真实 CLI 数据）
  */
 import { describe, expect, test, afterEach } from 'bun:test';
+import path from 'node:path';
 import {
   createClaudeFixture,
   createCodexFixture,
@@ -15,6 +16,7 @@ import {
   createMmxFixture,
   createQoderFixture,
   createQoderBranchFixture,
+  createDoubaoFixture,
 } from './__fixtures__/sources';
 import { listClaudeCodeSessions } from './claude-code';
 import { convertClaudeSession } from './claude-source';
@@ -38,6 +40,8 @@ import { listMmxCodeSessions } from './mmx-code';
 import { convertMmxSession, getMmxSessionDetail } from './mmx-source';
 import { listQoderCodeSessions, listQoderSubagents } from './qoder-code';
 import { convertQoderSession, convertQoderSubagentSession, getQoderSessionDetail } from './qoder-source';
+import { listDoubaoSessionRefs } from './doubao-code';
+import { convertDoubaoSession, getDoubaoSessionDetail } from './doubao-source';
 
 function withEnv(patch: Record<string, string | undefined>, fn: () => Promise<void> | void) {
   const prev: Record<string, string | undefined> = {};
@@ -354,6 +358,30 @@ describe('source fixtures list+convert', () => {
       expect(info.total_credits).toBeCloseTo(1, 6);
       expect(info.total_input).toBe(30000 + 40000 + 50000);
       expect(info.max_context_tokens).toBe(50000);
+    });
+  });
+
+  test('doubao', async () => {
+    const fx = createDoubaoFixture();
+    await withEnv({ DOUBAO_SESSIONS_DIR: fx.root, DOUBAO_SNAPSHOT_DIR: path.join(fx.root, 'snap') }, async () => {
+      const refs = listDoubaoSessionRefs();
+      expect(refs.map((r) => r.sessionId)).toEqual([fx.sessionId]);
+      const info = await convertDoubaoSession(refs[0]);
+      expect(info.id).toBe(fx.sessionId);
+      expect(info.source).toBe('doubao');
+      expect(info.title).toBe('帮我看看图片搜索');
+      expect(info.total_user_messages).toBe(2);
+      expect(info.total_tool_calls).toBe(1);
+      expect(info.total_tool_calls_success).toBe(1);
+      // 豆包不上报 usage: token 恒 0 且成本标 partial
+      expect(info.total_tokens).toBe(0);
+      expect(info.cost_is_partial).toBe(true);
+      const detail = await getDoubaoSessionDetail(fx.sessionId);
+      expect(detail?.messages.map((m) => m.info.role)).toEqual(['user', 'assistant', 'assistant', 'user', 'assistant']);
+      const tools = detail!.messages.flatMap((m) => m.parts || []).filter((p: any) => p.type === 'tool');
+      expect(tools).toHaveLength(1);
+      expect((tools[0] as any).state.status).toBe('completed');
+      expect(detail?.messages[0].info.time.created).toBe(fx.t0);
     });
   });
 });

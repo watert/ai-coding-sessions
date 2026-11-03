@@ -57,6 +57,13 @@ import {
   listQoderSubagents,
   getQoderSessionItemsByIds,
 } from './qoder-code';
+import {
+  convertDoubaoSession,
+  convertDoubaoSubagentSession,
+  getDoubaoSessionDetail,
+  listDoubaoSessionsForListing,
+  getDoubaoSessionRefsByIds,
+} from './doubao-source';
 import type { SourceId } from '../store/schema';
 import type {
   UnifiedSessionInfo,
@@ -151,6 +158,7 @@ export async function listSessions(
   let dshCount = 0;
   let mmxCount = 0;
   let qoderCount = 0;
+  let doubaoCount = 0;
 
   const dateRange = { startDate, endDate };
   /** 预筛：last_active >= start（放宽，精确重叠在 convert 后） */
@@ -378,6 +386,18 @@ export async function listSessions(
     }));
   }
 
+  if (source === 'doubao' || source === 'all') {
+    tasks.push((async () => {
+      const doubaoList = await listDoubaoSessionsForListing();
+      const filtered = doubaoList.filter(s => prefilterByLastActive(s.time_updated));
+      const converted = filtered.filter(filterByModels).filter(filterBySessionOverlap);
+      sessions.push(...converted);
+      doubaoCount = converted.length;
+    })().catch(e => {
+      console.warn('[ai-coding-stats] Doubao sessions 获取失败:', e);
+    }));
+  }
+
   if (source === 'qoder' || source === 'all') {
     tasks.push((async () => {
       const qoderSessions = await listQoderCodeSessions();
@@ -427,6 +447,7 @@ export async function listSessions(
       dsh: dshCount,
       mmx: mmxCount,
       qoder: qoderCount,
+      doubao: doubaoCount,
     },
     lastUpdatedAt: new Date(),
   };
@@ -558,6 +579,20 @@ export async function convertSessionsByIds(
       );
       return expanded.flat();
     }
+    case 'doubao': {
+      const expanded = await withConcurrencyLimit(
+        getDoubaoSessionRefsByIds(ids),
+        async (ref) => {
+          const items = [await convertDoubaoSession(ref)];
+          for (const agent of ref.agents.filter((a) => a.role === 'sub')) {
+            items.push(await convertDoubaoSubagentSession(ref, agent));
+          }
+          return items;
+        },
+        3,
+      );
+      return expanded.flat();
+    }
     case 'opencode':
       return getOpencodeSessionList(undefined, undefined, true, undefined, ids).list.map(mapOpencodeListItem);
     case 'grok':
@@ -621,6 +656,8 @@ export async function getSessionDetail(
     return getMmxSessionDetail(sessionId);
   } else if (source === 'qoder') {
     return getQoderSessionDetail(sessionId);
+  } else if (source === 'doubao') {
+    return getDoubaoSessionDetail(sessionId);
   } else {
     // OpenCode 直接透传
     const detail = getOpencodeSessionDetail(sessionId);

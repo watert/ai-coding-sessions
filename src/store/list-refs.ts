@@ -28,6 +28,7 @@ import { listPiSessionRefs } from '../sources/pi-code';
 import { listDshSessionRefs } from '../sources/dsh-code';
 import { listMmxSessionRefs } from '../sources/mmx-code';
 import { listQoderSessionRefs } from '../sources/qoder-code';
+import { listDoubaoSessionRefs } from '../sources/doubao-code';
 import { initOpencodeDb, getOpencodeSchemaVersion } from '../sources/opencode';
 import type { SourceId } from './schema';
 import { ALL_SOURCES } from './schema';
@@ -62,6 +63,7 @@ const SEMANTICS: Partial<Record<SourceId, string>> = {
   dsh: 'session.vN.jsonl(.zstd) mtime:size (highest generation per session dir)',
   mmx: 'messages.jsonl mtime:size:cwd (v2/sessions/<Y>/<M>/<D>/<dir>/manifest.json + runtime-state.sqlite)',
   qoder: 'projects/<cwd-slug>/<sid>.jsonl mtime:size + <sid>/subagents/ fingerprint (Agent children)',
+  doubao: 'agents/*/system/{assignment.md,trajectory.jsonl} mtime:size (Doubao desktop agent_mode)',
 };
 
 export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]> {
@@ -216,6 +218,17 @@ async function listRefsForSource(source: SourceId): Promise<SessionRef[]> {
         session_id: s.sessionId,
         dirty_mark: s.dirtyMark,
         time_updated: s.updatedAt || 0,
+        dirty_semantics: sem,
+      }));
+    }
+    case 'doubao': {
+      const list = listDoubaoSessionRefs();
+      return list.map((s) => ({
+        source,
+        session_id: s.sessionId,
+        dirty_mark: s.dirtyMark,
+        time_updated: s.updatedAt || 0,
+        title: s.turns.find((t) => t.text.trim())?.text.slice(0, 80),
         dirty_semantics: sem,
       }));
     }

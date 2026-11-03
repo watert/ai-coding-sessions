@@ -56,7 +56,7 @@ import {
 await initAiCodingStats();
 
 const { sessions, total, bySource } = await listSessions({
-  source: 'all',           // or claude|opencode|kimi|grok|codex|zcode|workbuddy|cursor|pi|dsh|mmx|qoder
+  source: 'all',           // or claude|opencode|kimi|grok|codex|zcode|workbuddy|cursor|pi|dsh|mmx|qoder|doubao
   startDate: '2026-07-01', // optional YYYY-MM-DD
   endDate: '2026-07-31',
 });
@@ -261,6 +261,7 @@ Typical baseline on a real machine (Sep 2026, ~850 cached sessions): total run <
 | `dsh` | `~/.dsh/sessions/` JSONL / `.jsonl.zstd` | Real usage; stream TTFT; subagent `parentSession`; Bun decompresses concatenated zstd frames |
 | `mmx` | `~/.minimax/v2/sessions/<Y>/<M>/<D>/<dir>/` `manifest.json` + `messages.jsonl` | Real usage; title trimmed to the real input via `canonicalTextRange`; cwd (project) from `~/.minimax/v2/sqlite/runtime-state.sqlite` (`project_workspace_dir`/`workspace_dir`), falling back to `agent-context`'s `YOUR WORKSPACE DIRECTORY` |
 | `qoder` | `~/.qoder/projects/<cwd-slug>/<sid>.jsonl` + `.../<sid>/subagents/agent-*.jsonl` | Claude-like JSONL (reuses `parseClaudeJsonl` / `reconstructClaudeMainChain`); **usage tokens are always 0, never estimated** — real billing is `usage.credits` → `total_credits` + `meta.qoder.creditsByModel`; virtual subagents from `subagents/` (`parent_id` / `spawn_group_id`); `state.json` / `.auth` never read |
+| `doubao` | `~/Library/Application Support/Doubao/Default/.doubao/agent_mode/workspace/.sessions/<convId>/` | Doubao Desktop coding agent: `agents/*/system/assignment.md` (turn timestamps) + `trajectory.jsonl` (OpenAI-style messages) + `coding/snapshot/**` (execution file diffs); **no usage/model reported, tokens always 0 with `cost_is_partial=true`**; per-message times are inferred by splitting the turn window |
 
 Missing source dirs are skipped with a warning (other sources still work).
 
