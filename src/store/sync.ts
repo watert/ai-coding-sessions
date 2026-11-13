@@ -501,7 +501,8 @@ export async function ensureFresh(opts?: {
   result?: SyncResult;
 }> {
   const maxAgeMs = opts?.maxAgeMs ?? 6 * 60 * 60 * 1000;
-  const minIntervalMs = opts?.minIntervalMs ?? 30_000;
+  // 默认 90s：列表侧 TTL 60s，脏检测(listRefs 全扫 ~4s)不该每次 cache miss 都跑一次
+  const minIntervalMs = opts?.minIntervalMs ?? 90_000;
   const checkDirty = opts?.checkDirty !== false;
   const paths = await initStoreDb(opts?.sync);
   const meta = loadMeta(paths.metaPath);
