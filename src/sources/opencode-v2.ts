@@ -35,6 +35,7 @@ import {
   enrichOpencodeCompactionAssistantParts,
 } from './opencode';
 import { classifySoftToolError } from './tool-error-soft';
+import { syncDur } from '../lib/sync-logger';
 import { calculateSessionPricing } from '../pricing';
 import { normalizeThinkingEffort, punchWaitHoles, stripOpencodeUserPromptInjection, sumUserPromptActiveMs, type ActiveSpanEvent, type WaitHole } from '../core';
 import { hasSqliteDb, toReadonlyUri } from '../lib/sqlite';
@@ -862,6 +863,8 @@ export function getSessionListV2(
   compact = false,
   models?: string[],
   sessionIds?: string[],
+  /** sync 路径只取 list，跳过 session_message 全表 ORDER BY 的 2s 开销（CLI 仍要 lastUpdatedAt） */
+  skipLastUpdated = false,
 ): { list: SessionListItem[]; total: number; lastUpdatedAt: Date } {
   const db = getOpencodeDb();
   const whereClause = buildOpencodeWhereClause(startDate, endDate, sessionIds);
@@ -872,6 +875,7 @@ export function getSessionListV2(
     "mm.type = 'assistant'",
   );
 
+  const tRows = Date.now();
   const rows = db.prepare(`
     SELECT
       s.id AS session_id,
@@ -890,13 +894,23 @@ export function getSessionListV2(
     ${modelFilter}
     ORDER BY s.time_updated DESC
   `).all(...(models || [])) as any[];
+  syncDur('opencode/v2 rows', Date.now() - tRows, { n: rows.length, ids: sessionIds?.length ?? 0 });
 
+  const tBundle = Date.now();
   const bundles = loadV2Bundles(rows.map((r) => r.session_id));
+  syncDur('opencode/v2 bundles', Date.now() - tBundle, { n: bundles.size });
+  const tTotals = Date.now();
   const totalsBySession = loadV2SessionTotals(rows.map((r) => r.session_id));
-  const lastUpdatedAt = readV2LastUpdatedAt(db);
+  syncDur('opencode/v2 totals', Date.now() - tTotals, { n: totalsBySession.size });
+  const tLast = Date.now();
+  const lastUpdatedAt = skipLastUpdated ? new Date(0) : readV2LastUpdatedAt(db);
+  if (!skipLastUpdated) syncDur('opencode/v2 lastUpdated', Date.now() - tLast);
   const parentIds = Array.from(new Set(rows.map((r) => r.parent_id).filter(Boolean) as string[]));
+  const tSpawn = Date.now();
   const spawnGroupByChild = getV2ChildSessionSpawnGroups(parentIds, bundles);
+  syncDur('opencode/v2 spawnGroups', Date.now() - tSpawn, { parents: parentIds.length });
 
+  const tAgg = Date.now();
   const list = rows.map((row) => {
     const b = bundles.get(row.session_id)!;
     const agg = aggregateV2Bundle(b, row.time_compacting, totalsBySession.get(row.session_id));
@@ -973,6 +987,7 @@ export function getSessionListV2(
       ...(spawnGroupId ? { spawn_group_id: spawnGroupId } : {}),
     } as SessionListItem;
   });
+  syncDur('opencode/v2 aggregate', Date.now() - tAgg, { n: rows.length, compact });
 
   return { list, total: list.length, lastUpdatedAt };
 }

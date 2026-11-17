@@ -1107,10 +1107,12 @@ export function getSessionList(
   models?: string[],
   /** 限定 session id（sync 增量 convert 用）；给定时跳过其余 session 的 CTE 扫描 */
   sessionIds?: string[],
+  /** sync 路径只取 list：v2 跳过 session_message 全表排序（CLI 走默认 false 保留 lastUpdatedAt） */
+  skipLastUpdated = false,
 ): { list: SessionListItem[]; total: number; lastUpdatedAt: Date } {
   // v2 存储（session_v2 / session_message）走独立模块，输出形状与 v1 一致
   if (getOpencodeSchemaVersion() === 'v2') {
-    return getSessionListV2(startDate, endDate, compact, models, sessionIds);
+    return getSessionListV2(startDate, endDate, compact, models, sessionIds, skipLastUpdated);
   }
   const database = getOpencodeDb();
   // 区间重叠: last_active >= start AND first_active <= end（用 session.time_created 近似 first）

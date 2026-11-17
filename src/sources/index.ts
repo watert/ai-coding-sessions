@@ -4,7 +4,6 @@
  * 架构说明: docs/ai-coding-architecture.md
  */
 
-import dayjs from 'dayjs';
 import { listClaudeCodeSessions } from './claude-code';
 import {
   listKimiCodeSessions,
@@ -22,7 +21,7 @@ import {
 } from './workbuddy-code';
 import { listCursorSessions, closeCursorDb, initCursorDb } from './cursor-code';
 import { convertPiSession, getPiSessionDetail, listPiSessionsForListing } from './pi-source';
-import { listPiSessionRefs } from './pi-code';
+import { listPiCodeSessions, listPiSessionRefs } from './pi-code';
 import {
   initOpencodeDb,
   closeOpencodeDb,
@@ -35,6 +34,7 @@ import {
 } from './opencode';
 import { ensureModelsDevData, calculateSessionPricingFromUnifiedMessages } from '../pricing';
 import { withConcurrencyLimit, thinkingEffortFields } from './utils';
+import { syncDur } from '../lib/sync-logger';
 import { filterActivityOverlap, filterTimestampInRange, getSessionActivityBounds } from '../lib/date-utils';
 import { convertClaudeSession, getClaudeSessionDetail } from './claude-source';
 import { convertKimiSession, convertKimiSubagentSession, getKimiSessionDetail } from './kimi-source';
@@ -215,7 +215,7 @@ export async function listSessions(
 
   if (source === 'opencode' || source === 'all') {
     tasks.push((async () => {
-      const { list: opencodeSessions } = getOpencodeSessionList(startDate, endDate, true);
+      const { list: opencodeSessions } = getOpencodeSessionList(startDate, endDate, true, undefined, undefined, true);
       const filteredOpencode = opencodeSessions
         .filter(s => filterByProject(projectId)(s as any))
         .filter(filterByModels)
@@ -545,8 +545,18 @@ export async function convertSessionsByIds(
       return withConcurrencyLimit(pick(await listZcodeSessions()), convertZcodeSession, 3);
     case 'cursor':
       return withConcurrencyLimit(pick(await listCursorSessions()), convertCursorSession, 3);
-    case 'pi':
-      return withConcurrencyLimit(pick(await listPiSessionRefs()), convertPiSession, 3);
+    case 'pi': {
+      // 增量 convert 只要 dirty id 的文件路径；listPiCodeSessions 不 peek 正文
+      // （listPiSessionRefs 会给全部 1481 个文件各读 64KB，只为找 1 个脏 id —— 白给 600ms）
+      const tList = Date.now();
+      const allRefs = await listPiCodeSessions();
+      syncDur('convert pi/list', Date.now() - tList, { all: allRefs.length, dirty: ids.length });
+      const picked = pick(allRefs);
+      const tConv = Date.now();
+      const out = await withConcurrencyLimit(picked, convertPiSession, 3);
+      syncDur('convert pi/convert', Date.now() - tConv, { picked: picked.length });
+      return out;
+    }
     case 'dsh':
       return withConcurrencyLimit(await getDshSessionItemsByIds(ids), convertDshSession, 3);
     case 'mmx':
@@ -593,8 +603,13 @@ export async function convertSessionsByIds(
       );
       return expanded.flat();
     }
-    case 'opencode':
-      return getOpencodeSessionList(undefined, undefined, true, undefined, ids).list.map(mapOpencodeListItem);
+    case 'opencode': {
+      const tList = Date.now();
+      // 第 6 参 skipLastUpdated：sync 只取 .list，跳过 v2 全表 ORDER BY 的 2s 查询
+      const list = getOpencodeSessionList(undefined, undefined, true, undefined, ids, true);
+      syncDur('convert opencode/query', Date.now() - tList, { dirty: ids.length, n: list.list.length });
+      return list.list.map(mapOpencodeListItem);
+    }
     case 'grok':
       return withConcurrencyLimit(await getGrokSessionItemsByIds(ids), convertGrokSession, 3);
     case 'kimi': {

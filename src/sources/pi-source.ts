@@ -37,6 +37,7 @@ import {
   type PiEvent,
 } from './pi-code';
 import { checkSessionStatus } from './opencode';
+import { syncDur } from '../lib/sync-logger';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage, UserQueueOrigin } from './types';
 import { normalizeThinkingEffort, type BashSignals } from '../core';
@@ -666,11 +667,18 @@ async function getPiSessionStats(
     if (preloadedMessages) {
       messages = preloadedMessages;
     } else {
+      const tRead = Date.now();
       const events = preloadedEvents || readPiEventsForConvert(session);
+      syncDur('pi/inner readEvents', Date.now() - tRead, {
+        preloaded: !!preloadedEvents,
+        id: session.sessionId.slice(0, 8),
+      });
+      const tConv = Date.now();
       const r = convertPiEventsToMessages(session.sessionId, events, {
         fallbackCwd: session.cwd,
         substituteSeed: makeDelegateSeedSubstituter(session),
       });
+      syncDur('pi/inner toMessages', Date.now() - tConv, { events: events.length });
       messages = r.messages;
       // reported-cost 标记注入（list 路径已在 listPiSessionsForListing 注入；events 路径此处补齐）
       for (const ev of events) {

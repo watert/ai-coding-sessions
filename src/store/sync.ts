@@ -22,6 +22,8 @@ import { ALL_SOURCES, isSourceId } from './schema';
 import { initStoreDb, closeStoreDb } from './db';
 import { loadMeta, saveMeta, type StoreMeta, type SourceSyncMeta } from './meta';
 import { listRefs } from './list-refs';
+import { syncDur as freshDur } from '../lib/sync-logger';
+export { setSyncLogger } from '../lib/sync-logger';
 import {
   upsertSession,
   markOrphans,
@@ -44,28 +46,6 @@ const INCREMENTAL_DIRTY_MAX = 120;
  * 纯 mtime 脏检会漏掉这类「按时间自愈」的状态。
  */
 const STALE_IN_PROGRESS_RECONVERT_MS = 5 * 60_000;
-
-/**
- * 可选耗时日志：默认关闭，宿主显式注入后才输出（开源包不污染调用方日志）。
- * 用于给 ensureFresh 内部逐段/逐源计时，定位 listRefs 与 sync 的真实开销。
- */
-type SyncLogger = (line: string) => void;
-let syncLogger: SyncLogger | null = null;
-
-/** 注入同步耗时日志；传 null 关闭。典型用法：setSyncLogger((line) => console.log(line)) */
-export function setSyncLogger(fn: SyncLogger | null): void {
-  syncLogger = fn;
-}
-
-function freshDur(
-  label: string,
-  ms: number,
-  extra?: Record<string, string | number | boolean>,
-): void {
-  if (!syncLogger) return;
-  const parts = Object.entries(extra || {}).map(([k, v]) => `${k}=${v}`);
-  syncLogger(`[fresh] ${label} ${Math.round(ms * 10) / 10}ms${parts.length ? ` ${parts.join(' ')}` : ''}`);
-}
 
 export interface SyncOptions {
   /** 回溯天数，默认 7；与 startDate 二选一，startDate 优先 */
