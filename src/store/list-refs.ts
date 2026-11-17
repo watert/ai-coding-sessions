@@ -24,7 +24,7 @@ import {
 import fs from 'fs';
 import path from 'path';
 import { listCursorSessions, initCursorDb } from '../sources/cursor-code';
-import { listPiSessionRefs } from '../sources/pi-code';
+import { listPiCodeSessions, listPiSessionRefs } from '../sources/pi-code';
 import { listDshSessionRefs } from '../sources/dsh-code';
 import { listMmxSessionRefs } from '../sources/mmx-code';
 import { listQoderSessionRefs } from '../sources/qoder-code';
@@ -48,6 +48,8 @@ export interface ListRefsOptions {
   source?: SourceId | 'all';
   /** 只返回 time_updated >= since（ms）；缺省不过滤 */
   since?: number;
+  /** 脏检测热路径：跳过 refs 阶段的正文预览（pi 省 64KB×N 同步读）；标题等字段可能缺省 */
+  light?: boolean;
 }
 
 const SEMANTICS: Partial<Record<SourceId, string>> = {
@@ -69,6 +71,7 @@ const SEMANTICS: Partial<Record<SourceId, string>> = {
 export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]> {
   const source = options?.source || 'all';
   const since = options?.since;
+  const light = !!options?.light;
   const sources: SourceId[] =
     source === 'all' ? [...ALL_SOURCES] : [source];
 
@@ -76,7 +79,7 @@ export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]>
   const batches = await Promise.all(
     sources.map(async (s) => {
       try {
-        return await listRefsForSource(s);
+        return await listRefsForSource(s, light);
       } catch (e) {
         console.warn(`[listRefs] ${s} failed:`, e);
         return [] as SessionRef[];
@@ -94,7 +97,7 @@ export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]>
   return out;
 }
 
-async function listRefsForSource(source: SourceId): Promise<SessionRef[]> {
+async function listRefsForSource(source: SourceId, light = false): Promise<SessionRef[]> {
   const sem = SEMANTICS[source];
   switch (source) {
     case 'claude': {
@@ -179,13 +182,14 @@ async function listRefsForSource(source: SourceId): Promise<SessionRef[]> {
       }));
     }
     case 'pi': {
-      const list = await listPiSessionRefs();
+      // light：脏检测只要 dirty_mark，走不 peek 正文的 listPiCodeSessions
+      const list = light ? await listPiCodeSessions() : await listPiSessionRefs();
       return list.map((s) => ({
         source,
         session_id: s.sessionId,
         dirty_mark: s.dirtyMark,
         time_updated: s.updatedAt || 0,
-        title: s.firstUserText,
+        title: light ? s.titleHint : s.firstUserText,
         dirty_semantics: sem,
       }));
     }

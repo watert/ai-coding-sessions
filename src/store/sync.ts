@@ -225,7 +225,7 @@ async function syncOneSource(
 
   try {
     const since = opts.startDate ? dayjs(opts.startDate).startOf('day').valueOf() : undefined;
-    const refs = await listRefs({ source, since: opts.full ? undefined : since });
+    const refs = await listRefs({ source, since: opts.full ? undefined : since, light: true });
     result.refs = refs.length;
     const dirtyById = new Map(refs.map((r) => [r.session_id, r.dirty_mark]));
 
@@ -599,7 +599,7 @@ async function findDirtySources(
       const at = Date.now() - tFind;
       const tRefs = Date.now();
       try {
-        const pending = listRefs({ source, since });
+        const pending = listRefs({ source, since, light: true });
         // syncMs: listRefs 同步段（到返回 Promise）；长则源内部有同步阻塞，短则慢在等异步 I/O
         const syncMs = Date.now() - tRefs;
         const refs = await pending;

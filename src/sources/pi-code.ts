@@ -608,8 +608,9 @@ export async function listPiCodeSessions(): Promise<PiSessionItem[]> {
 }
 
 /**
- * 仅 listRefs 用的轻量扫描：mtime:size 脏标记 + first_user_text 预览
- * 不解析完整 jsonl；仅前 64KB 扫首条 user text
+ * listRefs 用的扫描：mtime:size 脏标记 + first_user_text 预览（CLI/测试契约）。
+ * 脏检测热路径不要走这里 —— peekUser 对每个文件多读 64KB（149 个 ≈ 9.5MB 同步 I/O）；
+ * 用 listPiCodeSessions() 或 listRefs({ light: true }) 跳过预览。
  */
 export async function listPiSessionRefs(): Promise<PiSessionItem[]> {
   return loadPiSessionItems({ peekUser: true });
