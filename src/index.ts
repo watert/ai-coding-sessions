@@ -96,6 +96,7 @@ export {
   syncSessions,
   reconcileSessions,
   ensureFresh,
+  setSyncLogger,
   queryCached,
   getCachedSession,
   getSessionPrompts,

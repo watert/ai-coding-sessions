@@ -45,6 +45,28 @@ const INCREMENTAL_DIRTY_MAX = 120;
  */
 const STALE_IN_PROGRESS_RECONVERT_MS = 5 * 60_000;
 
+/**
+ * 可选耗时日志：默认关闭，宿主显式注入后才输出（开源包不污染调用方日志）。
+ * 用于给 ensureFresh 内部逐段/逐源计时，定位 listRefs 与 sync 的真实开销。
+ */
+type SyncLogger = (line: string) => void;
+let syncLogger: SyncLogger | null = null;
+
+/** 注入同步耗时日志；传 null 关闭。典型用法：setSyncLogger((line) => console.log(line)) */
+export function setSyncLogger(fn: SyncLogger | null): void {
+  syncLogger = fn;
+}
+
+function freshDur(
+  label: string,
+  ms: number,
+  extra?: Record<string, string | number | boolean>,
+): void {
+  if (!syncLogger) return;
+  const parts = Object.entries(extra || {}).map(([k, v]) => `${k}=${v}`);
+  syncLogger(`[fresh] ${label} ${Math.round(ms * 10) / 10}ms${parts.length ? ` ${parts.join(' ')}` : ''}`);
+}
+
 export interface SyncOptions {
   /** 回溯天数，默认 7；与 startDate 二选一，startDate 优先 */
   days?: number;
@@ -500,6 +522,7 @@ export async function ensureFresh(opts?: {
   reason?: 'min_interval' | 'clean' | 'dirty' | 'ttl' | 'never';
   result?: SyncResult;
 }> {
+  const t0 = Date.now();
   const maxAgeMs = opts?.maxAgeMs ?? 6 * 60 * 60 * 1000;
   // 默认 90s：列表侧 TTL 60s，脏检测(listRefs 全扫 ~4s)不该每次 cache miss 都跑一次
   const minIntervalMs = opts?.minIntervalMs ?? 90_000;
@@ -509,27 +532,48 @@ export async function ensureFresh(opts?: {
   const sources = normalizeSources(opts?.sync?.source);
   const plan = planEnsureFresh({ sources, meta, now: Date.now(), maxAgeMs, minIntervalMs });
 
+  /** 统一出口打点，避免每个 return 重复计时 */
+  const done = (
+    synced: boolean,
+    reason: 'min_interval' | 'clean' | 'dirty' | 'ttl' | 'never',
+    result?: SyncResult,
+  ) => {
+    freshDur('total', Date.now() - t0, {
+      reason,
+      synced,
+      plan: plan.reason,
+      check: plan.checkSources.length,
+    });
+    return { synced, ageMs: plan.ageMs, reason, result };
+  };
+
   if (plan.reason === 'never' || plan.reason === 'ttl_all') {
     const result = await syncSessions({ days: 7, ...(opts?.sync || {}) });
-    return { synced: true, ageMs: plan.ageMs, reason: plan.reason === 'never' ? 'never' : 'ttl', result };
+    freshDur('sync', result.duration_ms, { source: 'all', path: plan.reason });
+    return done(true, plan.reason === 'never' ? 'never' : 'ttl', result);
   }
   if (plan.reason === 'min_interval') {
-    return { synced: false, ageMs: plan.ageMs, reason: 'min_interval' };
+    return done(false, 'min_interval');
   }
 
   let dirtySources: SourceId[] = [];
   if (checkDirty && plan.checkSources.length) {
+    const tScan = Date.now();
     dirtySources = await findDirtySources(opts?.sync, plan.checkSources);
+    freshDur('dirty-scan', Date.now() - tScan, {
+      sources: plan.checkSources.length,
+      dirty: dirtySources.length,
+    });
   }
 
   const toSync = [...new Set([...plan.staleSources, ...dirtySources])];
   if (!toSync.length) {
-    return { synced: false, ageMs: plan.ageMs, reason: 'clean' };
+    return done(false, 'clean');
   }
 
   const result = await syncDirtySources(toSync, opts?.sync);
   const reason = plan.staleSources.length ? 'ttl' : 'dirty';
-  return { synced: true, ageMs: plan.ageMs, reason, result };
+  return done(true, reason, result);
 }
 
 /**
@@ -550,16 +594,21 @@ async function findDirtySources(
   // 并行 listRefs（listRefs 单源已轻量）
   await Promise.all(
     sources.map(async (source) => {
+      const tRefs = Date.now();
       try {
         const refs = await listRefs({ source, since });
+        let isDirty = false;
         for (const r of refs) {
           const cached = getCachedDirtyMark(r.source, r.session_id);
           if (cached == null || cached !== r.dirty_mark) {
             dirty.add(source);
-            return;
+            isDirty = true;
+            break;
           }
         }
+        freshDur('refs', Date.now() - tRefs, { source, n: refs.length, dirty: isDirty });
       } catch (e) {
+        freshDur('refs', Date.now() - tRefs, { source, error: 1 });
         console.warn(`[ensureFresh] listRefs ${source} failed, mark dirty:`, e);
         dirty.add(source);
       }
@@ -574,14 +623,18 @@ async function syncDirtySources(
   sync?: SyncOptions,
 ): Promise<SyncResult> {
   if (dirtySources.length === 1) {
-    return syncSessions({ days: 7, ...(sync || {}), source: dirtySources[0] });
+    const result = await syncSessions({ days: 7, ...(sync || {}), source: dirtySources[0] });
+    freshDur('sync', result.duration_ms, { source: dirtySources[0] });
+    return result;
   }
   // 多 source：一次 all 会重扫干净源；逐源更准
   const t0 = Date.now();
   const bySource: SyncSourceResult[] = [];
   let last: SyncResult | null = null;
   for (const source of dirtySources) {
+    const tSync = Date.now();
     last = await syncSessions({ days: 7, ...(sync || {}), source });
+    freshDur('sync', Date.now() - tSync, { source });
     bySource.push(...last.bySource);
   }
   const totals = bySource.reduce(

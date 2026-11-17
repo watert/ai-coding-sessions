@@ -8,7 +8,7 @@ import path from 'node:path';
 import { initStoreDb, closeStoreDb } from './db';
 import { saveMeta, emptyMeta, type StoreMeta } from './meta';
 import { upsertSession, getCachedDirtyMark } from './upsert';
-import { ensureFresh, planEnsureFresh } from './sync';
+import { ensureFresh, planEnsureFresh, setSyncLogger } from './sync';
 import { ALL_SOURCES, type SourceId } from './schema';
 import type { UnifiedSessionInfo } from '../sources/types';
 import { grokActivityDirtyMark } from '../sources/grok-code';
@@ -177,6 +177,59 @@ describe('ensureFresh minInterval', () => {
     expect(getCachedDirtyMark('claude', 's1')).toBe('100');
     upsertSession(makeSession('s1'), { dirty_mark: '200' });
     expect(getCachedDirtyMark('claude', 's1')).toBe('200');
+  });
+});
+
+describe('ensureFresh 耗时日志（可注入，默认关）', () => {
+  const freshOpts = {
+    minIntervalMs: 30_000,
+    maxAgeMs: 6 * 3600_000,
+    checkDirty: false,
+    sync: { source: 'all' as const, dbPath, metaPath },
+  };
+
+  test('注入后输出 total 行带 reason/synced；关闭后静默', async () => {
+    const now = Date.now();
+    const ages = Object.fromEntries(ALL_SOURCES.map((s) => [s, 5_000])) as Partial<Record<SourceId, number>>;
+    saveMeta(metaWithAges(now, ages), metaPath);
+
+    const lines: string[] = [];
+    setSyncLogger((line) => lines.push(line));
+    try {
+      const r = await ensureFresh(freshOpts);
+      expect(r.reason).toBe('min_interval');
+      expect(
+        lines.some(
+          (l) =>
+            l.startsWith('[fresh] total ') &&
+            l.includes('reason=min_interval') &&
+            l.includes('synced=false'),
+        ),
+      ).toBe(true);
+    } finally {
+      setSyncLogger(null);
+    }
+
+    lines.length = 0;
+    await ensureFresh(freshOpts);
+    expect(lines).toEqual([]);
+  });
+
+  test('check 路径的 total 行带 check 源数', async () => {
+    const now = Date.now();
+    saveMeta(metaWithAges(now, { grok: 5_000, kimi: 5_000, opencode: 60_000 }), metaPath);
+    const lines: string[] = [];
+    setSyncLogger((line) => lines.push(line));
+    try {
+      const r = await ensureFresh(freshOpts);
+      expect(r.reason).toBe('clean');
+      const total = lines.find((l) => l.startsWith('[fresh] total '));
+      expect(total).toBeDefined();
+      expect(total).toContain('reason=clean');
+      expect(total).toMatch(/check=\d+/);
+    } finally {
+      setSyncLogger(null);
+    }
   });
 });
 
