@@ -590,13 +590,19 @@ async function findDirtySources(
   const startDate = sync?.full ? undefined : resolveStartDate(sync || {});
   const since = startDate ? dayjs(startDate).startOf('day').valueOf() : undefined;
   const dirty = new Set<SourceId>();
+  const tFind = Date.now();
 
   // 并行 listRefs（listRefs 单源已轻量）
   await Promise.all(
     sources.map(async (source) => {
+      // at: 本回调相对 dirty-scan 起点的开始时刻；若某源 at 突然跳大，说明它之前有同步阻塞卡住 event loop
+      const at = Date.now() - tFind;
       const tRefs = Date.now();
       try {
-        const refs = await listRefs({ source, since });
+        const pending = listRefs({ source, since });
+        // syncMs: listRefs 同步段（到返回 Promise）；长则源内部有同步阻塞，短则慢在等异步 I/O
+        const syncMs = Date.now() - tRefs;
+        const refs = await pending;
         let isDirty = false;
         for (const r of refs) {
           const cached = getCachedDirtyMark(r.source, r.session_id);
@@ -606,9 +612,15 @@ async function findDirtySources(
             break;
           }
         }
-        freshDur('refs', Date.now() - tRefs, { source, n: refs.length, dirty: isDirty });
+        freshDur('refs', Date.now() - tRefs, {
+          source,
+          n: refs.length,
+          dirty: isDirty,
+          at,
+          sync: syncMs,
+        });
       } catch (e) {
-        freshDur('refs', Date.now() - tRefs, { source, error: 1 });
+        freshDur('refs', Date.now() - tRefs, { source, at, error: 1 });
         console.warn(`[ensureFresh] listRefs ${source} failed, mark dirty:`, e);
         dirty.add(source);
       }
