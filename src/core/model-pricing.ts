@@ -141,6 +141,18 @@ export const AI_MODEL_PRICING_TABLE: ModelPricing[] = [
     priceCurrency: 'CNY', inputPrice: 3, outputPrice: 6, cacheReadPrice: 0.025,
   },
   {
+    // 腾讯混元 Hy4 flash 官方人民币价(每百万 tokens)：缓存命中 0.02 / 输入 0.5 / 输出 2
+    // 免费档（opencode*/workbuddy 的 hy4-flash-free）也按此 list 价计，渠道折扣由 token-stats payRatio 处理
+    id: "hy4-flash", name: "Hy4 Flash", totalContext: "1M", maxOutput: "64K",
+    priceCurrency: 'CNY', inputPrice: 0.5, outputPrice: 2, cacheReadPrice: 0.02,
+  },
+  {
+    // 腾讯混元 Hy4 官方人民币价：缓存命中 0.3 / 输入 6 / 输出 18
+    // models.dev 的 USD 0.834/2.501/0.042 是按 7.2 折算，现汇率 6.67 会低估 → 静态 CNY 优先
+    id: "hy4", name: "Hy4", totalContext: "1M", maxOutput: "64K",
+    priceCurrency: 'CNY', inputPrice: 6, outputPrice: 18, cacheReadPrice: 0.3,
+  },
+  {
     // mimo-v2.5 自身 CNY 价：cache:input:output = 0.02:1:2
     id: "mimo-v2.5", name: "MiMo V2.5", totalContext: "1M", maxOutput: "65.5K",
     priceCurrency: 'CNY', inputPrice: 1, outputPrice: 2, cacheReadPrice: 0.02, cacheWritePrice: 0,
