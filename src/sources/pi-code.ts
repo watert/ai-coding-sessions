@@ -303,23 +303,35 @@ function numTs(v: unknown): number {
   return 0;
 }
 
-/** 仅读首行解析 session header（轻量，list 路径） */
+/**
+ * 仅读首行解析 session header（轻量，list 路径）。
+ * 只读前 8KB：header 恒为首行且 < 300B，而 pi 单文件动辄 20~30MB，
+ * 全量 readFileSync 会让 refs 阶段串行读几 GB、卡死 event loop（实测 pi refs 2.7~3.4s）。
+ */
 function readHeader(filePath: string): PiSessionHeader | null {
+  const HEADER_BYTES = 8192;
   try {
-    const raw = fs.readFileSync(filePath, 'utf-8');
-    // 仅取首条非空行
-    for (const line of splitLines(raw)) {
-      const t = line.trim();
-      if (!t) continue;
-      let obj: any;
-      try {
-        obj = JSON.parse(t);
-      } catch {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(HEADER_BYTES);
+      const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+      const chunk = buf.subarray(0, bytes).toString('utf-8');
+      // 仅取首条非空行
+      for (const line of splitLines(chunk)) {
+        const t = line.trim();
+        if (!t) continue;
+        let obj: any;
+        try {
+          obj = JSON.parse(t);
+        } catch {
+          return null;
+        }
+        if (obj && obj.type === 'session') return obj as PiSessionHeader;
+        // 兜底：首行不是 session 也算无 header
         return null;
       }
-      if (obj && obj.type === 'session') return obj as PiSessionHeader;
-      // 兜底：首行不是 session 也算无 header
-      return null;
+    } finally {
+      fs.closeSync(fd);
     }
   } catch {
     /* ignore */
