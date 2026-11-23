@@ -88,6 +88,12 @@ export const AI_MODEL_PRICING_TABLE: ModelPricing[] = [
     id: "minimax-m3", name: "MiniMax M3", totalContext: "512K", maxOutput: "128K",
     priceCurrency: 'CNY', inputPrice: 2.1, outputPrice: 8.4, cacheReadPrice: 0.42,
   },
+  // MiniMax M3.1 Flash 官方人民币站价: 输入 1 / 输出 4 / 缓存读 0.1(每百万 Token)
+  // 与 M3 不同价, 勿再别名到 minimax-m3(2.1/8.4/0.42)
+  {
+    id: "minimax-m3.1-flash", name: "MiniMax M3.1 Flash", totalContext: "512K", maxOutput: "128K",
+    priceCurrency: 'CNY', inputPrice: 1, outputPrice: 4, cacheReadPrice: 0.1,
+  },
   {
     id: "minimax-m2.7", name: "MiniMax M2.7", totalContext: "204.8K", maxOutput: "131.1K",
     inputPrice: 0.30, outputPrice: 1.20, cacheReadPrice: 0.06, cacheWritePrice: 0.375,
