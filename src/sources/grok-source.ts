@@ -26,6 +26,7 @@ import {
   unwrapGrokUserQueryText,
   grokBackendToolRoundKey,
   isGrokStaleBeforeFirstToken,
+  readGrokLastTurnStopReason,
   type GrokSessionItem,
   type GrokMessageItem,
   type GrokSessionUsageSummary,
@@ -972,6 +973,9 @@ function resolveGrokSessionStatus(
 ): UnifiedSessionInfo['session_status'] {
   const status = checkSessionStatus(unifiedMessages);
   if (status !== 'in-progress') return status;
+  // 用户取消：grok 只落 updates.jsonl 的 turn_completed(stop_reason=cancelled)，
+  // chat_history 无收尾消息 → checkSessionStatus 只能判 in-progress，这里补 aborted。
+  if (readGrokLastTurnStopReason(sessionDir)) return 'aborted';
   const hasAssistantOutput = unifiedMessages.some((m) => m.info?.role === 'assistant');
   return isGrokStaleBeforeFirstToken(sessionDir, hasAssistantOutput) ? 'unknown' : status;
 }

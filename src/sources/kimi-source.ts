@@ -14,6 +14,7 @@ import {
   buildKimiSubagentToolMetadata,
   collectKimiModelsUsed,
   normalizeKimiToolTime,
+  readKimiTurnOutcome,
   type KimiSessionItem,
   type KimiMessageItem,
   type KimiSubagentMeta,
@@ -769,6 +770,27 @@ export async function convertKimiSubagentSession(
   };
 }
 
+/**
+ * kimi 会话终态判定。
+ *
+ * checkSessionStatus 只看消息：kimi 用户取消后 wire 尾部只留
+ * turn.cancel(user_cancelled) → turn.ended(cancelled) → prompt.aborted，
+ * 且随后追加一条 injection 形态的 user 消息（system-reminder），
+ * 于是「最后一条是 user」被判 in-progress —— 页面永远挂「进行中」。
+ * 这里用 wire 的 turn 终态信号补齐：取消 → aborted，末轮 step 报错 → error。
+ */
+async function resolveKimiSessionStatus(
+  unifiedMessages: UnifiedMessage[],
+  sessionDir: string,
+): Promise<UnifiedSessionInfo['session_status']> {
+  const status = checkSessionStatus(unifiedMessages);
+  if (status !== 'in-progress') return status;
+  const outcome = await readKimiTurnOutcome(sessionDir);
+  if (outcome.cancelled) return 'aborted';
+  if (outcome.failed) return 'error';
+  return status;
+}
+
 export async function convertKimiSession(
   session: KimiSessionItem,
   preloadedMessages?: KimiMessageItem[],
@@ -777,7 +799,7 @@ export async function convertKimiSession(
   if ((stats.fallbackCount ?? 0) > 0) {
     debugFallback(`[convertKimiSession] 时间字段回退汇总 sessionId=${session.sessionId} fallbackCount=${stats.fallbackCount}/${unifiedMessages.length}`);
   }
-  const session_status = checkSessionStatus(unifiedMessages);
+  const session_status = await resolveKimiSessionStatus(unifiedMessages, session.sessionDir);
   // state.json 缺失时 createdAt/updatedAt 为 0，落到 epoch(1970-01-01) 会污染趋势按天展开与列表排序
   const nowMs = Date.now();
   const updatedAtMs = session.updatedAt > 0 ? session.updatedAt : nowMs;

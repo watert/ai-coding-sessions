@@ -915,6 +915,93 @@ async function readWireEvents(sessionDir: string, agentKey = 'main'): Promise<z.
   return (await readJsonlCachedAsync(wirePath)) ?? [];
 }
 
+/** kimi turn 终态信号 */
+export type KimiTurnOutcome = {
+  /** 用户主动取消（Esc / turn.cancel user_cancelled / prompt.aborted） */
+  cancelled: boolean;
+  /** 取消 / 失败原因（wire 原样） */
+  reason?: string;
+  /** 最后一轮是否以异常收尾（turn.ended failed / step.end finishReason=error） */
+  failed: boolean;
+};
+
+/**
+ * 读 main wire 的 turn 终态信号。
+ *
+ * 背景：kimi 用户取消 / 模型连续报错时，wire 尾部只落
+ * turn.cancel(user_cancelled) → turn.ended(reason=cancelled) → prompt.aborted，
+ * 且随后还会追加一条 injection 形态的 user 消息（system-reminder）。
+ * checkSessionStatus 看到「最后一条是 user」只能判 in-progress → 页面永远挂「进行中」。
+ *
+ * 主信号用 kimi 自己写的 turn 结论（turn.ended 的 reason）；
+ * 老 session 没有 turn.ended 时回退到 turn.cancel / prompt.aborted / step.end error。
+ */
+export async function readKimiTurnOutcome(sessionDir: string, agentKey = 'main'): Promise<KimiTurnOutcome> {
+  const events = await readWireEvents(sessionDir, agentKey);
+  if (!events.length) return { cancelled: false, failed: false };
+
+  /** 取消后又开始新的一轮 → 不算终态 */
+  const isActivityEvent = (row: any): boolean => {
+    if (!row || typeof row !== 'object') return false;
+    if (row.type === 'turn.prompt') return true;
+    if (row.type === 'context.append_loop_event') {
+      return row.event?.type === 'step.begin';
+    }
+    if (row.type === 'context.append_message') {
+      return row.message?.origin?.kind === 'user';
+    }
+    return false;
+  };
+
+  // 1) 主信号：最后一个 turn.ended 的 reason（cancelled / failed / completed）
+  let turnIdx = -1;
+  let turnReason: string | undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const row: any = events[i];
+    if (row?.type !== 'turn.ended') continue;
+    turnIdx = i;
+    turnReason = typeof row.reason === 'string' ? row.reason : undefined;
+    break;
+  }
+  const resumed = turnIdx >= 0 && events.slice(turnIdx + 1).some(isActivityEvent);
+  if (turnIdx >= 0 && !resumed) {
+    if (turnReason === 'cancelled') return { cancelled: true, reason: turnReason, failed: false };
+    if (turnReason === 'failed') return { cancelled: false, reason: turnReason, failed: true };
+  }
+
+  // 2) 回退：turn.cancel(user_cancelled) / prompt.aborted
+  let cancelIdx = -1;
+  let cancelReason: string | undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const row: any = events[i];
+    if (row?.type === 'turn.cancel' && row.reason === 'user_cancelled') {
+      cancelIdx = i;
+      cancelReason = 'user_cancelled';
+      break;
+    }
+    if (row?.type === 'prompt.aborted') {
+      cancelIdx = i;
+      cancelReason = 'prompt_aborted';
+      break;
+    }
+  }
+  const cancelled = cancelIdx >= 0 && !events.slice(cancelIdx + 1).some(isActivityEvent);
+
+  // 3) 回退：最后一轮 step.end 以 error 收尾（模型连续报错，用户随后放弃）
+  let failed = false;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const row: any = events[i];
+    if (row?.type !== 'context.append_loop_event') continue;
+    if (row.event?.type !== 'step.end') continue;
+    // 该 step 之后又开了新一轮 → 只是历史失败，不是终态
+    const resumedAfter = events.slice(i + 1).some(isActivityEvent);
+    failed = row.event.finishReason === 'error' && !resumedAfter;
+    break;
+  }
+
+  return { cancelled, reason: cancelReason ?? turnReason, failed };
+}
+
 function extractTextFromContent(content: unknown[]): string {
   if (!Array.isArray(content)) return '';
   return content

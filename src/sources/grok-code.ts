@@ -2216,6 +2216,62 @@ function isGrokSessionUpdateMethod(method: unknown): boolean {
   return method === 'session/update' || method === '_x.ai/session/update';
 }
 
+/** 取消类 stop_reason：用户按 ESC / harness 取消本轮 */
+const GROK_CANCEL_STOP_REASONS = new Set([
+  'cancelled',
+  'canceled',
+  'cancel',
+  'aborted',
+  'interrupted',
+  'user_cancel',
+  'user_cancelled',
+]);
+
+/** 会话「仍在跑」的 update 类型（新一轮 turn / 新工具 / 新输出） */
+const GROK_ACTIVITY_UPDATES = new Set([
+  'turn_started',
+  'tool_call',
+  'tool_call_update',
+  'agent_message',
+  'user_message',
+  'message',
+]);
+
+/**
+ * 读 updates.jsonl 最后一条 turn_completed 的 stop_reason。
+ *
+ * 关键：用户取消时 grok 只在 updates.jsonl 落 turn_completed(stop_reason=cancelled)，
+ * chat_history 里既没有 abort 记录、也没有 assistant 收尾消息（最后一条常是 tool_result），
+ * 于是 checkSessionStatus 会把 session 误判成 in-progress（列表/详情都显示「进行中」）。
+ *
+ * 判定要忽略 turn_completed 之后的非活动尾行（grok 会补写 session_recap 之类摘要），
+ * 但若其后出现新活动（新一轮 turn / 新工具调用），说明会话又跑起来了，不算取消终态。
+ */
+export function readGrokLastTurnStopReason(sessionDir: string): string | undefined {
+  if (!sessionDir || !fs.existsSync(sessionDir)) return undefined;
+  const rows = readUpdatesJsonl(sessionDir);
+  let turnIdx = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (!isGrokSessionUpdateMethod(row?.method)) continue;
+    if (row?.params?.update?.sessionUpdate === 'turn_completed') {
+      turnIdx = i;
+      break;
+    }
+  }
+  if (turnIdx < 0) return undefined;
+  // turn_completed 之后还有新活动 → 会话已续上，不是取消终态
+  for (let i = turnIdx + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!isGrokSessionUpdateMethod(row?.method)) continue;
+    const su = row?.params?.update?.sessionUpdate;
+    if (typeof su === 'string' && GROK_ACTIVITY_UPDATES.has(su)) return undefined;
+  }
+  const reason = rows[turnIdx]?.params?.update?.stop_reason;
+  const norm = typeof reason === 'string' ? reason.toLowerCase() : undefined;
+  return norm && GROK_CANCEL_STOP_REASONS.has(norm) ? norm : undefined;
+}
+
 /** Grok tool 失败分类（wire failed 后可 soft 降级） */
 export type GrokToolErrorKind =
   | 'file_not_found'
