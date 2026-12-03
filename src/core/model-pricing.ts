@@ -171,6 +171,11 @@ export const AI_MODEL_PRICING_TABLE: ModelPricing[] = [
     id: "mimo-v2-flash", name: "Mimo V2 Flash", totalContext: "262.1K", maxOutput: "65.5K",
     inputPrice: 0.1, outputPrice: 0.3, cacheReadPrice: 0.01,
   },
+  {
+    // Google Gemini 4 Hydrogen 官方 API 定价 (USD / 1M tokens)
+    id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", totalContext: "1M", maxOutput: "1M",
+    inputPrice: 1.5, outputPrice: 7.5, cacheReadPrice: 0.075, cacheWritePrice: 1.875,
+  },
 ];
 
 export function findPriceTier(pricing: ModelPricing, cumulativeContext: number): ModelPriceTier {

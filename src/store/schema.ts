@@ -127,7 +127,8 @@ export type SourceId =
   | 'dsh'
   | 'mmx'
   | 'qoder'
-  | 'doubao';
+  | 'doubao'
+  | 'antigravity';
 
 export const ALL_SOURCES: SourceId[] = [
   'claude',
@@ -143,6 +144,7 @@ export const ALL_SOURCES: SourceId[] = [
   'mmx',
   'qoder',
   'doubao',
+  'antigravity',
 ];
 
 export function isSourceId(s: string): s is SourceId {

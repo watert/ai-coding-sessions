@@ -1,0 +1,351 @@
+/**
+ * Antigravity → OpenCode 统一协议转换
+ * 索引来自 conversation_summaries.db，消息与 token 来自 transcript_full.jsonl
+ */
+
+import path from 'path';
+import {
+  listAntigravitySessions,
+  readAntigravityTranscript,
+  type AntigravitySessionItem,
+  type AntigravityTranscriptStep,
+} from './antigravity-code';
+import { checkSessionStatus } from './opencode';
+import { calculateSessionPricingFromUnifiedMessages } from '../pricing';
+import { normalizeThinkingEffort } from '../core';
+import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage } from './types';
+import { classifyBashCommands, extractBashCommands } from './bash-signals';
+import { inferDeliverableSignals } from './deliverable-signals';
+import {
+  maxContextFromUnifiedMessages,
+  sanitizeUserTextParts,
+  buildLastTokenInfo,
+  thinkingEffortFields,
+} from './utils';
+import { buildActivitySpanFromUnifiedMessages } from './usage-by-day';
+
+/** 从 USER_INPUT.content 剥离 <USER_REQUEST> / <ADDITIONAL_METADATA> 外壳 */
+export function extractAntigravityUserText(raw?: string): string {
+  if (!raw) return '';
+  const m = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+  if (m) return m[1].trim();
+  return raw.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '').trim();
+}
+
+const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max|none|off|default)$/i;
+
+/** 从 Antigravity 模型名剥离 thinking effort 后缀（如 gemini-4-hydrogen-medium → gemini-4-hydrogen + medium） */
+export function splitAntigravityModelEffort(rawModel?: string): {
+  modelID?: string;
+  thinkingEffort?: string;
+} {
+  if (!rawModel) return {};
+  const trimmed = rawModel.trim();
+  const m = trimmed.match(EFFORT_SUFFIX_RE);
+  if (!m) return { modelID: trimmed };
+  const modelID = trimmed.slice(0, m.index).trim() || trimmed;
+  const thinkingEffort = normalizeThinkingEffort(m[1]);
+  return { modelID, thinkingEffort };
+}
+
+function inferProviderFromModel(modelId?: string): string {
+  if (!modelId) return 'antigravity';
+  const low = modelId.toLowerCase();
+  if (low.startsWith('gemini')) return 'google';
+  if (low.startsWith('claude')) return 'anthropic';
+  if (low.startsWith('gpt') || /^o[134]/.test(low)) return 'openai';
+  return 'antigravity';
+}
+
+function parseStepMs(iso?: string, fallback = 0): number {
+  if (!iso) return fallback;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : fallback;
+}
+
+function parseGenericTiming(content?: string, fallbackEnd = 0): { start?: number; end?: number } {
+  if (!content) return { end: fallbackEnd || undefined };
+  const cMatch = content.match(/^Created At:\s*(.+)$/m);
+  const eMatch = content.match(/^Completed At:\s*(.+)$/m);
+  const start = cMatch ? parseStepMs(cMatch[1].trim()) : undefined;
+  const end = eMatch ? parseStepMs(eMatch[1].trim(), fallbackEnd) : fallbackEnd || undefined;
+  return { start: start || undefined, end: end || undefined };
+}
+
+function parseToolArgs(args: unknown): Record<string, any> {
+  if (!args) return {};
+  if (typeof args === 'object' && !Array.isArray(args)) return args as Record<string, any>;
+  if (typeof args === 'string') {
+    try {
+      const parsed = JSON.parse(args);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      return { raw: args };
+    }
+  }
+  return {};
+}
+
+export function convertAntigravityStepsToMessages(
+  sessionId: string,
+  steps: AntigravityTranscriptStep[],
+  directory = '',
+): UnifiedMessage[] {
+  const messages: UnifiedMessage[] = [];
+  const pendingTools: any[] = [];
+  let lastAssistant: UnifiedMessage | null = null;
+  let lastTs = 0;
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    const ts = parseStepMs(step.created_at, lastTs || Date.now());
+    lastTs = ts;
+    const msgId = `ag_${sessionId}_${step.step_index ?? i}`;
+
+    if (step.type === 'USER_INPUT') {
+      pendingTools.length = 0;
+      const text = extractAntigravityUserText(step.content);
+      messages.push({
+        info: {
+          id: msgId,
+          sessionID: sessionId,
+          role: 'user',
+          time: { created: ts, completed: ts },
+          path: { cwd: directory, root: directory },
+        } as any,
+        parts: text ? [{ id: `${msgId}_txt`, sessionID: sessionId, messageID: msgId, type: 'text', text } as any] : [],
+      });
+      continue;
+    }
+
+    if (step.type === 'PLANNER_RESPONSE') {
+      pendingTools.length = 0;
+      const parts: any[] = [];
+      if (step.thinking) {
+        parts.push({ id: `${msgId}_think`, sessionID: sessionId, messageID: msgId, type: 'reasoning', text: step.thinking });
+      }
+      if (Array.isArray(step.tool_calls)) {
+        step.tool_calls.forEach((tc, idx) => {
+          const toolPart = {
+            id: `${msgId}_tool_${idx}`,
+            sessionID: sessionId,
+            messageID: msgId,
+            type: 'tool',
+            tool: tc.name || 'unknown',
+            state: {
+              status: step.status === 'DONE' ? 'completed' : 'running',
+              input: parseToolArgs(tc.args),
+              time: { start: ts, end: ts },
+            },
+          };
+          parts.push(toolPart);
+          pendingTools.push(toolPart);
+        });
+      }
+      if (step.content) {
+        parts.push({ id: `${msgId}_txt`, sessionID: sessionId, messageID: msgId, type: 'text', text: step.content });
+      }
+
+      const input = step.input_tokens || 0;
+      const cacheRead = step.cache_read_tokens || 0;
+      const output = step.output_tokens || 0;
+      const hasUsage = input > 0 || cacheRead > 0 || output > 0;
+      const { modelID, thinkingEffort } = splitAntigravityModelEffort(step.model);
+      const providerID = inferProviderFromModel(modelID);
+
+      const info: any = {
+        id: msgId,
+        sessionID: sessionId,
+        role: 'assistant',
+        time: { created: ts, completed: step.status === 'DONE' ? ts : undefined },
+        path: { cwd: directory, root: directory },
+        finish: pendingTools.length > 0 ? 'tool-calls' : 'stop',
+      };
+      if (modelID) {
+        info.model = { providerID, modelID };
+        info.providerID = providerID;
+        info.modelID = modelID;
+      }
+      if (thinkingEffort) {
+        info.thinkingEffort = thinkingEffort;
+      }
+      if (hasUsage) {
+        info.tokens = {
+          total: input + cacheRead + output,
+          input,
+          output,
+          reasoning: 0,
+          cache: { read: cacheRead, write: 0 },
+          context: { total: input + cacheRead, input, cacheRead },
+        };
+      }
+      const msg: UnifiedMessage = { info, parts };
+      messages.push(msg);
+      lastAssistant = msg;
+      continue;
+    }
+
+    if (step.type === 'GENERIC' && pendingTools.length > 0) {
+      const toolPart = pendingTools.shift()!;
+      const timing = parseGenericTiming(step.content, ts);
+      const isErr = step.status === 'ERROR' || !!step.error;
+      toolPart.state.status = isErr ? 'error' : 'completed';
+      if (step.content) toolPart.state.output = step.content;
+      if (step.error) toolPart.state.error = step.error;
+      toolPart.state.time = { start: timing.start ?? toolPart.state.time.start, end: timing.end ?? ts };
+      continue;
+    }
+
+    if (step.type === 'ERROR_MESSAGE' && lastAssistant) {
+      (lastAssistant.info as any).error = {
+        name: 'MessageError',
+        data: { message: step.error || step.content || 'error' },
+      };
+    }
+  }
+
+  return messages;
+}
+
+function calculateEditDiffs(messages: UnifiedMessage[]) {
+  const files = new Set<string>();
+  let additions = 0;
+  for (const m of messages) {
+    for (const p of (m.parts || []) as any[]) {
+      if (p.type !== 'tool') continue;
+      const name = String(p.tool || '').toLowerCase();
+      if (!['edit_file', 'write_file', 'replace_file_content', 'multi_replace_file_content'].includes(name)) continue;
+      const input = p.state?.input || {};
+      const fp = input.Path || input.TargetFile || input.path || '';
+      if (fp) files.add(String(fp));
+      if (name === 'write_file' && input.Content) {
+        additions += String(input.Content).split('\n').length;
+      }
+    }
+  }
+  return { additions, deletions: 0, filesChanged: files.size, files: Array.from(files) };
+}
+
+export async function convertAntigravitySession(
+  item: AntigravitySessionItem,
+  preloadedSteps?: AntigravityTranscriptStep[],
+): Promise<UnifiedSessionInfo> {
+  const steps = preloadedSteps ?? readAntigravityTranscript(item.transcriptPath);
+  const unifiedMessages = convertAntigravityStepsToMessages(item.sessionId, steps, item.directory);
+
+  let totalInput = 0;
+  let totalOutput = 0;
+  let totalCacheRead = 0;
+  let totalToolCalls = 0;
+  let totalToolSuccess = 0;
+  let totalToolFailed = 0;
+  const models = new Set<string>();
+  const textParts: any[] = [];
+
+  for (const m of unifiedMessages) {
+    const info: any = m.info;
+    if (info.modelID) models.add(info.modelID);
+    if (info.tokens) {
+      totalInput += info.tokens.input || 0;
+      totalOutput += info.tokens.output || 0;
+      totalCacheRead += info.tokens.cache?.read || 0;
+    }
+    const textBody = (m.parts as any[])
+      .filter((p) => p.type === 'text' && p.text)
+      .map((p) => p.text)
+      .join('\n');
+    if (textBody) {
+      textParts.push({
+        role: info.role,
+        text: textBody,
+        startTime: info.time?.created,
+        endTime: info.time?.completed || info.time?.created,
+      });
+    }
+    for (const p of (m.parts || []) as any[]) {
+      if (p.type !== 'tool') continue;
+      totalToolCalls++;
+      if (p.state?.status === 'error') totalToolFailed++;
+      else totalToolSuccess++;
+    }
+  }
+
+  const userParts = sanitizeUserTextParts(textParts.filter((p) => p.role === 'user'));
+  const editDiffs = calculateEditDiffs(unifiedMessages);
+  const bashSignals = classifyBashCommands(extractBashCommands(unifiedMessages));
+  const pricing = calculateSessionPricingFromUnifiedMessages(unifiedMessages);
+  const activity = buildActivitySpanFromUnifiedMessages(unifiedMessages, item.updatedAt, item.createdAt);
+  const lastWithTokens = [...unifiedMessages].reverse().find((m) => (m.info as any).tokens?.total);
+
+  const time_updated = activity.last_active_at_iso
+    ? new Date(activity.last_active_at_iso).getTime()
+    : item.updatedAt;
+  const time_created = activity.first_active_at_iso
+    ? new Date(activity.first_active_at_iso).getTime()
+    : item.createdAt;
+  const firstUserTitle = userParts[0]?.text?.slice(0, 80);
+
+  return {
+    id: item.sessionId,
+    project_id: item.projectId || item.directory || 'antigravity',
+    parent_id: item.parentId,
+    slug: item.sessionId,
+    directory: item.directory,
+    title: item.title !== item.sessionId ? item.title : (firstUserTitle || item.sessionId),
+    version: 'antigravity',
+    time_created,
+    time_updated,
+    project_name: item.directory ? path.basename(item.directory) : item.projectId,
+    project_worktree: item.directory,
+    summary_additions: editDiffs.additions,
+    summary_deletions: editDiffs.deletions,
+    summary_files: editDiffs.filesChanged,
+    total_messages: unifiedMessages.length,
+    total_user_messages: userParts.length,
+    total_tool_calls: totalToolCalls,
+    total_tool_calls_success: totalToolSuccess,
+    total_tool_calls_failed: totalToolFailed,
+    total_tokens: totalInput + totalCacheRead + totalOutput,
+    total_input: totalInput,
+    total_output: totalOutput,
+    total_reasoning: 0,
+    total_cache_read: totalCacheRead,
+    total_cache_write: 0,
+    last_active_at_iso: activity.last_active_at_iso,
+    last_active_at: activity.last_active_at_iso,
+    first_active_at_iso: activity.first_active_at_iso,
+    span_days: activity.span_days,
+    usage_by_day: activity.usage_by_day,
+    models_used: Array.from(models).join(','),
+    ...thinkingEffortFields(unifiedMessages),
+    session_status: checkSessionStatus(unifiedMessages),
+    last_message_tokens: (lastWithTokens?.info as any)?.tokens?.total,
+    max_context_tokens: maxContextFromUnifiedMessages(unifiedMessages) || undefined,
+    last_message: lastWithTokens?.info,
+    lastTokenInfo: buildLastTokenInfo(unifiedMessages),
+    textParts: textParts.length > 0 ? textParts : undefined,
+    userParts: userParts.length > 0 ? userParts : undefined,
+    editDiffs,
+    bashSignals,
+    deliverableSignals: inferDeliverableSignals({ messages: unifiedMessages }),
+    pricing,
+    usage_source: 'real',
+    source: 'antigravity',
+  };
+}
+
+export async function getAntigravitySessionDetail(
+  sessionId: string,
+): Promise<UnifiedSessionDetail | null> {
+  const sessions = await listAntigravitySessions();
+  const item = sessions.find((s) => s.sessionId === sessionId);
+  if (!item) return null;
+
+  const steps = readAntigravityTranscript(item.transcriptPath);
+  const messages = convertAntigravityStepsToMessages(item.sessionId, steps, item.directory);
+  const editDiffs = calculateEditDiffs(messages);
+  const pricing = calculateSessionPricingFromUnifiedMessages(messages);
+  const info = await convertAntigravitySession(item, steps);
+
+  return { info: { ...info, pricing }, messages, editDiffs, pricing };
+}

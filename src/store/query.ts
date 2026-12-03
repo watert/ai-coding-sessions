@@ -126,6 +126,7 @@ export function queryCached(options?: QueryCachedOptions): ListSessionsResult {
     mmx: 0,
     qoder: 0,
     doubao: 0,
+    antigravity: 0,
   };
 
   const dateRange = { startDate, endDate };

@@ -64,6 +64,13 @@ import {
   listDoubaoSessionsForListing,
   getDoubaoSessionRefsByIds,
 } from './doubao-source';
+import {
+  initAntigravityDb,
+  closeAntigravityDb,
+  listAntigravitySessions,
+  getAntigravitySessionItemsByIds,
+} from './antigravity-code';
+import { convertAntigravitySession, getAntigravitySessionDetail } from './antigravity-source';
 import type { SourceId } from '../store/schema';
 import type {
   UnifiedSessionInfo,
@@ -109,6 +116,12 @@ export async function initAiCodingStats(): Promise<void> {
     console.warn('[ai-coding-stats] Cursor state.vscdb 初始化失败:', e);
   }
 
+  try {
+    await initAntigravityDb();
+  } catch (e) {
+    console.warn('[ai-coding-stats] Antigravity 数据库初始化失败:', e);
+  }
+
   // 预加载 models.dev 价格数据（失败不影响主流程）
   try {
     await ensureModelsDevData();
@@ -128,6 +141,7 @@ export function closeAiCodingStats(): void {
   closeZcodeDb();
   closeWorkbuddyDb();
   closeCursorDb();
+  closeAntigravityDb();
   initialized = false;
 }
 
@@ -159,6 +173,7 @@ export async function listSessions(
   let mmxCount = 0;
   let qoderCount = 0;
   let doubaoCount = 0;
+  let antigravityCount = 0;
 
   const dateRange = { startDate, endDate };
   /** 预筛：last_active >= start（放宽，精确重叠在 convert 后） */
@@ -426,6 +441,22 @@ export async function listSessions(
     }));
   }
 
+  if (source === 'antigravity' || source === 'all') {
+    tasks.push((async () => {
+      const agSessions = await listAntigravitySessions();
+      const filtered = agSessions.filter(s => prefilterByLastActive(s.updatedAt));
+      const converted = (await withConcurrencyLimit(
+        filtered,
+        convertAntigravitySession,
+        3,
+      )).filter(filterByModels).filter(filterBySessionOverlap);
+      sessions.push(...converted);
+      antigravityCount = converted.length;
+    })().catch(e => {
+      console.warn('[ai-coding-stats] Antigravity sessions 获取失败:', e);
+    }));
+  }
+
   await Promise.all(tasks);
 
   // 按时间排序 (最新的在前)
@@ -448,6 +479,7 @@ export async function listSessions(
       mmx: mmxCount,
       qoder: qoderCount,
       doubao: doubaoCount,
+      antigravity: antigravityCount,
     },
     lastUpdatedAt: new Date(),
   };
@@ -612,6 +644,8 @@ export async function convertSessionsByIds(
     }
     case 'grok':
       return withConcurrencyLimit(await getGrokSessionItemsByIds(ids), convertGrokSession, 3);
+    case 'antigravity':
+      return withConcurrencyLimit(await getAntigravitySessionItemsByIds(ids), convertAntigravitySession, 3);
     case 'kimi': {
       const expanded = await withConcurrencyLimit(
         await getKimiSessionItemsByIds(ids),
@@ -673,6 +707,8 @@ export async function getSessionDetail(
     return getQoderSessionDetail(sessionId);
   } else if (source === 'doubao') {
     return getDoubaoSessionDetail(sessionId);
+  } else if (source === 'antigravity') {
+    return getAntigravitySessionDetail(sessionId);
   } else {
     // OpenCode 直接透传
     const detail = getOpencodeSessionDetail(sessionId);

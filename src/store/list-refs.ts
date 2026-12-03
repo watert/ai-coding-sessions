@@ -29,6 +29,7 @@ import { listDshSessionRefs } from '../sources/dsh-code';
 import { listMmxSessionRefs } from '../sources/mmx-code';
 import { listQoderSessionRefs } from '../sources/qoder-code';
 import { listDoubaoSessionRefs } from '../sources/doubao-code';
+import { listAntigravitySessions, initAntigravityDb } from '../sources/antigravity-code';
 import { initOpencodeDb, getOpencodeSchemaVersion } from '../sources/opencode';
 import type { SourceId } from './schema';
 import { ALL_SOURCES } from './schema';
@@ -66,6 +67,7 @@ const SEMANTICS: Partial<Record<SourceId, string>> = {
   mmx: 'messages.jsonl mtime:size:cwd (v2/sessions/<Y>/<M>/<D>/<dir>/manifest.json + runtime-state.sqlite)',
   qoder: 'projects/<cwd-slug>/<sid>.jsonl mtime:size + <sid>/subagents/ fingerprint (Agent children)',
   doubao: 'agents/*/system/{assignment.md,trajectory.jsonl} mtime:size (Doubao desktop agent_mode)',
+  antigravity: 'conversation_summaries.db + brain/<id>/.system_generated/logs/transcript_full.jsonl mtime:size',
 };
 
 export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]> {
@@ -233,6 +235,18 @@ async function listRefsForSource(source: SourceId, light = false): Promise<Sessi
         dirty_mark: s.dirtyMark,
         time_updated: s.updatedAt || 0,
         title: s.turns.find((t) => t.text.trim())?.text.slice(0, 80),
+        dirty_semantics: sem,
+      }));
+    }
+    case 'antigravity': {
+      await initAntigravityDb();
+      const list = await listAntigravitySessions();
+      return list.map((s) => ({
+        source,
+        session_id: s.sessionId,
+        dirty_mark: s.dirtyMark,
+        time_updated: s.updatedAt || 0,
+        title: s.title,
         dirty_semantics: sem,
       }));
     }
