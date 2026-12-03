@@ -195,4 +195,76 @@ describe('antigravity source', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('多 root 合并（desktop + cli：补全 title 与仅在 CLI 存在的 brain 转录）', async () => {
+    const rootDesktop = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-ag-d-'));
+    const rootCli = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-ag-c-'));
+    const prevHome = process.env.ANTIGRAVITY_HOME;
+    try {
+      process.env.ANTIGRAVITY_HOME = `${rootDesktop}${path.delimiter}${rootCli}`;
+      const createDb = (dir: string, rows: any[][]) => {
+        const db = new Database(path.join(dir, 'conversation_summaries.db'));
+        db.run(`CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT "",
+          preview TEXT NOT NULL DEFAULT "",
+          step_count INTEGER NOT NULL DEFAULT 0,
+          last_modified_time DATETIME NOT NULL,
+          workspace_uris TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT "",
+          source TEXT NOT NULL DEFAULT "",
+          project_id TEXT NOT NULL DEFAULT "",
+          agent_name TEXT NOT NULL DEFAULT "",
+          parent_conversation_id TEXT NOT NULL DEFAULT "",
+          nesting_depth INTEGER NOT NULL DEFAULT 0,
+          last_user_input_time DATETIME NOT NULL
+        )`);
+        for (const r of rows) {
+          db.run(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, r);
+        }
+        db.close();
+      };
+
+      // desktop 有空 title，cli 有真实 title 且 brain 只在 cli
+      createDb(rootDesktop, [
+        ['conv-shared', '', '', 4, '2026-12-03T07:20:00Z', '[]', 'DONE', 'cli', '', '', '', 0, '2026-12-03T07:19:00Z'],
+      ]);
+      createDb(rootCli, [
+        ['conv-shared', 'Agy Yolo Mode', '', 4, '2026-12-03T07:23:00Z', '["file:///tmp/cli-proj"]', 'DONE', 'cli', '', '', '', 0, '2026-12-03T07:19:00Z'],
+        ['conv-cli-only', 'CLI Only Session', '', 2, '2026-12-03T07:00:00Z', '/tmp/only', 'DONE', 'cli', '', '', '', 0, '2026-12-03T06:59:00Z'],
+      ]);
+
+      const cliLogs = path.join(rootCli, 'brain', 'conv-shared', '.system_generated', 'logs');
+      fs.mkdirSync(cliLogs, { recursive: true });
+      fs.writeFileSync(
+        path.join(cliLogs, 'transcript_full.jsonl'),
+        JSON.stringify({
+          step_index: 0,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-03T07:22:00Z',
+          model: 'gemini-4-hydrogen-medium',
+          input_tokens: 120,
+          output_tokens: 30,
+          content: 'ok',
+        }),
+      );
+
+      const list = await listAntigravitySessions();
+      expect(list.map((s) => s.sessionId)).toEqual(['conv-shared', 'conv-cli-only']);
+      expect(list[0].title).toBe('Agy Yolo Mode');
+      expect(list[0].directory).toBe('/tmp/cli-proj');
+      expect(list[0].transcriptPath).toContain(rootCli);
+
+      const info = await convertAntigravitySession(list[0]);
+      expect(info.models_used).toBe('gemini-4-hydrogen');
+      expect(info.total_tokens).toBe(150);
+    } finally {
+      closeAntigravityDb();
+      if (prevHome === undefined) delete process.env.ANTIGRAVITY_HOME;
+      else process.env.ANTIGRAVITY_HOME = prevHome;
+      fs.rmSync(rootDesktop, { recursive: true, force: true });
+      fs.rmSync(rootCli, { recursive: true, force: true });
+    }
+  });
 });

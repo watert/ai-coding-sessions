@@ -1,7 +1,7 @@
 /**
  * Antigravity 本地数据访问
- * - 全局索引: ~/.gemini/antigravity/conversation_summaries.db (conversation_summaries 表)
- * - 会话转录: ~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl (回退 transcript.jsonl)
+ * - 全局索引: ~/.gemini/antigravity/conversation_summaries.db 与 ~/.gemini/antigravity-cli/conversation_summaries.db
+ * - 会话转录: <root>/brain/<id>/.system_generated/logs/transcript_full.jsonl (回退 transcript.jsonl)
  */
 
 import fs from 'fs';
@@ -10,12 +10,32 @@ import { initSqliteDb, getSqliteDb, closeSqliteDb } from '../lib/sqlite';
 import { splitLines } from '../lib/jsonl-cache';
 import { resolveHomeDir } from '../lib/home-paths';
 
-const SQLITE_INSTANCE = 'antigravity';
+const SQLITE_INSTANCE_PREFIX = 'antigravity';
+const openedInstanceIds = new Set<string>();
+
+function instanceIdForRoot(root: string): string {
+  return `${SQLITE_INSTANCE_PREFIX}:${root}`;
+}
+
+/** 解析 Antigravity 数据根目录列表（默认同时扫描 desktop 与 CLI） */
+export function resolveAntigravityRoots(env: NodeJS.ProcessEnv = process.env): string[] {
+  const custom = env.ANTIGRAVITY_HOME?.trim() || env.ANTIGRAVITY_DIR?.trim();
+  if (custom) {
+    return custom
+      .split(path.delimiter)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => path.resolve(s));
+  }
+  const home = resolveHomeDir(env);
+  return [
+    path.join(home, '.gemini', 'antigravity'),
+    path.join(home, '.gemini', 'antigravity-cli'),
+  ];
+}
 
 export function resolveAntigravityRoot(env: NodeJS.ProcessEnv = process.env): string {
-  const custom = env.ANTIGRAVITY_HOME?.trim() || env.ANTIGRAVITY_DIR?.trim();
-  if (custom) return path.resolve(custom);
-  return path.join(resolveHomeDir(env), '.gemini', 'antigravity');
+  return resolveAntigravityRoots(env)[0];
 }
 
 export function getAntigravityDbPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -61,19 +81,27 @@ export interface AntigravityTranscriptStep {
 }
 
 export async function initAntigravityDb(): Promise<boolean> {
-  const dbPath = getAntigravityDbPath();
-  if (!fs.existsSync(dbPath)) return false;
-  try {
-    await initSqliteDb(SQLITE_INSTANCE, () => getAntigravityDbPath(), true);
-    return true;
-  } catch (e) {
-    console.warn('[antigravity-code] SQLite 打开失败:', e);
-    return false;
+  let anyOpened = false;
+  for (const root of resolveAntigravityRoots()) {
+    const dbPath = path.join(root, 'conversation_summaries.db');
+    if (!fs.existsSync(dbPath)) continue;
+    const id = instanceIdForRoot(root);
+    try {
+      await initSqliteDb(id, () => dbPath, true);
+      openedInstanceIds.add(id);
+      anyOpened = true;
+    } catch (e) {
+      console.warn(`[antigravity-code] SQLite 打开失败 (${dbPath}):`, e);
+    }
   }
+  return anyOpened;
 }
 
 export function closeAntigravityDb(): void {
-  closeSqliteDb(SQLITE_INSTANCE);
+  for (const id of openedInstanceIds) {
+    closeSqliteDb(id);
+  }
+  openedInstanceIds.clear();
 }
 
 /** 解析 workspace_uris (JSON 数组 / URI 字符串) 为本地目录路径 */
@@ -127,47 +155,100 @@ function statMark(filePath?: string): { mark: string; mtimeMs: number } {
   }
 }
 
-function getOptionalDb() {
+function getOptionalDb(root: string) {
   try {
-    return getSqliteDb(SQLITE_INSTANCE);
+    return getSqliteDb(instanceIdForRoot(root));
   } catch {
     return null;
   }
 }
 
-function querySummariesFromDb(): Map<string, any> {
+/** 合并同 conversation_id 在不同 root (desktop / cli) 下的 summary 记录 */
+function mergeSummaryRow(prev: any, next: any): any {
+  if (!prev) return next;
+  const prevMs = parseIsoMs(prev.last_modified_time);
+  const nextMs = parseIsoMs(next.last_modified_time);
+  const newer = nextMs >= prevMs ? next : prev;
+  const older = nextMs >= prevMs ? prev : next;
+  return {
+    ...older,
+    ...newer,
+    title: newer.title || older.title || '',
+    preview: newer.preview || older.preview || '',
+    workspace_uris: newer.workspace_uris || older.workspace_uris || '',
+    project_id: newer.project_id || older.project_id || '',
+    agent_name: newer.agent_name || older.agent_name || '',
+    parent_conversation_id: newer.parent_conversation_id || older.parent_conversation_id || '',
+    status: newer.status || older.status || '',
+    last_modified_time: nextMs >= prevMs ? next.last_modified_time : prev.last_modified_time,
+    last_user_input_time: newer.last_user_input_time || older.last_user_input_time || '',
+  };
+}
+
+function querySummariesFromDbs(roots: string[]): Map<string, any> {
   const map = new Map<string, any>();
-  const db = getOptionalDb();
-  if (!db) return map;
-  try {
-    const rows = db
-      .query(
-        `SELECT conversation_id, title, preview, step_count, last_modified_time,
-                workspace_uris, status, project_id, agent_name,
-                parent_conversation_id, last_user_input_time
-         FROM conversation_summaries`
-      )
-      .all() as any[];
-    for (const r of rows) {
-      if (r?.conversation_id) map.set(String(r.conversation_id), r);
+  for (const root of roots) {
+    const db = getOptionalDb(root);
+    if (!db) continue;
+    try {
+      const rows = db
+        .query(
+          `SELECT conversation_id, title, preview, step_count, last_modified_time,
+                  workspace_uris, status, project_id, agent_name,
+                  parent_conversation_id, last_user_input_time
+           FROM conversation_summaries`
+        )
+        .all() as any[];
+      for (const r of rows) {
+        if (!r?.conversation_id) continue;
+        const id = String(r.conversation_id);
+        map.set(id, mergeSummaryRow(map.get(id), r));
+      }
+    } catch (e) {
+      console.warn(`[antigravity-code] 查询 conversation_summaries 失败 (${root}):`, e);
     }
-  } catch (e) {
-    console.warn('[antigravity-code] 查询 conversation_summaries 失败:', e);
   }
   return map;
 }
 
-/** 列出所有 Antigravity 会话（优先合并 DB 元数据与 brain 目录） */
-export async function listAntigravitySessions(): Promise<AntigravitySessionItem[]> {
-  // 确保在测试切换 env 时能按当前路径读取
-  if (!getOptionalDb() && fs.existsSync(getAntigravityDbPath())) {
-    await initAntigravityDb();
+function findBestTranscriptPath(brainDirs: string[], sessionId: string): string | undefined {
+  let bestPath: string | undefined;
+  let bestMtime = -1;
+  for (const brainDir of brainDirs) {
+    const p = findTranscriptPath(brainDir, sessionId);
+    if (!p) continue;
+    const { mtimeMs } = statMark(p);
+    if (!bestPath || mtimeMs > bestMtime) {
+      bestPath = p;
+      bestMtime = mtimeMs;
+    }
   }
-  const brainDir = getAntigravityBrainDir();
-  const dbRows = querySummariesFromDb();
-  const seenIds = new Set<string>(dbRows.keys());
+  return bestPath;
+}
 
-  if (fs.existsSync(brainDir)) {
+/** 列出所有 Antigravity 会话（合并 desktop + cli 的 DB 元数据与 brain 目录） */
+export async function listAntigravitySessions(): Promise<AntigravitySessionItem[]> {
+  const roots = resolveAntigravityRoots();
+  // 确保在测试切换 env 或新增 root 时能按当前路径读取
+  for (const root of roots) {
+    const dbPath = path.join(root, 'conversation_summaries.db');
+    if (!getOptionalDb(root) && fs.existsSync(dbPath)) {
+      const id = instanceIdForRoot(root);
+      try {
+        await initSqliteDb(id, () => dbPath, true);
+        openedInstanceIds.add(id);
+      } catch (e) {
+        console.warn(`[antigravity-code] SQLite 打开失败 (${dbPath}):`, e);
+      }
+    }
+  }
+
+  const dbRows = querySummariesFromDbs(roots);
+  const seenIds = new Set<string>(dbRows.keys());
+  const brainDirs = roots.map((r) => path.join(r, 'brain'));
+
+  for (const brainDir of brainDirs) {
+    if (!fs.existsSync(brainDir)) continue;
     try {
       for (const entry of fs.readdirSync(brainDir, { withFileTypes: true })) {
         if (entry.isDirectory() && !entry.name.startsWith('.')) {
@@ -182,7 +263,7 @@ export async function listAntigravitySessions(): Promise<AntigravitySessionItem[
   const items: AntigravitySessionItem[] = [];
   for (const id of seenIds) {
     const row = dbRows.get(id);
-    const transcriptPath = findTranscriptPath(brainDir, id);
+    const transcriptPath = findBestTranscriptPath(brainDirs, id);
     if (!row && !transcriptPath) continue;
 
     const { mark, mtimeMs } = statMark(transcriptPath);
