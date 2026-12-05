@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "sessionId": "mvs_legacy_fixture_0002",
+  "activeGeneration": 0,
+  "activeRevision": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "artifacts": [
+    {
+      "revision": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "generation": 0,
+      "kind": "active",
+      "fileName": "messages.jsonl",
+      "byteLength": 1358,
+      "messageCount": 4
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "sessionId": "mvs_legacy_fixture_0002",
+  "createdAtMs": 1000,
+  "updatedAtMs": 4000,
+  "source": "local-runtime",
+  "layout": "v2-final-dated-session",
+  "paths": {
+    "messages": "messages.jsonl"
+  }
+}

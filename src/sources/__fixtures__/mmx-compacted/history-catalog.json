@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "sessionId": "mvs_compacted_fixture_0001",
+  "activeGeneration": 1,
+  "activeRevision": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "artifacts": [
+    {
+      "revision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "generation": 0,
+      "kind": "snapshot",
+      "fileName": "g000000000000--ctx_11111111-2222-3333-4444-555555555555.jsonl",
+      "byteLength": 1623,
+      "messageCount": 5
+    },
+    {
+      "revision": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "generation": 1,
+      "kind": "active",
+      "fileName": "messages.jsonl",
+      "byteLength": 1411,
+      "messageCount": 5
+    }
+  ]
+}

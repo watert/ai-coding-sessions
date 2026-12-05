@@ -8,6 +8,8 @@
  *   - assistant:  { role:'assistant', content:[thinking|text|toolCall], api, provider, model,
  *                   usage:{input,output,cacheRead,cacheWrite,totalTokens,cost}, stopReason, timestamp, responseId }
  *   - toolResult: { role:'toolResult', toolCallId, toolName, content:[text], details, isError, timestamp }
+ * - compaction 后 user 行会移出 messages.jsonl（首行变成 compactionSummary），
+ *   正文改由 user-message-locators.jsonl 指向 snapshots/gNNN--ctx_*.jsonl 定位恢复（见下方 locator 段）
  *
  * 与 pi 同源（同 Anthropic-style content parts），差异:
  * - envelope 无 parentId / 无 type 字段；turn_id 为同一轮的分组键
@@ -138,6 +140,40 @@ export type MmxManifest = {
   paths?: Record<string, string>;
 };
 
+/** user-message-locators.jsonl 单行：compaction 后 user 正文的定位信息 */
+export type MmxUserLocator = {
+  schemaVersion?: number;
+  /** 与目标产物内的 envelope.message_id 一致 */
+  messageId: string;
+  /** 产物代号（对应 history-catalog.artifacts[].generation） */
+  generation: number;
+  /** 产物内的 1-based 行号 */
+  lineNumber: number;
+  /** 该行起始字节偏移（首选定位方式） */
+  byteOffset: number;
+  /** 目标产物的 sha256（对应 history-catalog.artifacts[].revision） */
+  artifactRevision: string;
+};
+
+/** history-catalog.json 的单个产物（snapshot 历史 / active 当前文件） */
+export type MmxHistoryArtifact = {
+  revision: string;
+  generation: number;
+  kind: 'snapshot' | 'active' | string;
+  fileName: string;
+  byteLength?: number;
+  messageCount?: number;
+};
+
+/** history-catalog.json */
+export type MmxHistoryCatalog = {
+  schemaVersion?: number;
+  sessionId?: string;
+  activeGeneration?: number;
+  activeRevision?: string;
+  artifacts?: MmxHistoryArtifact[];
+};
+
 /** list / listRefs 返回的最少元数据（懒解析 messages.jsonl 内容） */
 export type MmxSessionItem = {
   sessionId: string;
@@ -151,7 +187,7 @@ export type MmxSessionItem = {
   updatedAt: number;
   /** session 工作目录：sqlite workspace_dir 优先，agent-context 兜底（可缺） */
   cwd?: string;
-  /** mtime:size:cwd 形式的便宜脏标记（cwd 变化需重算 project） */
+  /** mtime:size:cwd:locator mtime:size 形式的便宜脏标记（cwd 变化需重算 project） */
   dirtyMark: string;
   mtimeMs: number;
   size: number;
@@ -336,8 +372,238 @@ export function readMmxMessages(messagesPath: string): MmxMessageEnvelope[] {
   }
 }
 
+// ==================== compaction 后的 user locator ====================
+
+/**
+ * mmx 长会话 compaction 后，messages.jsonl 只剩 summary + assistant/toolResult，
+ * user 正文被移入 user-message-locators.jsonl，指向历史快照产物：
+ *   ~/.minimax/v2/sessions/<日期>/<session>/snapshots/g<12位generation>--ctx_<uuid>.jsonl
+ * 对位规则:
+ * - locator.artifactRevision (sha256) → history-catalog.artifacts[].revision
+ * - artifacts[].fileName 相对 snapshots/（kind=snapshot）或 session 目录（kind=active）
+ * - locator.byteOffset = 该行起始字节；lineNumber 作兜底
+ * - 命中行 envelope.message_id 必须等于 locator.messageId，否则视为错位丢弃
+ */
+
+export function readMmxUserLocators(sessionDir: string): MmxUserLocator[] {
+  const file = path.join(sessionDir, 'user-message-locators.jsonl');
+  const raw = (() => {
+    try {
+      return fs.readFileSync(file, 'utf-8');
+    } catch {
+      return '';
+    }
+  })();
+  const out: MmxUserLocator[] = [];
+  for (const line of splitLines(raw)) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const o = JSON.parse(t);
+      if (!o || !o.messageId || !o.artifactRevision) continue;
+      out.push({
+        schemaVersion: o.schemaVersion,
+        messageId: String(o.messageId),
+        generation: Number(o.generation) || 0,
+        lineNumber: Number(o.lineNumber) || 0,
+        byteOffset: Number(o.byteOffset) || 0,
+        artifactRevision: String(o.artifactRevision),
+      });
+    } catch {
+      /* skip malformed */
+    }
+  }
+  return out;
+}
+
+export function readMmxHistoryCatalog(sessionDir: string): MmxHistoryCatalog | null {
+  const o = readJson(path.join(sessionDir, 'history-catalog.json'));
+  return o && typeof o === 'object' ? (o as MmxHistoryCatalog) : null;
+}
+
+/** 按 revision / generation 解析 locator 指向的产物文件（不存在返回 null） */
+function resolveLocatorArtifact(
+  sessionDir: string,
+  catalog: MmxHistoryCatalog | null,
+  locator: MmxUserLocator,
+): string | null {
+  const art = catalog?.artifacts?.find((a) => a?.revision === locator.artifactRevision);
+  if (art?.fileName) {
+    const p = art.kind === 'snapshot'
+      ? path.join(sessionDir, 'snapshots', art.fileName)
+      : path.join(sessionDir, art.fileName);
+    if (fs.existsSync(p)) return p;
+  }
+  // 兜底: history-catalog 缺项时按 generation 前缀在 snapshots/ 里找
+  const prefix = `g${String(locator.generation).padStart(12, '0')}--`;
+  try {
+    for (const name of fs.readdirSync(path.join(sessionDir, 'snapshots'))) {
+      if (name.startsWith(prefix) && name.endsWith('.jsonl')) {
+        const p = path.join(sessionDir, 'snapshots', name);
+        if (fs.existsSync(p)) return p;
+      }
+    }
+  } catch {
+    /* snapshots 目录可能不存在（老布局） */
+  }
+  return null;
+}
+
+/** 从 byteOffset 读一行（跨 64KB 分块，按 0x0a 切；JSON 内换行已转义） */
+function readJsonlLineAtOffset(filePath: string, byteOffset: number): any | null {
+  if (!Number.isFinite(byteOffset) || byteOffset < 0) return null;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(65536);
+    const chunks: Buffer[] = [];
+    let pos = byteOffset;
+    // 单行上限 4MB，防坏 offset 把整文件读进内存
+    while (pos - byteOffset < 4 * 1024 * 1024) {
+      const n = fs.readSync(fd, buf, 0, buf.length, pos);
+      if (n <= 0) break;
+      const view = buf.subarray(0, n);
+      const nl = view.indexOf(0x0a);
+      if (nl >= 0) {
+        chunks.push(Buffer.from(view.subarray(0, nl)));
+        break;
+      }
+      chunks.push(Buffer.from(view));
+      pos += n;
+    }
+    if (!chunks.length) return null;
+    const text = Buffer.concat(chunks).toString('utf-8').trim();
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** 从 1-based 行号流式读一行（byteOffset 失效时的兜底） */
+function readJsonlLineAtNumber(filePath: string, lineNumber: number): any | null {
+  if (!Number.isFinite(lineNumber) || lineNumber < 1) return null;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(1024 * 1024);
+    let lineNo = 1;
+    let carry: Buffer[] = [];
+    let pos = 0;
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, pos);
+      if (n <= 0) break;
+      const view = buf.subarray(0, n);
+      let start = 0;
+      let nl = view.indexOf(0x0a, start);
+      while (nl >= 0) {
+        const seg = view.subarray(start, nl);
+        if (lineNo === lineNumber) {
+          const text = Buffer.concat([...carry, Buffer.from(seg)]).toString('utf-8').trim();
+          return text ? JSON.parse(text) : null;
+        }
+        carry = [];
+        lineNo++;
+        start = nl + 1;
+        nl = view.indexOf(0x0a, start);
+      }
+      // 行跨块：保留残片
+      if (start < view.length) carry.push(Buffer.from(view.subarray(start)));
+      pos += n;
+    }
+    if (lineNo === lineNumber && carry.length) {
+      const text = Buffer.concat(carry).toString('utf-8').trim();
+      return text ? JSON.parse(text) : null;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** 读 locator 指向的 user envelope；message_id 不匹配时视为错位 */
+function readEnvelopeForLocator(
+  sessionDir: string,
+  catalog: MmxHistoryCatalog | null,
+  locator: MmxUserLocator,
+): MmxMessageEnvelope | null {
+  const filePath = resolveLocatorArtifact(sessionDir, catalog, locator);
+  if (!filePath) return null;
+  const pick = (obj: any): MmxMessageEnvelope | null => {
+    if (!obj || obj.message_id !== locator.messageId) return null;
+    if (!obj.message || obj.message.role !== 'user') return null;
+    return obj as MmxMessageEnvelope;
+  };
+  const byOffset = pick(readJsonlLineAtOffset(filePath, locator.byteOffset));
+  if (byOffset) return byOffset;
+  // byteOffset 失效（产物被重写/偏移错位）→ 行号兜底
+  return pick(readJsonlLineAtNumber(filePath, locator.lineNumber));
+}
+
+/** 读取全部 locator 指向的 user envelope（去重，按 timestamp 升序） */
+export function readMmxLocatedUserEnvelopes(sessionDir: string): MmxMessageEnvelope[] {
+  const locators = readMmxUserLocators(sessionDir);
+  if (!locators.length) return [];
+  const catalog = readMmxHistoryCatalog(sessionDir);
+  const seen = new Set<string>();
+  const out: Array<{ env: MmxMessageEnvelope; ts: number }> = [];
+  for (const loc of locators) {
+    if (seen.has(loc.messageId)) continue;
+    const env = readEnvelopeForLocator(sessionDir, catalog, loc);
+    if (!env) continue;
+    seen.add(loc.messageId);
+    out.push({ env, ts: numTs(env.message?.timestamp) });
+  }
+  out.sort((a, b) => a.ts - b.ts);
+  return out.map((x) => x.env);
+}
+
+/**
+ * 合并 messages.jsonl 与 locator 恢复的 user 消息。
+ * - 已有 message_id 的跳过（老布局 user 仍在 messages.jsonl，行为不变）
+ * - 按 timestamp 稳定插入；同刻 user 优先于 assistant
+ */
+export function mergeMmxEnvelopes(
+  base: MmxMessageEnvelope[],
+  extra: MmxMessageEnvelope[],
+): MmxMessageEnvelope[] {
+  const baseIds = new Set(base.map((e) => String(e.message_id || '')));
+  const fresh = extra.filter((e) => e?.message_id && !baseIds.has(String(e.message_id)));
+  if (!fresh.length) return base;
+  // 缺 timestamp 的条目沿用前一条时间，保持原相对顺序
+  let lastTs = 0;
+  const items = [
+    ...base.map((env, i) => ({ env, i, ts: numTs(env.message?.timestamp) })),
+    ...fresh.map((env, i) => ({ env, i: base.length + i, ts: numTs(env.message?.timestamp) })),
+  ].map((it) => {
+    if (it.ts > 0) lastTs = it.ts;
+    return { ...it, key: it.ts > 0 ? it.ts : lastTs };
+  });
+  items.sort((a, b) => {
+    if (a.key !== b.key) return a.key - b.key;
+    const au = a.env.message?.role === 'user' ? 0 : 1;
+    const bu = b.env.message?.role === 'user' ? 0 : 1;
+    if (au !== bu) return au - bu;
+    return a.i - b.i;
+  });
+  return items.map((it) => it.env);
+}
+
+/** 读 messages.jsonl + locator 恢复的 user 消息（detail / list / stats 统一入口） */
+export function readMmxMessagesWithLocators(
+  messagesPath: string,
+  sessionDir: string,
+): MmxMessageEnvelope[] {
+  const base = readMmxMessages(messagesPath);
+  const extra = readMmxLocatedUserEnvelopes(sessionDir);
+  return mergeMmxEnvelopes(base, extra);
+}
+
 /** 仅读前 64KB 找首条真实 user text + cwd（listRefs 预览） */
-function peekUserInfo(messagesPath: string): { firstUserText?: string; cwd?: string } {
+function peekUserInfo(messagesPath: string, sessionDir: string): { firstUserText?: string; cwd?: string } {
   const out: { firstUserText?: string; cwd?: string } = {};
   try {
     const fd = fs.openSync(messagesPath, 'r');
@@ -370,6 +636,18 @@ function peekUserInfo(messagesPath: string): { firstUserText?: string; cwd?: str
   } catch {
     /* ignore */
   }
+  // compaction 后 messages.jsonl 无 user：从 locator 指回的 snapshot 取首条
+  if (!out.firstUserText) {
+    for (const env of readMmxLocatedUserEnvelopes(sessionDir)) {
+      const msg = env.message;
+      if (!out.cwd) out.cwd = extractWorkspaceDir(mmxTextOf(msg));
+      const text = mmxUserText(msg);
+      if (text) {
+        out.firstUserText = text;
+        break;
+      }
+    }
+  }
   return out;
 }
 
@@ -383,9 +661,12 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
       ? manifest.paths.messages
       : path.join(sessionDir, 'messages.jsonl');
     const stat = fileStat(messagesPath);
+    // locator 标记纳入脏检测：compaction 后 user 消息只在 locator/snapshot 里，
+    // 仅看 messages.jsonl 会漏掉旧缓存里的空 user（也顺带让老缓存重算一次）
+    const locStat = fileStat(path.join(sessionDir, 'user-message-locators.jsonl'));
     const createdAt = numTs(manifest.createdAtMs) || stat.mtimeMs;
     const updatedAt = Math.max(stat.mtimeMs || 0, numTs(manifest.updatedAtMs) || 0) || createdAt;
-    const peek = opts?.peekUser ? peekUserInfo(messagesPath) : undefined;
+    const peek = opts?.peekUser ? peekUserInfo(messagesPath, sessionDir) : undefined;
     const meta = metaMap.get(String(manifest.sessionId));
     // sqlite 的 project workspace 才是 session 展示用的 project（default 项目时为临时 workspace）
     const cwd = meta?.projectWorkspaceDir || meta?.workspaceDir || peek?.cwd;
@@ -397,7 +678,7 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
       createdAt,
       updatedAt,
       cwd,
-      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}`,
+      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}:${locStat.mtimeMs}:${locStat.size}`,
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       firstUserText: peek?.firstUserText,

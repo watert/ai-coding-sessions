@@ -2,6 +2,8 @@
  * MiniMax Code (mmx) → OpenCode 统一协议转换
  *
  * 数据: ~/.minimax/v2/sessions/<YYYY>/<MM>/<DD>/<HH-mm-ss-SSS>-session_<b64>/messages.jsonl
+ * - compaction 布局下 user 行移入 user-message-locators.jsonl（指向 snapshot 产物），
+ *   读取时由 readMmxMessagesWithLocators 合并回来
  * - message.role: user / assistant / toolResult（与 pi 同 Anthropic-style content parts）
  * - toolCall 与 toolResult 分属两条 envelope，按 toolCallId 配对
  * - usage 由 runtime 真实上报（input/output/cacheRead/cacheWrite/totalTokens），usage_source='real'
@@ -28,7 +30,7 @@ import path from 'path';
 import { normalizeThinkingEffort } from '../core';
 import {
   listMmxCodeSessions,
-  readMmxMessages,
+  readMmxMessagesWithLocators,
   getMmxSession,
   mmxTextOf,
   mmxUserText,
@@ -409,7 +411,7 @@ async function getMmxSessionStats(
     if (preloadedMessages) {
       messages = preloadedMessages;
     } else {
-      const envelopes = readMmxMessages(session.messagesPath);
+      const envelopes = readMmxMessagesWithLocators(session.messagesPath, session.sessionDir);
       messages = convertMmxMessages(session.sessionId, envelopes, {
         fallbackCwd: session.cwd || '',
       }).messages;
@@ -700,7 +702,7 @@ export async function getMmxSessionDetail(
   const session = await getMmxSession(sessionId);
   if (!session) return null;
 
-  const envelopes = readMmxMessages(session.messagesPath);
+  const envelopes = readMmxMessagesWithLocators(session.messagesPath, session.sessionDir);
   const firstUserText = firstUserTextFromEnvelopes(envelopes);
   const cwd = session.cwd || extractCwdFromEnvelopes(envelopes);
   const { messages } = convertMmxMessages(session.sessionId, envelopes, { fallbackCwd: cwd });
@@ -722,7 +724,7 @@ export async function getMmxSessionDetail(
 export async function listMmxSessionsForListing(): Promise<UnifiedSessionInfo[]> {
   const list = await listMmxCodeSessions();
   return withConcurrencyLimit(list, async (s) => {
-    const envelopes = readMmxMessages(s.messagesPath);
+    const envelopes = readMmxMessagesWithLocators(s.messagesPath, s.sessionDir);
     const firstUserText = firstUserTextFromEnvelopes(envelopes);
     const cwd = s.cwd || extractCwdFromEnvelopes(envelopes);
     const { messages } = convertMmxMessages(s.sessionId, envelopes, { fallbackCwd: cwd });
