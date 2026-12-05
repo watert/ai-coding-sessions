@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { listMmxCodeSessions, loadMmxSessionMetaMap, resolveMmxRuntimeDbPath } from './mmx-code';
-import { convertMmxSession } from './mmx-source';
+import { convertMmxMessages, convertMmxSession } from './mmx-source';
 import { closeSqliteDb } from '../lib/sqlite';
 
 const SQLITE_INSTANCE = 'mmx-runtime-state';
@@ -202,5 +202,96 @@ describe('mmx source cwd/project', () => {
     const after = (await listMmxCodeSessions())[0].dirtyMark;
     expect(after).toContain('/Users/x/docs');
     expect(after).not.toBe(before);
+  });
+
+  test('advisor toolResult.details 透传且不污染主模型 token 与其它工具', async () => {
+    const envelopes = [
+      {
+        message_id: 'u1',
+        turn_id: 't1',
+        message: { role: 'user' as const, content: [{ type: 'text' as const, text: 'check' }], timestamp: 1000 },
+      },
+      {
+        message_id: 'a1',
+        turn_id: 't1',
+        message: {
+          role: 'assistant' as const,
+          provider: 'minimax',
+          model: 'MiniMax-M4',
+          usage: { input: 100, output: 50, cacheRead: 200, cacheWrite: 0, totalTokens: 350 },
+          stopReason: 'toolUse',
+          timestamp: 2000,
+          content: [
+            { type: 'toolCall' as const, id: 'tc-read', name: 'read', arguments: { path: 'a.ts' } },
+            { type: 'toolCall' as const, id: 'tc-adv', name: 'advisor', arguments: {} },
+          ],
+        },
+      },
+      {
+        message_id: 'r1',
+        turn_id: 't1',
+        message: {
+          role: 'toolResult' as const,
+          toolCallId: 'tc-read',
+          toolName: 'read',
+          details: { textFile: { path: 'a.ts', content: 'huge file content' } },
+          isError: false,
+          timestamp: 2100,
+          content: [{ type: 'text' as const, text: 'file ok' }],
+        },
+      },
+      {
+        message_id: 'r2',
+        turn_id: 't1',
+        message: {
+          role: 'toolResult' as const,
+          toolCallId: 'tc-adv',
+          toolName: 'advisor',
+          details: {
+            providerId: 'minimax',
+            modelId: 'MiniMax-M4',
+            durationMs: 27991,
+            inputTokens: 30905,
+            outputTokens: 2472,
+            outcome: 'advice',
+          },
+          isError: false,
+          timestamp: 57753,
+          content: [{ type: 'text' as const, text: 'advice body' }],
+        },
+      },
+    ];
+
+    const { messages } = convertMmxMessages(SESSION_ID, envelopes);
+    const asstParts = messages[1].parts as any[];
+    expect(asstParts[0].state.metadata).toBeUndefined();
+    expect(asstParts[1].state.metadata?.advisor).toEqual({
+      providerId: 'minimax',
+      modelId: 'MiniMax-M4',
+      durationMs: 27991,
+      inputTokens: 30905,
+      outputTokens: 2472,
+      outcome: 'advice',
+    });
+
+    const info = await convertMmxSession(
+      {
+        sessionId: SESSION_ID,
+        sessionDir: '/tmp/fake',
+        manifestPath: '/tmp/fake/manifest.json',
+        messagesPath: '/tmp/fake/messages.jsonl',
+        createdAt: 1000,
+        updatedAt: 57753,
+        dirtyMark: '0',
+        mtimeMs: 57753,
+        size: 100,
+      },
+      messages,
+    );
+    // 主模型 token 口径保持不变，不受 advisor 自报 30905/2472 污染
+    expect(info.total_input).toBe(100);
+    expect(info.total_output).toBe(50);
+    expect(info.total_cache_read).toBe(200);
+    expect(info.total_tokens).toBe(350);
   });
 });

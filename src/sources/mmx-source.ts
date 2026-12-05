@@ -34,6 +34,7 @@ import {
   getMmxSession,
   mmxTextOf,
   mmxUserText,
+  isMmxSystemUserMessage,
   extractWorkspaceDir,
   type MmxSessionItem,
   type MmxMessageEnvelope,
@@ -53,6 +54,7 @@ import {
 } from './utils';
 import { buildActivitySpanFromUnifiedMessages } from './usage-by-day';
 import { createTimingLists, summarizeTimingLists } from '../lib/timing-stats';
+import { parseAdvisorDetails } from './advisor-details';
 
 // ==================== title ====================
 
@@ -140,11 +142,63 @@ export function convertMmxMessages(
     // mmx 只落盘发起时刻；completed 兜底 = created，避免造出假的调用时长
     const created = msgMs;
 
+    if (m.role === 'compactionSummary') {
+      const header = typeof m.tokensBefore === 'number' && m.tokensBefore > 0
+        ? `[Context Compacted] (${m.tokensBefore.toLocaleString('en-US')} tokens before)`
+        : '[Context Compacted]';
+      const text = [header, m.summary || ''].filter(Boolean).join('\n');
+      out.push({
+        info: {
+          id: envId,
+          sessionID: sessionId,
+          role: 'assistant',
+          parentID: lastUserId,
+          time: { created, completed: created },
+          path: { cwd: fallbackCwd, root: '' },
+          compaction: true,
+          finish: 'stop',
+        } as any,
+        parts: [{
+          id: newPartId(envId, 't'),
+          type: 'text',
+          text,
+          sessionID: sessionId,
+          messageID: envId,
+        }],
+      });
+      continue;
+    }
+
     if (m.role === 'user') {
       const full = mmxTextOf(m);
-      const text = mmxUserText(m);
       const cwd = !fallbackCwd ? extractWorkspaceDir(full) : undefined;
+      if (isMmxSystemUserMessage(m)) {
+        // 系统注入的 <background-task-finished> 作为合成事件挂在上一条真实 user 下，不污染 userParts/title
+        if (full.includes('<background-task-finished>')) {
+          out.push({
+            info: {
+              id: envId,
+              sessionID: sessionId,
+              role: 'assistant',
+              parentID: lastUserId,
+              time: { created, completed: created },
+              path: { cwd: cwd || fallbackCwd, root: '' },
+              synthetic: true,
+              syntheticKind: 'task-result',
+            } as any,
+            parts: [{
+              id: newPartId(envId, 't'),
+              type: 'text',
+              text: full.trim(),
+              sessionID: sessionId,
+              messageID: envId,
+            }],
+          });
+        }
+        continue;
+      }
 
+      const text = mmxUserText(m);
       const parts: any[] = [];
       if (text) {
         parts.push({
@@ -193,6 +247,17 @@ export function convertMmxMessages(
             part.state.output = text;
             part.state.status = isError ? 'error' : 'completed';
             if (msgMs) part.state.time = { ...(part.state.time || {}), end: msgMs };
+            // 仅对 advisor 提取结构化 details（避免把 read/bash/edit 的大 payload 塞进统一协议）
+            const toolName = String(part.tool || m.toolName || '').toLowerCase();
+            if (toolName === 'advisor') {
+              const advisorDetails = parseAdvisorDetails(m.details);
+              if (advisorDetails) {
+                part.state.metadata = {
+                  ...part.state.metadata,
+                  advisor: advisorDetails,
+                };
+              }
+            }
           }
         }
       }
@@ -371,6 +436,8 @@ async function getMmxSessionStats(
     cost_is_partial?: boolean;
     usage_is_incomplete?: boolean;
     insert_count?: number;
+    compact_count?: number;
+    time_compacting?: number;
     usage_by_model?: Array<{
       provider: string;
       model: string;
@@ -419,6 +486,8 @@ async function getMmxSessionStats(
 
     const stats: typeof emptyStats & {
       max_context_tokens?: number;
+      compact_count?: number;
+      time_compacting?: number;
       usage_by_model?: Array<{
         provider: string;
         model: string;
@@ -496,7 +565,7 @@ async function getMmxSessionStats(
         .filter((p: any) => p.type === 'text' || p.type === 'reasoning')
         .map((p: any) => p.text)
         .filter(Boolean);
-      if (texts.length) {
+      if (texts.length && !(um.info as any).synthetic) {
         textParts.push({
           role,
           text: texts.join('\n'),
@@ -523,6 +592,13 @@ async function getMmxSessionStats(
     stats.total_tokens = stats.total_input + stats.total_cache_read + stats.total_output;
     stats.models_used = Array.from(models).join(',');
     stats.max_context_tokens = maxContextFromUnifiedMessages(messages) || undefined;
+
+    // compaction 合成消息 → compact 次数与最近一次压缩时间
+    const compactMsgs = messages.filter((m) => (m.info as any).compaction);
+    if (compactMsgs.length) {
+      stats.compact_count = compactMsgs.length;
+      stats.time_compacting = compactMsgs[compactMsgs.length - 1].info.time?.created;
+    }
 
     // mmx 未落盘调用完成时刻 → latency/tps 一律不采样（summarizeTimingLists 返回空）
     const timingSummary = summarizeTimingLists(timingLists);
@@ -668,6 +744,7 @@ export async function convertMmxSession(
     usage_by_model: stats.usage_by_model,
     session_status,
     insert_count: stats.insert_count || undefined,
+    ...(stats.compact_count ? { compact_count: stats.compact_count, time_compacting: stats.time_compacting } : {}),
     last_message_tokens: stats.last_message_tokens,
     max_context_tokens: stats.max_context_tokens,
     last_message: stats.last_message,

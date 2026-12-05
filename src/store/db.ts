@@ -107,6 +107,14 @@ function migrateIfNeeded(db: any): void {
     }
   }
 
+  // v9 → v10：tool_calls.details（advisor 等工具结构化明细；老行留 NULL，可 --build --full 重建）；以列存在性为准
+  {
+    const cols = tableColumns(db, 'tool_calls');
+    if (!cols.has('details')) {
+      db.exec('ALTER TABLE tool_calls ADD COLUMN details JSON');
+    }
+  }
+
   if (cur >= SCHEMA_VERSION) return;
 
   db.prepare(

@@ -72,6 +72,7 @@ import {
   summarizeSessionTimingFromMessages,
   type TraceExportFormat,
 } from './session-trace';
+import { summarizeAdvisorFromMessages } from '../sources/advisor-details';
 import { buildHandoff, buildHandoffNextCommands, formatHandoffMarkdown } from './session-handoff';
 import { buildDigest, formatDigestMarkdown } from './session-digest';
 import {
@@ -1706,6 +1707,7 @@ async function cmdDetail(args: CliArgs) {
           ? 'messages'
           : null,
     };
+    const advisor = summarizeAdvisorFromMessages(detail.messages);
 
     const payload: Record<string, unknown> = {
       ok: true,
@@ -1716,6 +1718,7 @@ async function cmdDetail(args: CliArgs) {
       editDiffs: detail.editDiffs,
       pricing: detail.pricing ?? null,
       timing,
+      ...(advisor ? { advisor } : {}),
       message_count: detail.messages?.length ?? 0,
       messages_returned: args.messages ? messages.length : 0,
       shape: {
@@ -1780,6 +1783,7 @@ async function cmdTrace(args: CliArgs) {
 
     const turns = summarizeTraceTurns(steps);
     const tool_summary = summarizeTraceTools(steps);
+    const advisor = summarizeAdvisorFromMessages(detail.messages);
     const timing = summarizeSessionTimingFromMessages(detail.messages);
     const format = resolveExportFormat(args, 'json');
 
@@ -1796,6 +1800,7 @@ async function cmdTrace(args: CliArgs) {
       message_count: detail.messages?.length ?? 0,
       step_count: steps.length,
       tool_summary,
+      ...(advisor ? { advisor } : {}),
       turns,
       timing,
       editDiffs: detail.editDiffs,
@@ -2274,7 +2279,7 @@ const TABLE_SEMANTICS: Record<string, string> = {
   usage_by_day:
     '一行一 (session, day); day 为 YYYY-MM-DD(按消息时间归天, 与 list --days 的 last_active_at 口径不同); usage_by_model 是 JSON 数组, 查库需 json_each 展开',
   tool_calls:
-    '一行一 tool call(tool-calls --build 物化); msg_idx = 统一 messages 数组下标, 同一 msg_idx 多条 = 一个 assistant message 内的并行调用; created_at 为 ms epoch; dur_ms 为 tool 耗时(源侧无耗时信息为 NULL)',
+    '一行一 tool call(tool-calls --build 物化); msg_idx = 统一 messages 数组下标, 同一 msg_idx 多条 = 一个 assistant message 内的并行调用; created_at 为 ms epoch; dur_ms 为 tool 耗时(优先 details.durationMs, 无耗时信息为 NULL); details 为 JSON(advisor 等结构化明细, 无则为 NULL)',
   prompts: '缓存 user prompts; origin = insert/queued/interrupt(普通轮次为 NULL)',
   skill_reads: '一行一 skill 命中(Skill tool 调用 + read 类工具命中 skills/<name>/); reads 为 JSON 列',
   session_texts:

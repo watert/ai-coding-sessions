@@ -6,6 +6,12 @@
 
 import { classifySoftToolError } from '../sources/tool-error-soft';
 import {
+  extractToolDetailsFromPart,
+  formatAdvisorModel,
+  resolveToolDurationMs,
+  type AdvisorCallDetails,
+} from '../sources/advisor-details';
+import {
   createTimingLists,
   pushAssistantTimingSample,
   summarizeTimingLists,
@@ -38,6 +44,10 @@ export interface TraceToolRow {
   name: string;
   status: string;
   callID?: string;
+  /** tool 执行耗时 ms（优先取 details.durationMs，其次 state.time 差值） */
+  dur_ms?: number | null;
+  /** advisor 等工具的自报明细（模型/outcome/token/durationMs） */
+  details?: AdvisorCallDetails;
   input_len?: number;
   output_len?: number;
   input_preview?: string;
@@ -369,10 +379,14 @@ function extractTools(parts: any[], opts: TraceBuildOptions): TraceToolRow[] {
     const input = p.state?.input ?? p.input ?? p.args;
     const output = p.state?.output ?? p.output ?? p.result;
     const error = p.state?.error ?? p.error;
+    const details = extractToolDetailsFromPart(p);
+    const durMs = resolveToolDurationMs(p, details);
     const row: TraceToolRow = {
       name,
       status,
       callID: p.callID || p.callId || p.toolCallId || undefined,
+      ...(durMs != null ? { dur_ms: durMs } : {}),
+      ...(details ? { details } : {}),
       input_len: lenOf(input),
       output_len: lenOf(output),
     };
@@ -827,6 +841,14 @@ export function formatTraceMarkdown(
     const tools = s.tools.length
       ? s.tools.map((t) => {
         const mark = t.soft ? '~' : /error|fail/i.test(t.status) ? '!' : '';
+        if (t.details) {
+          const bits = [
+            formatAdvisorModel(t.details),
+            t.details.outcome,
+            t.dur_ms != null ? `${t.dur_ms}ms` : null,
+          ].filter(Boolean);
+          return `${mark}${t.name}:${t.status}${bits.length ? `(${bits.join('/')})` : ''}`;
+        }
         return `${mark}${t.name}:${t.status}`;
       }).join(', ')
       : '—';

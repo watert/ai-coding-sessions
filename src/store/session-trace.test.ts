@@ -406,4 +406,49 @@ describe('P2: timing · tool-errors · export', () => {
     expect(inferTraceFormat('x.json')).toBe('json');
     expect(inferTraceFormat(null)).toBe('json');
   });
+
+  test('buildTraceSteps + formatTraceMarkdown 优先 details.durationMs 并展示 advisor 明细', () => {
+    const msgs = [
+      { info: { id: 'u1', role: 'user', time: { created: 1000 } }, parts: [{ type: 'text', text: 'review' }] },
+      {
+        info: { id: 'a1', role: 'assistant', parentID: 'u1', time: { created: 2000, completed: 2000 } },
+        parts: [
+          {
+            type: 'tool',
+            tool: 'advisor',
+            callID: 'adv-1',
+            state: {
+              status: 'completed',
+              input: {},
+              output: 'ok',
+              time: { start: 2000, end: 57753 },
+              metadata: {
+                advisor: {
+                  providerId: 'minimax',
+                  modelId: 'MiniMax-M4',
+                  durationMs: 27991,
+                  inputTokens: 30905,
+                  outputTokens: 2472,
+                  outcome: 'advice',
+                },
+              },
+            },
+          },
+        ],
+      },
+    ];
+    const steps = buildTraceSteps(msgs, { tool: 'advisor' });
+    expect(steps[1].tools[0].dur_ms).toBe(27991);
+    expect(steps[1].tools[0].details).toEqual({
+      providerId: 'minimax',
+      modelId: 'MiniMax-M4',
+      durationMs: 27991,
+      inputTokens: 30905,
+      outputTokens: 2472,
+      outcome: 'advice',
+    });
+
+    const md = formatTraceMarkdown(steps, { source: 'mmx', id: 's-adv' });
+    expect(md).toContain('advisor:completed(minimax/MiniMax-M4/advice/27991ms)');
+  });
 });

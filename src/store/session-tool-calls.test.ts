@@ -3,10 +3,12 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { initStoreDb, closeStoreDb } from './db';
+import { initStoreDb, closeStoreDb, getStoreDb } from './db';
+import { SCHEMA_VERSION } from './schema';
 import { extractToolCalls, queryToolCallsBySession, replaceToolCalls, getToolCallsBuiltAt, dominantModelKey, toolCallDay, toolCallHeader } from './session-tool-calls';
 import type { UnifiedSessionDetail, UnifiedSessionInfo } from '../sources/types';
 
@@ -134,6 +136,43 @@ describe('tool call 耗时 (dur_ms)', () => {
     const back = queryToolCallsBySession('opencode', 's-dur');
     expect(back.map((r) => r.dur_ms)).toEqual([2000, null]);
   });
+
+  test('details.durationMs 优先于 state.time 且 details 落库读回一致', () => {
+    const advisorDetails = {
+      providerId: 'minimax',
+      modelId: 'MiniMax-M4',
+      durationMs: 27991,
+      inputTokens: 30905,
+      outputTokens: 2472,
+      outcome: 'advice',
+    };
+    const rows = extractToolCalls([
+      msg({ role: 'user', id: 'u1' }, [{ type: 'text', text: 'go' }]),
+      msg(
+        { role: 'assistant', id: 'a1', parentID: 'u1' },
+        [
+          {
+            type: 'tool',
+            tool: 'advisor',
+            state: {
+              status: 'completed',
+              input: {},
+              output: 'advice',
+              time: { start: 1000, end: 56753 },
+              metadata: { advisor: advisorDetails },
+            },
+          },
+        ],
+      ),
+    ]);
+    expect(rows[0].dur_ms).toBe(27991);
+    expect(rows[0].details).toEqual(advisorDetails);
+
+    replaceToolCalls('mmx', 's-adv', rows, 1_700_000_500_000);
+    const back = queryToolCallsBySession('mmx', 's-adv');
+    expect(back[0].dur_ms).toBe(27991);
+    expect(back[0].details).toEqual(advisorDetails);
+  });
 });
 
 describe('tool call 行归因 (model / day)', () => {
@@ -177,5 +216,43 @@ describe('tool call 行归因 (model / day)', () => {
 
   test('toolCallHeader 带主导模型（导出行脱离上下文仍可归因）', () => {
     expect(toolCallHeader(withDay).model).toBe('opencode-go/deepseek-flash');
+  });
+
+  test('老缓存 v9 (无 details 列) 平滑迁移到 v10 且保留旧行', async () => {
+    const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-v9-'));
+    const legacyDbPath = path.join(legacyDir, 'legacy.sqlite');
+    const legacyMetaPath = path.join(legacyDir, 'legacy.meta.json');
+    try {
+      // 模拟 schema v9 的老库：tool_calls 含 dur_ms 但没有 details 列
+      const raw = new Database(legacyDbPath, { create: true });
+      raw.exec(`
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('schema_version', '9');
+        CREATE TABLE tool_calls (
+          source TEXT NOT NULL, session_id TEXT NOT NULL, idx INTEGER NOT NULL,
+          msg_idx INTEGER, turn INTEGER, tool TEXT NOT NULL, status TEXT, soft INTEGER,
+          input TEXT, input_len INTEGER, output_len INTEGER, dur_ms INTEGER,
+          error TEXT, created_at INTEGER, built_at INTEGER NOT NULL,
+          PRIMARY KEY (source, session_id, idx)
+        );
+        INSERT INTO tool_calls VALUES ('mmx', 's-old', 0, 1, 0, 'bash', 'completed', 0, '{}', 2, 5, 120, NULL, 1000, 2000);
+      `);
+      raw.close();
+
+      closeStoreDb();
+      await initStoreDb({ dbPath: legacyDbPath, metaPath: legacyMetaPath });
+      const db = getStoreDb();
+      const ver = db.prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).get() as { value: string };
+      expect(Number(ver.value)).toBe(SCHEMA_VERSION);
+
+      const oldRows = queryToolCallsBySession('mmx', 's-old');
+      expect(oldRows).toHaveLength(1);
+      expect(oldRows[0].dur_ms).toBe(120);
+      expect(oldRows[0].details).toBeUndefined();
+    } finally {
+      closeStoreDb();
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+      await initStoreDb({ dbPath: path.join(tmpDir, 'test.sqlite'), metaPath: path.join(tmpDir, 'test.meta.json') });
+    }
   });
 });

@@ -5,6 +5,7 @@
  */
 import dayjs from 'dayjs';
 import type { UnifiedSessionInfo } from '../sources/types';
+import { extractToolDetailsFromPart, resolveToolDurationMs, type AdvisorCallDetails } from '../sources/advisor-details';
 import type { SourceId } from './schema';
 import { getStoreDb } from './db';
 import { modelKeyOf } from './session-stats';
@@ -23,8 +24,10 @@ export interface ToolCallRecord {
   input: unknown;
   input_len: number;
   output_len: number | null;
-  /** tool 执行耗时 (ms; 源侧无耗时信息 → null) */
+  /** tool 执行耗时 (ms; 优先 details.durationMs, 其次 state.time 差值; 无信息 → null) */
   dur_ms: number | null;
+  /** 工具自报结构化明细（如 advisor 模型/outcome/token；无则省略） */
+  details?: AdvisorCallDetails | null;
   error: string | null;
   created_at: number | null;
 }
@@ -82,11 +85,9 @@ export function extractToolCalls(
       const inputLen = input == null ? 0 : typeof input === 'string' ? input.length : safeStringify(input).length;
       const output = p.state?.output ?? p.output ?? p.result;
       const error = p.state?.error ?? p.error;
-      // tool 耗时: state.time{start,end}（pi 由 toolResult.durationMs 回填 / opencode v1 part.time / v2 content.time 归一）
-      const rawTime = p.state?.time;
-      const tStart = typeof rawTime?.start === 'number' ? rawTime.start : null;
-      const tEnd = typeof rawTime?.end === 'number' ? rawTime.end : null;
-      const durMs = tStart != null && tEnd != null && tEnd >= tStart ? tEnd - tStart : null;
+      const details = extractToolDetailsFromPart(p);
+      // tool 耗时: 优先自报 details.durationMs（如 advisor）, 否则回退 state.time{start,end}
+      const durMs = resolveToolDurationMs(p, details);
 
       // soft 分类: metadata 优先, 否则 error/短 output 文本启发（与 tool-error-soft 同口径入口）
       const meta = p?.state?.metadata || p?.metadata || {};
@@ -107,6 +108,7 @@ export function extractToolCalls(
         input_len: inputLen,
         output_len: output == null ? null : typeof output === 'string' ? output.length : safeStringify(output).length,
         dur_ms: durMs,
+        ...(details ? { details } : {}),
         error: error == null ? null : typeof error === 'string' ? error.slice(0, 2000) : safeStringify(error).slice(0, 2000),
         created_at: typeof createdAt === 'number' ? createdAt : null,
       };
@@ -134,8 +136,8 @@ export function replaceToolCalls(
   const tx = db.transaction(() => {
     db.prepare('DELETE FROM tool_calls WHERE source = ? AND session_id = ?').run(source, sessionId);
     const ins = db.prepare(
-      `INSERT INTO tool_calls (source, session_id, idx, msg_idx, turn, tool, status, soft, input, input_len, output_len, dur_ms, error, created_at, built_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tool_calls (source, session_id, idx, msg_idx, turn, tool, status, soft, input, input_len, output_len, dur_ms, details, error, created_at, built_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const r of rows) {
       ins.run(
@@ -151,6 +153,7 @@ export function replaceToolCalls(
         r.input_len,
         r.output_len,
         r.dur_ms,
+        r.details != null ? safeStringify(r.details) : null,
         r.error,
         r.created_at,
         builtAt,
@@ -227,25 +230,29 @@ export function queryToolCallsBySession(
     params.push(filters.status);
   }
   if (filters.noSoft) where.push('soft = 0');
-  const sql = `SELECT idx, msg_idx, turn, tool, status, soft, input, input_len, output_len, dur_ms, error, created_at
+  const sql = `SELECT idx, msg_idx, turn, tool, status, soft, input, input_len, output_len, dur_ms, details, error, created_at
                FROM tool_calls WHERE ${where.join(' AND ')} ORDER BY idx ASC`;
   const rows = db.prepare(sql).all(...params) as any[];
-  return rows.map((r) => ({
-    source,
-    session_id: sessionId,
-    idx: r.idx,
-    msg_idx: r.msg_idx,
-    turn: r.turn,
-    tool: r.tool,
-    status: r.status,
-    soft: !!r.soft,
-    input: tryParseJson(r.input),
-    input_len: r.input_len ?? 0,
-    output_len: r.output_len,
-    dur_ms: r.dur_ms,
-    error: r.error,
-    created_at: r.created_at,
-  }));
+  return rows.map((r) => {
+    const details = r.details != null ? (tryParseJson(r.details) as AdvisorCallDetails) : undefined;
+    return {
+      source,
+      session_id: sessionId,
+      idx: r.idx,
+      msg_idx: r.msg_idx,
+      turn: r.turn,
+      tool: r.tool,
+      status: r.status,
+      soft: !!r.soft,
+      input: tryParseJson(r.input),
+      input_len: r.input_len ?? 0,
+      output_len: r.output_len,
+      dur_ms: r.dur_ms,
+      ...(details != null ? { details } : {}),
+      error: r.error,
+      created_at: r.created_at,
+    };
+  });
 }
 
 /** 物化表存的 JSON 文本还原成对象 (jq/python 直用) */
