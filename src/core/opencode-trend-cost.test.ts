@@ -253,6 +253,8 @@ describe('reconcileTokenStatsWithSessionPricing', () => {
     expect(fixed.cacheReadTokens).toBe(14_908_544);
     expect(fixed.inputTokens).toBe(292130);
     expect(fixed.outputTokens).toBe(101266);
+    expect(raw.cacheRate).toBeCloseTo(1000 / (100 + 1000), 6);
+    expect(fixed.cacheRate).toBeCloseTo(14_908_544 / (292130 + 14_908_544), 6);
     expect(fixed.totalTokens).toBe(292130 + 101266 + 14_908_544);
     expect(fixed.inputCost).toBeCloseTo(0.58426, 6);
     expect(fixed.outputCost).toBeCloseTo(0.607596, 6);

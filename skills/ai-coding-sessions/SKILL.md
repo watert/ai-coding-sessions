@@ -2,7 +2,7 @@
 name: ai-coding-sessions
 description: 查询、分析、导出本地 AI Coding Sessions（opencode / claude / kimi / grok / codex / zcode / workbuddy / cursor / pi / dsh / mmx / qoder / doubao）：会话列表/详情、轨迹 trace、handoff 跨 agent 续作摘要、prompts 导出、token/成本/TPS（按模型/按天聚合、模型×日交叉）、subagent 聚合、tool 失败排查、缓存 sync、弱标题/set-title 生成覆盖标题、skill 使用频次盘点 / 审计、会话正文导出（texts）。跨 session Token 看板用 token-stats；单价/models.dev 用 ai-model-pricing。
 metadata:
-  version: 1.14.0
+  version: 1.14.1
 ---
 
 # AI Coding Sessions
@@ -180,6 +180,7 @@ PY
 - `parent_id`：fork/subagent 父会话；`spawn_group_id`：同轮并发 subagent 组
 - 状态：`in-progress` | `done` | `error` | `aborted` | `unknown`
 - 详情 live：`info` + `messages` + `editDiffs` + 可选 `pricing`
+- **cacheRate**（TokenStats）：`cacheRead / (input + cacheRead + cacheWrite)`，不含 output。helper：`cacheHitRate()`
 - 缓存：**不存** `session.pricing`（存 `usage_by_model`，宿主可重计价）；detail/messages 不进 SQLite
 - **title overlay**：`title` = `custom_title || source_title`。`custom_title` 是缓存标注（Agent `set-title`），**sync 不覆盖**。列表/详情/resolve 都走 overlay。勿回写各 source 本地库（OpenCode 可用 `--write-source`）
 

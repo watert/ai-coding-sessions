@@ -208,10 +208,18 @@ export interface TokenTrendPoint {
   endCost?: TokenTrendCostBreakdown;
 }
 
+/** Prompt cache 命中率（0–1）。分母 = uncached input + cacheRead + cacheWrite，不含 output。 */
+export function cacheHitRate(input: number, cacheRead: number, cacheWrite = 0): number {
+  const cacheable = (input || 0) + (cacheRead || 0) + (cacheWrite || 0);
+  return cacheable > 0 ? (cacheRead || 0) / cacheable : 0;
+}
+
 export interface TokenStats {
   totalTokens: number; inputTokens: number; outputTokens: number;
   reasoningTokens: number; cacheReadTokens: number; cacheWriteTokens: number;
-  messageCount: number; cacheRate: number;
+  messageCount: number;
+  /** cacheRead / (input + cacheRead + cacheWrite)，不含 output */
+  cacheRate: number;
   msgAvgTotal: number; msgAvgInput: number; msgAvgOutput: number;
   msgAvgReasoning: number; msgAvgCacheRead: number; msgAvgCacheWrite: number;
   models: ModelUsage[]; totalSteps: number; avgStepsPerMsg: number;
@@ -369,7 +377,7 @@ export function mergeTokenStats(stats: (Partial<TokenStats> & { modelKey?: strin
   return {
     totalTokens, inputTokens: merged.inputTokens, outputTokens: merged.outputTokens,
     reasoningTokens: merged.reasoningTokens, cacheReadTokens: merged.cacheReadTokens, cacheWriteTokens: merged.cacheWriteTokens,
-    messageCount, cacheRate: totalTokens > 0 ? merged.cacheReadTokens / totalTokens : 0,
+    messageCount, cacheRate: cacheHitRate(merged.inputTokens, merged.cacheReadTokens, merged.cacheWriteTokens),
     msgAvgTotal: totalTokens / msgDivisor, msgAvgInput: merged.inputTokens / msgDivisor, msgAvgOutput: merged.outputTokens / msgDivisor,
     msgAvgReasoning: merged.reasoningTokens / msgDivisor, msgAvgCacheRead: merged.cacheReadTokens / msgDivisor, msgAvgCacheWrite: merged.cacheWriteTokens / msgDivisor,
     models: modelUsages, totalSteps: messageCount, avgStepsPerMsg: totalTokens / msgDivisor, avgMsgsPerUserMsg: 0,
@@ -524,7 +532,7 @@ export function reconcileTokenStatsWithSessionPricing(
     reasoningTokens,
     cacheReadTokens,
     cacheWriteTokens,
-    cacheRate: totalTokens > 0 ? cacheReadTokens / totalTokens : 0,
+    cacheRate: cacheHitRate(inputTokens, cacheReadTokens, cacheWriteTokens),
     msgAvgTotal: totalTokens / msgDivisor,
     msgAvgInput: inputTokens / msgDivisor,
     msgAvgOutput: outputTokens / msgDivisor,
@@ -711,7 +719,7 @@ export function getOverallStats(messages: OpenCodeMessage[]): TokenStats {
   const result: TokenStats = {
     totalTokens, inputTokens: merged.inputTokens, outputTokens: merged.outputTokens,
     reasoningTokens: merged.reasoningTokens, cacheReadTokens: merged.cacheReadTokens, cacheWriteTokens: merged.cacheWriteTokens,
-    messageCount, cacheRate: totalTokens > 0 ? merged.cacheReadTokens / totalTokens : 0,
+    messageCount, cacheRate: cacheHitRate(merged.inputTokens, merged.cacheReadTokens, merged.cacheWriteTokens),
     msgAvgTotal: totalTokens / msgDivisor, msgAvgInput: merged.inputTokens / msgDivisor, msgAvgOutput: merged.outputTokens / msgDivisor,
     msgAvgReasoning: merged.reasoningTokens / msgDivisor, msgAvgCacheRead: merged.cacheReadTokens / msgDivisor, msgAvgCacheWrite: merged.cacheWriteTokens / msgDivisor,
     models: modelUsages, totalSteps: userMsgCount, avgStepsPerMsg: totalTokens / (userMsgCount || 1),
