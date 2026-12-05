@@ -44,8 +44,11 @@ describe('kimi usage 归步与 decode TPS', () => {
   });
 
   test('output 装不进可见文本时，decode 分子改用可见内容粗估', () => {
-    const msg = {
+    const msg: KimiMessageItem = {
+      uuid: 'u1',
+      sessionId: 'session_decode',
       role: 'assistant',
+      timestamp: 1_000,
       usage: { inputOther: 1, output: 1269, inputCacheRead: 0, inputCacheCreation: 0 },
       streamDurationMs: 268,
       parts: [
@@ -54,7 +57,7 @@ describe('kimi usage 归步与 decode TPS', () => {
       ],
       toolCalls: [],
       text: '',
-    } as KimiMessageItem;
+    };
     const tokens = kimiDecodeOutputTokens(msg);
     expect(tokens).toBeGreaterThan(0);
     expect(tokens).toBeLessThan(100);
@@ -66,7 +69,7 @@ describe('kimi usage 归步与 decode TPS', () => {
       usage: { inputOther: 1, output: 1993, inputCacheRead: 0, inputCacheCreation: 0 },
       streamDurationMs: 6179,
       parts: [{ type: 'text', text: '读完了这段点评正文'.repeat(250) }],
-    } as KimiMessageItem;
+    };
     expect(kimiDecodeOutputTokens(prose)).toBe(1993);
   });
 });
