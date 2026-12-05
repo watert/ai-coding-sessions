@@ -17,6 +17,7 @@ import {
   convertAntigravityStepsToMessages,
   extractAntigravityUserText,
   getAntigravitySessionDetail,
+  parseAntigravitySystemMessage,
   splitAntigravityModelEffort,
 } from './antigravity-source';
 import { AI_MODEL_PRICING_TABLE } from '../core/model-pricing';
@@ -99,6 +100,172 @@ describe('antigravity source', () => {
     expect(toolPart.tool).toBe('read_file');
     expect(toolPart.state.status).toBe('completed');
     expect(toolPart.state.time.end - toolPart.state.time.start).toBe(2000);
+  });
+
+  test('parseAntigravitySystemMessage: 剥外壳 + 区分父会话指令 / 后台任务结果', () => {
+    const parent = `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T08:24:36Z sender=0266bdcb-c965-4b97-a9bd-b52598535c0a priority=MESSAGE_PRIORITY_HIGH content=只做本件事 sender=正文里的假字段\n</SYSTEM_MESSAGE>`;
+    expect(parseAntigravitySystemMessage(parent)).toEqual({
+      sender: '0266bdcb-c965-4b97-a9bd-b52598535c0a',
+      taskId: undefined,
+      content: '只做本件事 sender=正文里的假字段',
+    });
+
+    const task = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T08:25:24Z sender=9b3e6594/task-15 priority=MESSAGE_PRIORITY_HIGH content=Task id "9b3e6594/task-15" finished with result:\nok\n</SYSTEM_MESSAGE>`;
+    expect(parseAntigravitySystemMessage(task)).toEqual({
+      sender: '9b3e6594/task-15',
+      taskId: 'task-15',
+      content: 'Task id "9b3e6594/task-15" finished with result:\nok',
+    });
+
+    // 无 [Message] 头的纯系统提示
+    expect(parseAntigravitySystemMessage('<SYSTEM_MESSAGE>\n环境信息\n</SYSTEM_MESSAGE>')).toEqual({
+      sender: undefined,
+      taskId: undefined,
+      content: '环境信息',
+    });
+    expect(parseAntigravitySystemMessage(undefined).content).toBe('');
+  });
+
+  test('subagent 会话（无 USER_INPUT）：父指令合成 user 消息 + 后台任务结果回填', () => {
+    const steps: AntigravityTranscriptStep[] = [
+      {
+        step_index: 0,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-05T08:24:36Z',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T08:24:36Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=只读评估 Kimi 额度\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-05T08:24:38Z',
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 100,
+        output_tokens: 20,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 1' } }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-05T08:24:40Z',
+        content:
+          'Created At: 2026-12-05T16:24:40+08:00\nTool is running as a background task with task id: conv-1/task-15\nTask Description: sleep 1',
+      },
+      {
+        step_index: 3,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-05T08:25:24Z',
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T08:25:24Z sender=conv-1/task-15 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv-1/task-15" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>',
+      },
+      // 无主 GENERIC（没有对应 tool_calls）：保留原文而非丢弃
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-05T08:25:30Z',
+        content: 'Created At: 2026-12-05T16:25:30+08:00\nCompleted At: 2026-12-05T16:25:31+08:00\n孤儿输出',
+      },
+    ];
+
+    const msgs = convertAntigravityStepsToMessages('conv-1', steps, '/tmp');
+    expect(msgs.map((m) => m.info.role)).toEqual(['user', 'assistant', 'assistant']);
+
+    const userMsg = msgs[0] as any;
+    expect(userMsg.info.synthetic).toBe(true);
+    expect(userMsg.info.syntheticKind).toBe('parent-instruction');
+    expect(userMsg.info.systemSender).toBe('parent-1');
+    expect(userMsg.parts[0].text).toBe('只读评估 Kimi 额度');
+
+    const toolPart = (msgs[1].parts as any[]).find((p) => p.type === 'tool');
+    expect(toolPart.state.status).toBe('completed');
+    expect(toolPart.state.output).toContain('Command exited with code 0.');
+    expect(toolPart.state.time.end).toBe(Date.parse('2026-12-05T08:25:24Z'));
+
+    const orphan = msgs[2] as any;
+    expect(orphan.info.syntheticKind).toBe('orphan-tool-result');
+    expect(orphan.parts[0].text).toContain('孤儿输出');
+  });
+
+  test('subagent 会话 title 兜底：DB 无 title 时用父会话指令', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-ag-sub-'));
+    const prevHome = process.env.ANTIGRAVITY_HOME;
+    try {
+      process.env.ANTIGRAVITY_HOME = root;
+      const db = new Database(path.join(root, 'conversation_summaries.db'));
+      db.run(`CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT "",
+        preview TEXT NOT NULL DEFAULT "",
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time DATETIME NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT "",
+        source TEXT NOT NULL DEFAULT "",
+        project_id TEXT NOT NULL DEFAULT "",
+        agent_name TEXT NOT NULL DEFAULT "",
+        parent_conversation_id TEXT NOT NULL DEFAULT "",
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        last_user_input_time DATETIME NOT NULL
+      )`);
+      db.run(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+        'conv-sub-1',
+        '',
+        '',
+        2,
+        '2026-12-05T08:30:00Z',
+        '[]',
+        'IDLE',
+        '',
+        'proj-1',
+        'self',
+        'parent-1',
+        1,
+        '0001-01-01 00:00:00+00:00',
+      ]);
+      db.close();
+
+      const logsDir = path.join(root, 'brain', 'conv-sub-1', '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript_full.jsonl'),
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            created_at: '2026-12-05T08:24:36Z',
+            content:
+              '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T08:24:36Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=评估 Kimi K3.1 Pro 额度\n</SYSTEM_MESSAGE>',
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-05T08:24:40Z',
+            model: 'gemini-4-hydrogen-high',
+            input_tokens: 10,
+            output_tokens: 5,
+            content: '已完成',
+          }),
+        ].join('\n'),
+      );
+
+      const list = await listAntigravitySessions();
+      const info = await convertAntigravitySession(list[0]);
+      expect(info.title).toBe('评估 Kimi K3.1 Pro 额度');
+      expect(info.total_user_messages).toBe(1);
+      expect(info.parent_id).toBe('parent-1');
+    } finally {
+      closeAntigravityDb();
+      if (prevHome === undefined) delete process.env.ANTIGRAVITY_HOME;
+      else process.env.ANTIGRAVITY_HOME = prevHome;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test('DB + brain 双源扫描与详情转换', async () => {

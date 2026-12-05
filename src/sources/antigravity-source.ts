@@ -72,6 +72,63 @@ function parseGenericTiming(content?: string, fallbackEnd = 0): { start?: number
   return { start: start || undefined, end: end || undefined };
 }
 
+/** 后台任务 id（run_command 转后台时 GENERIC content 里的提示） */
+const BG_TASK_ID_RE = /background task with task id:\s*(\S+)/i;
+
+export interface AntigravitySystemMessage {
+  /** [Message] 头里的发送方：父会话 id，或 <conv>/task-15 形式的后台任务 */
+  sender?: string;
+  /** sender 形如 <conv>/task-15 时的任务号（task-15） */
+  taskId?: string;
+  content: string;
+}
+
+/**
+ * 解析 SYSTEM_MESSAGE 外壳：剥掉「The following is a <SYSTEM_MESSAGE>…」前缀 + <SYSTEM_MESSAGE> 标签 + [Message] 头。
+ * subagent 会话没有 USER_INPUT，任务指令与后台任务结果都走这里。
+ */
+export function parseAntigravitySystemMessage(raw?: string): AntigravitySystemMessage {
+  if (!raw) return { content: '' };
+  let body = raw.trim();
+  const inner = body.match(/<SYSTEM_MESSAGE>[ \t]*\n([\s\S]*?)(?:<\/SYSTEM_MESSAGE>\s*$|$)/);
+  if (inner) {
+    body = inner[1].trim();
+  } else {
+    const open = body.indexOf('<SYSTEM_MESSAGE>');
+    if (open >= 0) {
+      body = body.slice(open + '<SYSTEM_MESSAGE>'.length).replace(/<\/SYSTEM_MESSAGE>\s*$/, '').trim();
+    }
+  }
+  const head = body.match(/^\[Message\]\s+([\s\S]*)$/);
+  if (!head) return { content: body };
+  const meta = head[1];
+  // content= 之后是正文（可能含 sender= 字样），故只在 content= 之前的元信息段里取 sender
+  const contentAt = meta.search(/\bcontent=/);
+  const metaPart = contentAt >= 0 ? meta.slice(0, contentAt) : meta;
+  const content = contentAt >= 0 ? meta.slice(contentAt + 'content='.length).trim() : meta.trim();
+  const sender = metaPart.match(/\bsender=(\S+)/)?.[1];
+  const taskId = sender?.match(/\/(task-[^/\s]+)$/)?.[1];
+  return { sender, taskId, content };
+}
+
+/** 取出并注销后台任务对应的 tool part（完整 id 或 task-N 后缀都能匹配） */
+function takeBackgroundTask(map: Map<string, any>, key: string): any | undefined {
+  const direct = map.get(key);
+  if (direct) {
+    map.delete(key);
+    return direct;
+  }
+  const suffix = key.split('/').pop();
+  if (!suffix) return undefined;
+  for (const [k, part] of map) {
+    if (k === suffix || k.endsWith(`/${suffix}`)) {
+      map.delete(k);
+      return part;
+    }
+  }
+  return undefined;
+}
+
 function parseToolArgs(args: unknown): Record<string, any> {
   if (!args) return {};
   if (typeof args === 'object' && !Array.isArray(args)) return args as Record<string, any>;
@@ -93,14 +150,68 @@ export function convertAntigravityStepsToMessages(
 ): UnifiedMessage[] {
   const messages: UnifiedMessage[] = [];
   const pendingTools: any[] = [];
+  /** 后台任务 id → tool part，等 SYSTEM_MESSAGE 的 task result 回填（pendingTools 被清空也不丢） */
+  const backgroundTasks = new Map<string, any>();
   let lastAssistant: UnifiedMessage | null = null;
   let lastTs = 0;
+
+  /** 合成消息：SYSTEM_MESSAGE / 无主 GENERIC 等没有原生 message 承载的内容 */
+  const pushSynthetic = (
+    id: string,
+    role: 'user' | 'assistant',
+    text: string,
+    ts: number,
+    extra: Record<string, any>,
+  ) => {
+    messages.push({
+      info: {
+        id,
+        sessionID: sessionId,
+        role,
+        time: { created: ts, completed: ts },
+        path: { cwd: directory, root: directory },
+        synthetic: true,
+        ...extra,
+      } as any,
+      parts: [{ id: `${id}_txt`, sessionID: sessionId, messageID: id, type: 'text', text } as any],
+    });
+  };
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     const ts = parseStepMs(step.created_at, lastTs || Date.now());
     lastTs = ts;
     const msgId = `ag_${sessionId}_${step.step_index ?? i}`;
+
+    if (step.type === 'SYSTEM_MESSAGE') {
+      const parsed = parseAntigravitySystemMessage(step.content);
+      if (!parsed.content) continue;
+      if (parsed.taskId) {
+        // 后台任务完成通知 → 回填对应 tool output（此前 RUNNING 的 GENERIC 只是启动提示）
+        const toolPart = takeBackgroundTask(backgroundTasks, parsed.sender || parsed.taskId);
+        if (toolPart) {
+          toolPart.state.status = 'completed';
+          toolPart.state.output = parsed.content;
+          toolPart.state.time = { start: toolPart.state.time?.start ?? ts, end: ts };
+          continue;
+        }
+        pushSynthetic(msgId, 'assistant', parsed.content, ts, {
+          systemSender: parsed.sender,
+          syntheticKind: 'task-result',
+        });
+        continue;
+      }
+      if (parsed.sender) {
+        // 父会话 / 其它 agent 经 send_message 发来的指令：subagent 会话没有 USER_INPUT，只能合成 user 消息
+        pushSynthetic(msgId, 'user', parsed.content, ts, {
+          systemSender: parsed.sender,
+          syntheticKind: 'parent-instruction',
+        });
+        continue;
+      }
+      pushSynthetic(msgId, 'assistant', parsed.content, ts, { syntheticKind: 'system' });
+      continue;
+    }
 
     if (step.type === 'USER_INPUT') {
       pendingTools.length = 0;
@@ -185,9 +296,25 @@ export function convertAntigravityStepsToMessages(
       continue;
     }
 
-    if (step.type === 'GENERIC' && pendingTools.length > 0) {
+    if (step.type === 'GENERIC') {
+      if (pendingTools.length === 0) {
+        // 无主 tool 结果：不再静默丢弃，合成消息保留原文
+        if (step.content) {
+          pushSynthetic(msgId, 'assistant', step.content, ts, { syntheticKind: 'orphan-tool-result' });
+        }
+        continue;
+      }
       const toolPart = pendingTools.shift()!;
       const timing = parseGenericTiming(step.content, ts);
+      if (step.status === 'RUNNING') {
+        // 后台任务：此刻只有启动提示，结果在后续 SYSTEM_MESSAGE 里
+        toolPart.state.status = 'running';
+        if (step.content) toolPart.state.output = step.content;
+        toolPart.state.time = { start: timing.start ?? toolPart.state.time.start, end: undefined };
+        const bgTaskId = step.content?.match(BG_TASK_ID_RE)?.[1];
+        if (bgTaskId) backgroundTasks.set(bgTaskId, toolPart);
+        continue;
+      }
       const isErr = step.status === 'ERROR' || !!step.error;
       toolPart.state.status = isErr ? 'error' : 'completed';
       if (step.content) toolPart.state.output = step.content;
@@ -260,6 +387,7 @@ export async function convertAntigravitySession(
         text: textBody,
         startTime: info.time?.created,
         endTime: info.time?.completed || info.time?.created,
+        ...(info.synthetic ? { synthetic: true, syntheticKind: info.syntheticKind } : {}),
       });
     }
     for (const p of (m.parts || []) as any[]) {
@@ -283,7 +411,9 @@ export async function convertAntigravitySession(
   const time_created = activity.first_active_at_iso
     ? new Date(activity.first_active_at_iso).getTime()
     : item.createdAt;
-  const firstUserTitle = userParts[0]?.text?.slice(0, 80);
+  // subagent 会话 DB title/preview 为空且无 USER_INPUT：退到父会话指令 / 首条合成消息
+  const firstUserTitle = userParts[0]?.text?.slice(0, 80)
+    || textParts.find((p: any) => p.synthetic)?.text?.slice(0, 80);
 
   return {
     id: item.sessionId,
