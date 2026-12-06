@@ -200,6 +200,7 @@ export function buildActivitySpanFromTimingStats(
     modelID?: string;
     input?: number;
     output?: number;
+    reasoning?: number;
     cacheRead?: number;
     cacheWrite?: number;
   }>,
@@ -214,7 +215,8 @@ export function buildActivitySpanFromTimingStats(
       modelID: s.modelID,
       tokens: {
         input: s.input || 0,
-        output: s.output || 0,
+        // OpenCode 的 output 不含 reasoning，合并为计费总输出以对齐 pi/mmx 与真实 API 扣费口径
+        output: (s.output || 0) + (s.reasoning || 0),
         cacheRead: s.cacheRead || 0,
         cacheWrite: s.cacheWrite || 0,
       },

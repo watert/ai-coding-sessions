@@ -160,6 +160,23 @@ describe('OpenCode SQLite (fixture)', () => {
     expect(sum.avg_latency_ms).toBe(OC_MULTI_EXPECT.avgLatencyMs);
   });
 
+  it('usage_by_day 与 list/detail 均将 reasoning 并入 output 计费', () => {
+    const expectedOut = OC_MULTI_STEPS.reduce((s, x) => s + x.output + x.reasoning, 0);
+    const expectedIn = OC_MULTI_STEPS.reduce((s, x) => s + x.input, 0);
+    const { list } = getSessionList(undefined, undefined, true);
+    const item = list.find((s) => s.session_id === OC_MULTI_SESSION_ID)!;
+    expect(item.usage_by_day).toHaveLength(1);
+    const day = item.usage_by_day![0];
+    expect(day.output).toBe(expectedOut);
+    expect(day.tokens).toBe(expectedIn + expectedOut);
+    expect(day.byModel?.[0]?.output).toBe(expectedOut);
+    expect(day.byModel?.[0]?.tokens).toBe(expectedIn + expectedOut);
+
+    // 标量列仍保持原始拆分语义（output=80, reasoning=270）
+    expect(item.total_output).toBe(OC_MULTI_STEPS.reduce((s, x) => s + x.output, 0));
+    expect(item.total_reasoning).toBe(OC_MULTI_STEPS.reduce((s, x) => s + x.reasoning, 0));
+  });
+
   it('不存在的 session 返回 null', () => {
     expect(getSessionDetail('non-existent-session-id')).toBeNull();
   });

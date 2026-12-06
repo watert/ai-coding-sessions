@@ -1064,7 +1064,7 @@ export function buildOpencodeListPost(input: OpencodeListPostInput): OpencodeLis
     .map(s => ({
       providerID: s.providerID,
       modelID: s.modelID!,
-      tokens: { input: s.input, output: s.output, cacheRead: s.cacheRead, cacheWrite: s.cacheWrite },
+      tokens: { input: s.input, output: s.output + s.reasoning, cacheRead: s.cacheRead, cacheWrite: s.cacheWrite },
     }));
 
   const fallbackLast = input.sessionUpdated || Date.now();
@@ -1779,7 +1779,7 @@ export function getSessionDetail(sessionId: string): OpenCodeSessionExport | nul
       modelID: m.info.modelID || m.info.model?.modelID!,
       tokens: {
         input: m.info.tokens?.input || 0,
-        output: m.info.tokens?.output || 0,
+        output: (m.info.tokens?.output || 0) + (m.info.tokens?.reasoning || 0),
         cacheRead: m.info.tokens?.cache?.read || 0,
         cacheWrite: m.info.tokens?.cache?.write || 0,
       },
