@@ -94,13 +94,12 @@ export const AI_MODEL_PRICING_TABLE: ModelPricing[] = [
     id: "minimax-m3.1-flash", name: "MiniMax M3.1 Flash", totalContext: "512K", maxOutput: "128K",
     priceCurrency: 'CNY', inputPrice: 1, outputPrice: 4, cacheReadPrice: 0.1,
   },
-  // MiniMax M4 官方国际站价(platform.minimax.io/docs/pricing/overview, 2026-12-03 发布当日):
-  // 输入 0.80 / 输出 3.10 / 缓存读 0.05(每百万 Token, USD); 官方未公布 cache write 与 max output
-  // 国内站人民币价(¥5/¥20/¥0.3)目前仅二手来源, 核实后再决定是否换成 CNY 静态价
+  // MiniMax M4 官方人民币站价(2026-12-03 发布): 输入 5 / 输出 20 / 缓存读 0.3(每百万 Token, CNY);
+  // 与 2026-12-05 M4 周额度 63 跳点实测权重 1:4:0.06 及 ¥60/周吻合(国际站为 USD 0.80/3.10/0.05)
   // 与 M3(2.1/8.4/0.42)、M3.1 Flash(1/4/0.1)均不同价, 勿别名过去
   {
     id: "minimax-m4", name: "MiniMax M4", totalContext: "1M", maxOutput: "unknown",
-    priceCurrency: 'USD', inputPrice: 0.8, outputPrice: 3.1, cacheReadPrice: 0.05,
+    priceCurrency: 'CNY', inputPrice: 5, outputPrice: 20, cacheReadPrice: 0.3,
   },
   {
     id: "minimax-m2.7", name: "MiniMax M2.7", totalContext: "204.8K", maxOutput: "131.1K",
