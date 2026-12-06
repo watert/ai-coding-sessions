@@ -531,14 +531,17 @@ function assignSpawnGroups(items: PiSessionItem[]): void {
   }
 }
 
-function loadPiSessionItems(opts?: { peekUser?: boolean }): PiSessionItem[] {
+function loadPiSessionItems(opts?: { peekUser?: boolean; since?: number; light?: boolean }): PiSessionItem[] {
   const files = walkSessionFiles(getPiSessionsRoot());
   const idByFile = new Map<string, string>();
   const pending: Array<{ file: PiFileHit; header: PiSessionHeader; stat: { mtimeMs: number; size: number } }> = [];
   for (const file of files) {
+    const stat = fileStat(file.filePath);
+    if (opts?.light && opts?.since != null && stat.mtimeMs > 0 && stat.mtimeMs < opts.since) {
+      continue;
+    }
     const header = readHeader(file.filePath);
     if (!header?.id) continue;
-    const stat = fileStat(file.filePath);
     idByFile.set(path.resolve(file.filePath), header.id);
     pending.push({ file, header, stat });
   }
@@ -569,12 +572,15 @@ function loadPiSessionItems(opts?: { peekUser?: boolean }): PiSessionItem[] {
   // pi-background-tasks delegate child session（runtime root 之外的另一条数据线）
   const runtimeRoot = resolvePiRuntimeRoot();
   for (const hit of walkDelegateFiles(runtimeRoot)) {
+    const stat = fileStat(hit.filePath);
+    if (opts?.light && opts?.since != null && stat.mtimeMs > 0 && stat.mtimeMs < opts.since) {
+      continue;
+    }
     const header = readHeader(hit.filePath);
     if (!header?.id) continue;
-    const stat = fileStat(hit.filePath);
     const cwd = header.cwd || '';
     // 标题用任务元数据里的 name；首条 user text 是 81KB 的 TASK SEED，取之无意义
-    const titleHint = readDelegateTaskName(runtimeRoot, hit.runDir, hit.taskId);
+    const titleHint = opts?.light ? undefined : readDelegateTaskName(runtimeRoot, hit.runDir, hit.taskId);
     out.push({
       sessionId: header.id,
       filePath: hit.filePath,
@@ -592,7 +598,7 @@ function loadPiSessionItems(opts?: { peekUser?: boolean }): PiSessionItem[] {
     });
   }
 
-  assignSpawnGroups(out);
+  if (!opts?.light) assignSpawnGroups(out);
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return out;
 }
@@ -603,8 +609,8 @@ function loadPiSessionItems(opts?: { peekUser?: boolean }): PiSessionItem[] {
  * 列出全部 pi session（解析首行 + stat；不读全文）
  * 含 pi-subagents sidecar 子会话（parentId 已填）
  */
-export async function listPiCodeSessions(): Promise<PiSessionItem[]> {
-  return loadPiSessionItems();
+export async function listPiCodeSessions(opts?: { since?: number; light?: boolean }): Promise<PiSessionItem[]> {
+  return loadPiSessionItems(opts);
 }
 
 /**

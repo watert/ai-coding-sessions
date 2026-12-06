@@ -444,8 +444,16 @@ export interface EnsureFreshPlan {
   ageMs: number | null;
 }
 
+/** 进程内各 source 最近一次通过脏检(clean)的时间；key = `${metaPath}|${source}` */
+const lastDirtyCheckAt = new Map<string, number>();
+
+/** 清理进程内脏检缓存（测试用） */
+export function resetFreshCheckCache(): void {
+  lastDirtyCheckAt.clear();
+}
+
 /**
- * per-source 闸：刚 sync 的源跳过 listRefs，热源不得挡其它源。
+ * per-source 闸：刚 sync 或刚通过脏检的源跳过 listRefs，热源不得挡其它源。
  * 旧 newest 早退会让热 grok/kimi 把 opencode 脏检饿死。
  */
 export function planEnsureFresh(opts: {
@@ -454,8 +462,9 @@ export function planEnsureFresh(opts: {
   now: number;
   maxAgeMs: number;
   minIntervalMs: number;
+  checkedAt?: Partial<Record<SourceId, number>>;
 }): EnsureFreshPlan {
-  const { sources, meta, now, maxAgeMs, minIntervalMs } = opts;
+  const { sources, meta, now, maxAgeMs, minIntervalMs, checkedAt } = opts;
   const oldest = oldestSourceSyncAt(meta, sources);
   const ageMs = oldest != null ? now - oldest : null;
   if (oldest == null) {
@@ -473,8 +482,9 @@ export function planEnsureFresh(opts: {
   const staleSet = new Set(staleSources);
   const checkSources = sources.filter((s) => {
     if (staleSet.has(s)) return false;
-    const t = meta.sources[s]?.last_sync_at;
-    return t == null || now - t >= minIntervalMs;
+    if (minIntervalMs === 0) return true;
+    const t = Math.max(meta.sources[s]?.last_sync_at ?? 0, checkedAt?.[s] ?? 0);
+    return t === 0 || now - t >= minIntervalMs;
   });
   if (!staleSources.length && !checkSources.length) {
     return { reason: 'min_interval', staleSources: [], checkSources: [], ageMs };
@@ -484,7 +494,7 @@ export function planEnsureFresh(opts: {
 
 /**
  * ensureFresh：
- * 1. minInterval：per-source。刚 sync 过的源跳过 listRefs（防 5s 轮询 thrash）
+ * 1. minInterval：per-source。刚 sync 或刚脏检干净的源跳过 listRefs（防 5s 轮询 thrash）
  * 2. TTL：per-source 过期的强制 sync（避免只刷 grok 导致 claude 永远不扫）
  * 3. 其余 source 用 listRefs 脏检测；只 sync 脏/过期源
  */
@@ -510,7 +520,12 @@ export async function ensureFresh(opts?: {
   const paths = await initStoreDb(opts?.sync);
   const meta = loadMeta(paths.metaPath);
   const sources = normalizeSources(opts?.sync?.source);
-  const plan = planEnsureFresh({ sources, meta, now: Date.now(), maxAgeMs, minIntervalMs });
+  const checkedAt: Partial<Record<SourceId, number>> = {};
+  for (const s of sources) {
+    const t = lastDirtyCheckAt.get(`${paths.metaPath}|${s}`);
+    if (t != null) checkedAt[s] = t;
+  }
+  const plan = planEnsureFresh({ sources, meta, now: Date.now(), maxAgeMs, minIntervalMs, checkedAt });
 
   /** 统一出口打点，避免每个 return 重复计时 */
   const done = (
@@ -540,7 +555,14 @@ export async function ensureFresh(opts?: {
   if (checkDirty && plan.checkSources.length) {
     const tScan = Date.now();
     dirtySources = await findDirtySources(opts?.sync, plan.checkSources);
-    freshDur('dirty-scan', Date.now() - tScan, {
+    const checkedNow = Date.now();
+    const dirtySet = new Set(dirtySources);
+    for (const s of plan.checkSources) {
+      if (!dirtySet.has(s)) {
+        lastDirtyCheckAt.set(`${paths.metaPath}|${s}`, checkedNow);
+      }
+    }
+    freshDur('dirty-scan', checkedNow - tScan, {
       sources: plan.checkSources.length,
       dirty: dirtySources.length,
     });

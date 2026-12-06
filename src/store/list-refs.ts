@@ -81,7 +81,7 @@ export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]>
   const batches = await Promise.all(
     sources.map(async (s) => {
       try {
-        return await listRefsForSource(s, light);
+        return await listRefsForSource(s, light, since);
       } catch (e) {
         console.warn(`[listRefs] ${s} failed:`, e);
         return [] as SessionRef[];
@@ -99,7 +99,7 @@ export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]>
   return out;
 }
 
-async function listRefsForSource(source: SourceId, light = false): Promise<SessionRef[]> {
+async function listRefsForSource(source: SourceId, light = false, since?: number): Promise<SessionRef[]> {
   const sem = SEMANTICS[source];
   switch (source) {
     case 'claude': {
@@ -185,7 +185,7 @@ async function listRefsForSource(source: SourceId, light = false): Promise<Sessi
     }
     case 'pi': {
       // light：脏检测只要 dirty_mark，走不 peek 正文的 listPiCodeSessions
-      const list = light ? await listPiCodeSessions() : await listPiSessionRefs();
+      const list = light ? await listPiCodeSessions({ since, light: true }) : await listPiSessionRefs();
       return list.map((s) => ({
         source,
         session_id: s.sessionId,
@@ -252,7 +252,7 @@ async function listRefsForSource(source: SourceId, light = false): Promise<Sessi
     }
     case 'opencode': {
       await initOpencodeDb();
-      return listOpencodeRefs();
+      return listOpencodeRefs(since);
     }
     default:
       return [];
@@ -305,14 +305,17 @@ function workbuddyDirtyMark(s: {
   return `v2|${ts}|j:${jsonlMark}|s:${subMark}`;
 }
 
-function listOpencodeRefs(): SessionRef[] {
+function listOpencodeRefs(since?: number): SessionRef[] {
   try {
     const db = getSqliteDb('opencode');
     // v2 起写入迁到 session_v2（session 停写）；脏检测必须跟着走，否则新会话永远检测不到
     if (getOpencodeSchemaVersion() !== 'v2') {
-      const rows = db
-        .prepare(`SELECT id, title, time_updated, time_created FROM session ORDER BY time_updated DESC`)
-        .all() as Array<{ id: string; title: string | null; time_updated: number; time_created: number }>;
+      const sql = since != null
+        ? `SELECT id, title, time_updated, time_created FROM session WHERE time_updated >= ? ORDER BY time_updated DESC`
+        : `SELECT id, title, time_updated, time_created FROM session ORDER BY time_updated DESC`;
+      const rows = (since != null
+        ? db.prepare(sql).all(since)
+        : db.prepare(sql).all()) as Array<{ id: string; title: string | null; time_updated: number; time_created: number }>;
       return rows.map((r) => ({
         source: 'opencode' as const,
         session_id: r.id,
@@ -324,17 +327,25 @@ function listOpencodeRefs(): SessionRef[] {
     }
     // v2 的 time_updated 不随消息流推进（subagent 全程冻结在 spawn 值），idle(完成/打断) 只写
     // time_idle；脏标记必须取三者最大，否则会话跑完/进行中都检测不到变化，状态永远卡在旧缓存
-    const rows = db
-      .prepare(
-        `SELECT s.id, s.title, s.time_created,
+    const sql = since != null
+      ? `SELECT s.id, s.title, s.time_created,
+           MAX(s.time_updated, COALESCE(s.time_idle, 0), COALESCE(m.max_msg, 0)) AS activity
+         FROM session_v2 s
+         LEFT JOIN (
+           SELECT session_id, MAX(time_created) AS max_msg FROM session_message WHERE time_created >= ? GROUP BY session_id
+         ) m ON m.session_id = s.id
+         WHERE s.time_updated >= ? OR COALESCE(s.time_idle, 0) >= ? OR m.max_msg IS NOT NULL
+         ORDER BY s.time_updated DESC`
+      : `SELECT s.id, s.title, s.time_created,
            MAX(s.time_updated, COALESCE(s.time_idle, 0), COALESCE(m.max_msg, 0)) AS activity
          FROM session_v2 s
          LEFT JOIN (
            SELECT session_id, MAX(time_created) AS max_msg FROM session_message GROUP BY session_id
          ) m ON m.session_id = s.id
-         ORDER BY s.time_updated DESC`,
-      )
-      .all() as Array<{ id: string; title: string | null; time_created: number; activity: number }>;
+         ORDER BY s.time_updated DESC`;
+    const rows = (since != null
+      ? db.prepare(sql).all(since, since, since)
+      : db.prepare(sql).all()) as Array<{ id: string; title: string | null; time_created: number; activity: number }>;
     return rows.map((r) => ({
       source: 'opencode' as const,
       session_id: r.id,

@@ -3,6 +3,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { activeDurationFromSession } from '../core/active-duration';
 import type { UnifiedSessionInfo } from '../sources/types';
 import type { UsageByModelEntry } from './schema';
 
@@ -89,12 +90,20 @@ export function extractUsageByModel(session: UnifiedSessionInfo): UsageByModelEn
   return [];
 }
 
-/** 列表 payload：剔除 pricing（缓存链路不固化价） */
+/** 列表 payload：剔除 pricing 与 textParts（缓存链路不固化价；剔除前若缺 active_duration_ms 则预存） */
 export function stripPricingForPayload(session: UnifiedSessionInfo): Record<string, unknown> {
-  const { pricing: _p, ...rest } = session as UnifiedSessionInfo & { pricing?: unknown };
+  const computedDuration =
+    session.active_duration_ms == null
+      ? activeDurationFromSession(session, { inProgress: false })
+      : null;
+  const { pricing: _p, textParts: _t, ...rest } = session as UnifiedSessionInfo & {
+    pricing?: unknown;
+    textParts?: unknown;
+  };
   const usage_by_model = extractUsageByModel(session);
   return {
     ...rest,
+    ...(computedDuration != null ? { active_duration_ms: computedDuration } : {}),
     usage_by_model,
   };
 }

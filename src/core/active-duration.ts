@@ -140,7 +140,7 @@ export function activeDurationFromSession(session: {
   const inProgress = opts.inProgress ?? session.session_status === 'in-progress';
   const fromEvents = sumUserPromptActiveMs(events, { ...opts, inProgress });
   if (fromEvents != null) return fromEvents;
-  if (!inProgress && typeof session.active_duration_ms === 'number' && Number.isFinite(session.active_duration_ms)) {
+  if (typeof session.active_duration_ms === 'number' && Number.isFinite(session.active_duration_ms)) {
     return session.active_duration_ms;
   }
   return null;

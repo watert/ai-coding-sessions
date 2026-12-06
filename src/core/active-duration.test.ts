@@ -100,4 +100,12 @@ describe('user prompt active duration', () => {
       ],
     })).toBe(9_000 + 4_000);
   });
+
+  it('无 textParts 且 in-progress 时回退返回预存 active_duration_ms', () => {
+    expect(activeDurationFromSession({
+      session_status: 'in-progress',
+      active_duration_ms: 12_345,
+      userParts: [{ role: 'user', startTime: 1_000 }],
+    })).toBe(12_345);
+  });
 });

@@ -223,6 +223,28 @@ describe('upsert + query', () => {
     expect((found as any).usage_by_model?.length).toBeGreaterThan(0);
   });
 
+  test('payload strips textParts and precomputes active_duration_ms', () => {
+    upsertSession(
+      makeSession({
+        id: 'strip-tp-1',
+        session_status: 'done',
+        userParts: [
+          { role: 'user', text: 'go', tool: '', duration: 0, startTime: 1_000, endTime: 1_000 },
+        ] as any,
+        textParts: [
+          { role: 'assistant', text: 'ok', startTime: 2_000, endTime: 10_000 },
+        ],
+      }),
+    );
+    const db = getStoreDb();
+    const row = db
+      .prepare(`SELECT payload FROM sessions WHERE source = ? AND session_id = ?`)
+      .get('claude', 'strip-tp-1') as { payload: string };
+    const parsed = JSON.parse(row.payload);
+    expect(parsed.textParts).toBeUndefined();
+    expect(parsed.active_duration_ms).toBe(9_000);
+  });
+
   test('meta column persists credits meta', () => {
     upsertSession(
       makeSession({

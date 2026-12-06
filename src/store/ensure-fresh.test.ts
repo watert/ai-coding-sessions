@@ -143,6 +143,40 @@ describe('planEnsureFresh', () => {
     });
     expect(plan.reason).toBe('never');
   });
+
+  test('checkedAt 让刚检查过的干净源跳过 checkSources，minIntervalMs=0 仍强制检查且不影响 staleSources', () => {
+    const meta = metaWithAges(now, { grok: 60_000, kimi: maxAgeMs + 1, opencode: 60_000 });
+    const checkedAt: Partial<Record<SourceId, number>> = {
+      grok: now - 5_000,
+      kimi: now - 5_000,
+    };
+    const plan = planEnsureFresh({
+      sources: [...ALL_SOURCES],
+      meta,
+      now,
+      maxAgeMs,
+      minIntervalMs,
+      checkedAt,
+    });
+    expect(plan.reason).toBe('check');
+    expect(plan.checkSources).not.toContain('grok');
+    expect(plan.checkSources).toContain('opencode');
+    expect(plan.staleSources).toContain('kimi');
+    expect(plan.checkSources).not.toContain('kimi');
+
+    const forced = planEnsureFresh({
+      sources: [...ALL_SOURCES],
+      meta,
+      now,
+      maxAgeMs,
+      minIntervalMs: 0,
+      checkedAt,
+    });
+    expect(forced.reason).toBe('check');
+    expect(forced.checkSources).toContain('grok');
+    expect(forced.checkSources).toContain('opencode');
+    expect(forced.staleSources).toContain('kimi');
+  });
 });
 
 describe('ensureFresh minInterval', () => {
