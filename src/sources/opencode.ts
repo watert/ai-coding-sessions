@@ -17,7 +17,7 @@ import {
 import { initSqliteDb, getSqliteDb, closeSqliteDb } from '../lib/sqlite';
 import { resolveHomeDir } from '../lib/home-paths';
 import { ensureModelsDevData, calculateSessionPricing, type SessionPricing } from '../pricing';
-import { buildActivitySpanFromTimingStats, type ActivitySpan } from './usage-by-day';
+import { buildActivitySpanFromTimingStats, type ActivitySpan, type UsageByDay } from './usage-by-day';
 import { classifyBashCommands, extractBashCommands } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
 import { buildOpenCodeSoftErrorSql } from './tool-error-soft';
@@ -271,6 +271,18 @@ const SessionListItemSchema = z.object({
   session_status: z.enum(['in-progress', 'done', 'error', 'aborted', 'unknown']), // 会话状态
   /** 按 user prompt 切轮的执行时长 ms, 不含等用户的空档 */
   active_duration_ms: z.number().optional(),
+  // ---- 以下 5 项 v1 compact 与 v2 分支运行时都会填, 但此前未在 schema 声明
+  //      (v2 靠 `as SessionListItem` 强转掩盖, 消费方拿不到类型) ----
+  /** 跨天活动：首个活跃日 ISO */
+  first_active_at_iso: z.string().optional(),
+  /** 跨天活动：跨度天数 */
+  span_days: z.number().optional(),
+  /** 跨天活动：按日 usage 聚合（output 已并入 reasoning） */
+  usage_by_day: z.array(z.custom<UsageByDay>()).optional(),
+  /** bash 复盘信号（compact 分支） */
+  bashSignals: z.custom<ReturnType<typeof classifyBashCommands>>().optional(),
+  /** session 定价（USD / CNY） */
+  pricing: z.custom<SessionPricing>().optional(),
 });
 
 // ==================== 导出类型 ====================
