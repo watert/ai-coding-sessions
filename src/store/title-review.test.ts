@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { initStoreDb, closeStoreDb } from './db';
 import { upsertSession } from './upsert';
-import { listTitleReview } from './query';
+import { listTitleReview, queryCached } from './query';
 import { setSessionTitle } from './session-title';
 import type { UnifiedSessionInfo } from '../sources/types';
 
@@ -123,5 +123,178 @@ describe('listTitleReview', () => {
       (s) => s.id === 'rev-preview',
     );
     expect(short!.prompts_preview[0].length).toBeLessThanOrEqual(7);
+  });
+
+  test('weakOnly 与 cwd 过滤透传且跳过非弱标题', () => {
+    upsertSession(
+      makeSession({
+        id: 'rev-cwd-weak',
+        source: 'grok',
+        title: 'Untitled',
+        project_worktree: '/workspace/proj-alpha',
+        userParts: [{ text: 'alpha weak', startTime: 1_700_000_000_000 }],
+      }),
+    );
+    upsertSession(
+      makeSession({
+        id: 'rev-cwd-strong',
+        source: 'grok',
+        title: '已经是有意义的标题',
+        project_worktree: '/workspace/proj-alpha',
+        userParts: [{ text: 'alpha strong', startTime: 1_700_000_000_000 }],
+      }),
+    );
+    upsertSession(
+      makeSession({
+        id: 'rev-other-cwd',
+        source: 'grok',
+        title: 'Untitled',
+        project_worktree: '/workspace/proj-beta',
+        userParts: [{ text: 'beta weak', startTime: 1_700_000_000_000 }],
+      }),
+    );
+
+    const alphaAll = listTitleReview({ source: 'grok', cwd: '/workspace/proj-alpha' });
+    expect(alphaAll.sessions.map((s) => s.id).sort()).toEqual(['rev-cwd-strong', 'rev-cwd-weak']);
+
+    const alphaWeak = listTitleReview({
+      source: 'grok',
+      cwd: '/workspace/proj-alpha',
+      weakOnly: true,
+    });
+    expect(alphaWeak.sessions.map((s) => s.id)).toEqual(['rev-cwd-weak']);
+  });
+});
+
+describe('queryCached filters & SQL fast path', () => {
+  test('id 精确与 >=6 前缀匹配，且正确转义 SQL LIKE 通配符', () => {
+    upsertSession(
+      makeSession({
+        id: 'qf_prefix_alpha1',
+        source: 'codex',
+        title: 'Alpha 1',
+        session_status: 'done',
+      }),
+    );
+    upsertSession(
+      makeSession({
+        id: 'qf_prefix_alpha2',
+        source: 'codex',
+        title: 'Alpha 2',
+        session_status: 'error',
+      }),
+    );
+    upsertSession(
+      makeSession({
+        id: 'qf%wild_card1',
+        source: 'codex',
+        title: 'Wildcard ID',
+        session_status: 'done',
+      }),
+    );
+    upsertSession(
+      makeSession({
+        id: 'qfXwildZcard1',
+        source: 'codex',
+        title: 'Non-wildcard ID',
+        session_status: 'done',
+      }),
+    );
+
+    expect(
+      queryCached({ source: 'codex', id: 'qf_prefix_alpha' }).sessions.map((s) => s.id).sort(),
+    ).toEqual(['qf_prefix_alpha1', 'qf_prefix_alpha2']);
+
+    // <6 仅走精确匹配，不前缀模糊
+    expect(queryCached({ source: 'codex', id: 'qf_pr' }).sessions).toEqual([]);
+    expect(queryCached({ source: 'codex', id: 'qf_prefix_alpha1' }).sessions.map((s) => s.id)).toEqual([
+      'qf_prefix_alpha1',
+    ]);
+
+    // % 与 _ 必须被转义，不能匹配 qfXwildZcard1
+    expect(queryCached({ source: 'codex', id: 'qf%wild_' }).sessions.map((s) => s.id)).toEqual([
+      'qf%wild_card1',
+    ]);
+  });
+
+  test('status 逗号分隔多值下推与 grep 大小写不敏感匹配', () => {
+    upsertSession(
+      makeSession({
+        id: 'qf-grep-1',
+        source: 'opencode',
+        title: 'Refactor Auth Flow',
+        project_name: 'billing-core',
+        directory: '/srv/billing',
+        session_status: 'in-progress',
+        time_updated: 1_700_000_300_000,
+        last_active_at_iso: new Date(1_700_000_300_000).toISOString(),
+      }),
+    );
+    upsertSession(
+      makeSession({
+        id: 'qf-grep-2',
+        source: 'opencode',
+        title: 'Fix UI Layout',
+        project_name: 'web-portal',
+        directory: '/srv/portal',
+        session_status: 'error',
+        time_updated: 1_700_000_200_000,
+        last_active_at_iso: new Date(1_700_000_200_000).toISOString(),
+      }),
+    );
+    setSessionTitle('opencode', 'qf-grep-2', 'Custom Portal Hotfix');
+
+    expect(
+      queryCached({ source: 'opencode', status: 'in-progress, error' }).sessions.map((s) => s.id).sort(),
+    ).toEqual(['qf-grep-1', 'qf-grep-2']);
+
+    expect(
+      queryCached({ source: 'opencode', grep: 'BILLING' }).sessions.map((s) => s.id),
+    ).toEqual(['qf-grep-1']);
+
+    // custom_title 也能被 grep 命中
+    expect(
+      queryCached({ source: 'opencode', grep: 'portal hotfix' }).sessions.map((s) => s.id),
+    ).toEqual(['qf-grep-2']);
+
+    // id 也能被 grep 命中
+    expect(
+      queryCached({ source: 'opencode', grep: 'QF-GREP-1' }).sessions.map((s) => s.id),
+    ).toEqual(['qf-grep-1']);
+  });
+
+  test('SQL 快路径：无 JS 过滤且带 limit/offset 时 total 与 bySource 准确', () => {
+    upsertSession(
+      makeSession({
+        id: 'qf-fast-1',
+        source: 'pi',
+        title: 'Fast 1',
+        time_updated: 1_700_000_500_000,
+        last_active_at_iso: new Date(1_700_000_500_000).toISOString(),
+      }),
+    );
+    upsertSession(
+      makeSession({
+        id: 'qf-fast-2',
+        source: 'pi',
+        title: 'Fast 2',
+        time_updated: 1_700_000_400_000,
+        last_active_at_iso: new Date(1_700_000_400_000).toISOString(),
+      }),
+    );
+    upsertSession(
+      makeSession({
+        id: 'qf-fast-3',
+        source: 'pi',
+        title: 'Fast 3',
+        time_updated: 1_700_000_300_000,
+        last_active_at_iso: new Date(1_700_000_300_000).toISOString(),
+      }),
+    );
+
+    const page = queryCached({ source: 'pi', limit: 1, offset: 1 });
+    expect(page.total).toBe(3);
+    expect(page.bySource.pi).toBe(3);
+    expect(page.sessions.map((s) => s.id)).toEqual(['qf-fast-2']);
   });
 });

@@ -25,6 +25,12 @@ export interface QueryCachedOptions {
   /** 默认排除 orphan */
   includeOrphan?: boolean;
   projectId?: string;
+  /** session_id 过滤（精确匹配，或 >=6 字符前缀模糊） */
+  id?: string;
+  /** 会话状态过滤（逗号分隔多值，SQL 下推 status IN (...)） */
+  status?: string;
+  /** 大小写不敏感子串匹配 title / custom_title / source_title / project_name / directory / id */
+  grep?: string;
   /** modelKey 子串匹配（大小写不敏感; 依据 payload.models_used 逗号分隔串） */
   models?: string[];
   /** 仅子 session：payload.parent_id 匹配（无 SQL 列，JS 过滤） */
@@ -40,6 +46,31 @@ export interface QueryCachedOptions {
   untitledOnly?: boolean;
   limit?: number;
   offset?: number;
+}
+
+/** 转义 SQL LIKE 通配符（配合 ESCAPE '\'） */
+function escapeSqlLike(s: string): string {
+  return s.replace(/[\\%_]/g, '\\$&');
+}
+
+type CachedRawRow = {
+  payload: string;
+  source: string;
+  session_id: string;
+  orphaned_at: number | null;
+  custom_title: string | null;
+};
+
+/** 解析缓存行 payload 并叠加 custom_title */
+function parseCachedRow(row: CachedRawRow): UnifiedSessionInfo | null {
+  try {
+    const s = JSON.parse(row.payload) as UnifiedSessionInfo;
+    if (!s.source) s.source = row.source as SourceId;
+    if (!s.id) s.id = row.session_id;
+    return overlaySessionFields(s, row.custom_title);
+  } catch {
+    return null;
+  }
 }
 
 /** SQL 预筛边界（放宽）；精确重叠在 payload 层用 filterActivityOverlap */
@@ -63,6 +94,9 @@ export function queryCached(options?: QueryCachedOptions): ListSessionsResult {
     endDate,
     includeOrphan = false,
     projectId,
+    id,
+    status,
+    grep,
     models,
     parentId,
     rootsOnly = false,
@@ -82,6 +116,26 @@ export function queryCached(options?: QueryCachedOptions): ListSessionsResult {
   if (!includeOrphan) {
     where.push('orphaned_at IS NULL');
   }
+  const idFilter = id?.trim();
+  if (idFilter) {
+    if (idFilter.length >= 6) {
+      where.push("(session_id = ? OR session_id LIKE ? ESCAPE '\\')");
+      params.push(idFilter, `${escapeSqlLike(idFilter)}%`);
+    } else {
+      where.push('session_id = ?');
+      params.push(idFilter);
+    }
+  }
+  const statusList = status
+    ? status
+        .split(',')
+        .map((v) => v.trim())
+        .filter(Boolean)
+    : [];
+  if (statusList.length > 0) {
+    where.push(`status IN (${statusList.map(() => '?').join(', ')})`);
+    params.push(...statusList);
+  }
   // 预筛：last_active 不早于 start 太多（放宽，精确过滤在下方）
   const startMs = prefilterStartMs(startDate);
   if (startMs != null) {
@@ -98,49 +152,69 @@ export function queryCached(options?: QueryCachedOptions): ListSessionsResult {
     params.push(projectId);
   }
 
-  let sql = `SELECT payload, source, session_id, orphaned_at, custom_title FROM sessions`;
-  if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
-  sql += ` ORDER BY COALESCE(last_active_at, time_updated, 0) DESC`;
-  // 日期精确过滤在 JS；limit 在过滤后再切（避免少结果）
-  const rows = db.prepare(sql).all(...params) as Array<{
-    payload: string;
-    source: string;
-    session_id: string;
-    orphaned_at: number | null;
-    custom_title: string | null;
-  }>;
+  const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+  const orderSql = ` ORDER BY COALESCE(last_active_at, time_updated, 0) DESC`;
 
   const modelPatterns = models?.map((m) => m.trim()).filter(Boolean) ?? [];
-  const sessions: UnifiedSessionInfo[] = [];
-  const bySource: ListSessionsResult['bySource'] = {
-    claude: 0,
-    opencode: 0,
-    kimi: 0,
-    grok: 0,
-    codex: 0,
-    zcode: 0,
-    workbuddy: 0,
-    cursor: 0,
-    pi: 0,
-    dsh: 0,
-    mmx: 0,
-    qoder: 0,
-    doubao: 0,
-    antigravity: 0,
-  };
+  const grepPattern = grep?.trim().toLowerCase() || '';
+  const hasJsFilter = Boolean(
+    startDate ||
+      endDate ||
+      modelPatterns.length ||
+      (parentId != null && parentId !== '') ||
+      rootsOnly ||
+      cwd ||
+      untitledOnly ||
+      grepPattern,
+  );
 
+  // 无 JS-only 过滤且带 limit 时走 SQL 快路径：只解析当前页行 + 轻量分组计数
+  if (!hasJsFilter && limit != null) {
+    const off = Math.max(0, offset || 0);
+    const fastRows = db
+      .prepare(
+        `SELECT payload, source, session_id, orphaned_at, custom_title FROM sessions${whereSql}${orderSql} LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, off) as CachedRawRow[];
+
+    const sessions: UnifiedSessionInfo[] = [];
+    for (const row of fastRows) {
+      const s = parseCachedRow(row);
+      if (s) sessions.push(s);
+    }
+
+    const countRows = db
+      .prepare(`SELECT source, COUNT(*) AS c FROM sessions${whereSql} GROUP BY source`)
+      .all(...params) as Array<{ source: string; c: number }>;
+
+    const bySource = emptyBySource();
+    let total = 0;
+    for (const r of countRows) {
+      total += r.c;
+      const src = r.source as keyof typeof bySource;
+      if (src in bySource) bySource[src] += r.c;
+    }
+
+    const meta = loadMeta();
+    return {
+      sessions,
+      total,
+      bySource,
+      lastUpdatedAt: meta.last_sync_at ? new Date(meta.last_sync_at) : undefined,
+    };
+  }
+
+  // 含 JS 过滤条件：读取预筛集后逐条过滤并切片
+  const sql = `SELECT payload, source, session_id, orphaned_at, custom_title FROM sessions${whereSql}${orderSql}`;
+  const rows = db.prepare(sql).all(...params) as CachedRawRow[];
+
+  const sessions: UnifiedSessionInfo[] = [];
+  const bySource = emptyBySource();
   const dateRange = { startDate, endDate };
 
   for (const row of rows) {
-    let s: UnifiedSessionInfo;
-    try {
-      s = JSON.parse(row.payload) as UnifiedSessionInfo;
-    } catch {
-      continue;
-    }
-    if (!s.source) s.source = row.source as any;
-    if (!s.id) s.id = row.session_id;
-    s = overlaySessionFields(s, row.custom_title);
+    const s = parseCachedRow(row);
+    if (!s) continue;
 
     if (untitledOnly) {
       if (s.title_is_custom || !isWeakTitle(s.source_title)) continue;
@@ -162,6 +236,20 @@ export function queryCached(options?: QueryCachedOptions): ListSessionsResult {
     }
 
     if (cwd && !matchesCwd(s, cwd)) continue;
+
+    if (grepPattern) {
+      const fields = [
+        s.title,
+        s.custom_title,
+        s.source_title,
+        s.project_name,
+        s.directory,
+        s.id,
+      ];
+      if (!fields.some((v) => typeof v === 'string' && v.toLowerCase().includes(grepPattern))) {
+        continue;
+      }
+    }
 
     sessions.push(s);
     const src = s.source as keyof typeof bySource;
@@ -275,16 +363,28 @@ export function listSessionPrompts(options: ListSessionPromptsOptions = {}): {
   const { ids, source = 'all', startDate, endDate, rootsOnly, cwd, limit, offset } = options;
   const maxChars = options.truncateChars ?? PROMPTS_TRUNCATE_DEFAULT;
 
-  const targets: Array<{ source: SourceId; id: string }> = ids?.length
-    ? ids
-    : queryCached({ source, startDate, endDate, rootsOnly, cwd }).sessions
-        .filter((s) => isSourceId(String(s.source)))
-        .map((s) => ({ source: s.source as SourceId, id: s.id }));
+  // 窗口模式下直接复用 queryCached 返回的会话元数据，避免二次 SQL + JSON.parse
+  const cachedByKey = new Map<string, UnifiedSessionInfo>();
+  let targets: Array<{ source: SourceId; id: string }>;
+
+  if (ids?.length) {
+    targets = ids;
+  } else {
+    const matched = queryCached({ source, startDate, endDate, rootsOnly, cwd }).sessions.filter((s) =>
+      isSourceId(String(s.source)),
+    );
+    targets = [];
+    for (const s of matched) {
+      const src = s.source as SourceId;
+      cachedByKey.set(`${src}\u0000${s.id}`, s);
+      targets.push({ source: src, id: s.id });
+    }
+  }
 
   const sessions: SessionPromptsEntry[] = [];
   let skipped = 0;
   for (const t of targets) {
-    const cached = getCachedSession(t.source, t.id);
+    const cached = cachedByKey.get(`${t.source}\u0000${t.id}`) ?? getCachedSession(t.source, t.id);
     const rows = getSessionPrompts(t.source, t.id);
     if (!cached && rows.length === 0) {
       skipped += 1;
@@ -331,6 +431,10 @@ export interface TitleReviewOptions {
   startDate?: string;
   endDate?: string;
   rootsOnly?: boolean;
+  /** 按项目/工作目录过滤，透传至 queryCached */
+  cwd?: string;
+  /** 仅筛选源标题为弱标题的候选 */
+  weakOnly?: boolean;
   /** 每条 session 预览的 prompt 条数（默认 3） */
   promptPreviewCount?: number;
   /** 每条 prompt 预览字符上限（默认 300） */
@@ -352,17 +456,24 @@ export function listTitleReview(options: TitleReviewOptions = {}): {
   sessions: TitleReviewEntry[];
   total: number;
 } {
-  const { promptPreviewCount = 3, promptPreviewChars = 300, includeEmpty = false } = options;
+  const {
+    promptPreviewCount = 3,
+    promptPreviewChars = 300,
+    includeEmpty = false,
+    weakOnly = false,
+  } = options;
   const listed = queryCached({
     source: options.source,
     startDate: options.startDate,
     endDate: options.endDate,
     rootsOnly: options.rootsOnly,
+    cwd: options.cwd,
   });
 
   const sessions: TitleReviewEntry[] = [];
   for (const s of listed.sessions) {
     if (s.title_is_custom) continue;
+    if (weakOnly && !isWeakTitle(s.source_title)) continue;
     const rows = getSessionPrompts(s.source, s.id);
     if (!includeEmpty && rows.length === 0) continue;
     sessions.push({

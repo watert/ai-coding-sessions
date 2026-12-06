@@ -1,6 +1,6 @@
 ---
 name: ai-coding-sessions
-description: 查询、分析、导出本地 AI Coding Sessions（opencode / claude / kimi / grok / codex / zcode / workbuddy / cursor / pi / dsh / mmx / qoder / doubao）：会话列表/详情、轨迹 trace、handoff 跨 agent 续作摘要、prompts 导出、token/成本/TPS（按模型/按天聚合、模型×日交叉）、subagent 聚合、tool 失败排查、缓存 sync、弱标题/set-title 生成覆盖标题、skill 使用频次盘点 / 审计、会话正文导出（texts）。跨 session Token 看板用 token-stats；单价/models.dev 用 ai-model-pricing。
+description: 查询、分析、导出本地 AI Coding Sessions（opencode / claude / kimi / grok / codex / zcode / workbuddy / cursor / pi / dsh / mmx / qoder / doubao / antigravity）：会话列表/详情、轨迹 trace、handoff 跨 agent 续作摘要、prompts 导出、token/成本/TPS（按模型/按天聚合、模型×日交叉）、subagent 聚合、tool 失败排查、缓存 sync、弱标题/set-title 生成覆盖标题、skill 使用频次盘点 / 审计、会话正文导出（texts）。跨 session Token 看板用 token-stats；单价/models.dev 用 ai-model-pricing。
 metadata:
   version: 1.14.1
 ---
@@ -50,7 +50,7 @@ skills/ai-coding-sessions/   本 skill
 
 ## Source
 
-`opencode | claude | kimi | grok | codex | zcode | workbuddy | cursor | pi | dsh | mmx | qoder | doubao`  
+`opencode | claude | kimi | grok | codex | zcode | workbuddy | cursor | pi | dsh | mmx | qoder | doubao | antigravity`  
 > ⚠️ `dsh`(DeepSeek Harness) 上游处于**开发者预览**, 官方明示会有破坏兼容性的变更(快照 2026-09-15): 路径 / 字段 / 格式代都可能变 —— 解析出问题先看 [references/sources.md](./references/sources.md) 顶部的时效声明。  
 本地路径与适配见 [references/sources.md](./references/sources.md)。  
 WorkBuddy 时序 / 吞吐 / 日志排查 → [workbuddy-internals.md](./references/workbuddy-internals.md)。  
@@ -195,24 +195,24 @@ bun packages/ai-coding-sessions/src/store/cli.ts <cmd> …
 
 | 命令 | 用途 |
 |------|------|
-| `list` | 缓存列表（`--live` · `--parent=` · `--roots` · **`--cwd=`** · `--untitled` · **`--model=`**） |
-| `children` | 子 session |
-| `trace` / `timeline` | **轨迹骨架**（默认无 tool I/O；`--format=md --out=`） |
-| `tool-errors` | 单 session soft/hard 工具失败 |
-| `failures` | **跨 source 失败汇总**（API 异常 + Tool fail；`--days=`/`--start=`/`--end=`/`--source=grok|opencode|kimi`；`--format=md --out=`） |
-| `handoff` / `resume-summary` | **跨 agent 续作摘要**（inert；`--ref=` / `--cwd=`） |
+| `list` | 缓存列表（`--live` · `--fresh` · `--parent=` · `--roots` · **`--cwd=`** · **`--status=`** · **`--grep=`** · **`--id=`** · `--untitled` · **`--model=`** · `--format=table\|md`） |
+| `children` | 子 session（支持位置参数 `<parentId>`） |
+| `trace` / `timeline` | **轨迹骨架**（支持 `<ref>` / URL / 短前缀；默认无 tool I/O；`--format=md --out=`） |
+| `tool-errors` | 单 session soft/hard 工具失败（支持 `<ref>` / URL / 短前缀） |
+| `failures` | **跨 source 失败汇总**（全 14 源 API 异常 + Tool fail；`--days=`/`--start=`/`--end=`/`--source=`） |
+| `handoff` / `resume-summary` | **跨 agent 续作摘要**（inert；支持位置参数 / URL / `--ref=` / `--cwd=` / `--fresh`） |
 | `digest` | **多 session 日度 digest**（roots → handoff 聚合；默认当天 roots-only；`--format=md` 按 project 分组，可 append memory） |
-| `resolve` | 解析 `latest` / id / path / 标题（歧义 exit 2） |
-| `detail` | 详情 live + 体量控制 + `timing`（`--msg=` 按 msg id 单条展开，优先于 `--from/--to`） |
-| `prompts` | 缓存 user prompts（单条 `--id`；批量 `--id=a,b` / 窗口过滤；`--jsonl`；**默认每条截断 300 字符**——前后各 150 用 `...` join, `--truncate-chars=0` 全量原文） |
-| `set-title` | 缓存 `custom_title`（`--clear` · OpenCode `--write-source`） |
-| `title-review` | 标题审查候选：`title` + prompt count + truncated prompts（`--prompt-count=` / `--prompt-chars=` / `--include-empty`） |
-| `stats` | **多维度聚合**：`by_model` / `tokensByDay` / `costByDay` / `split`(root vs subagent) / `tool_fail` / `quality`；**`--model=` 子串过滤** · **`--by=model,day` 模型×日交叉** |
-| `scan` | **跨 session prompt 检索**（缓存 prompts 表, cache-first; `--grep=` · `--regex` · `--days=`） |
-| `tool-calls` | **跨 session tool call 导出 jsonl**（每行自含归因: `model` 主导模型 / `day` / `msg_idx` 统一 messages 下标——同 idx 多条 = 一个 msg 内的并行调用; **`dur_ms` tool 耗时**（null = 源侧无耗时信息）; `--build` 物化并回报 `coverage`(含 `dur_rows`) / `--live` 直读 / `--tool=` / `--status=` / **`--min-dur=` 只导 `dur_ms>=`** / **`--sort=dur` 按耗时降序** / `--out=`; 落盘后 grep/jq/python 接管分析） |
-| `skill-reads` | **skill 使用频次盘点**（`--build` 物化 / 默认 cache 导出 / `--live` 直读 / `--full` 强制重建 / `--skill=` / `--out=`; 三阶段见「审计 / 盘点」段） |
-| `texts` | **会话正文导出**（assistant 可见 text part，排除 reasoning/tool；`--build` 物化 / `--per=part\|session` / `--max-chars=` / `--include-user` / `--with-prompts` / `--live`；三阶段见「会话正文语料」段） |
-| `sync` | 增量同步（`--reconcile` · `--full`） |
+| `resolve` | 解析 `latest` / id / ≥6 位前缀 / URL(`?source=`) / path / 标题（歧义 exit 2） |
+| `detail` | 详情 live + 体量控制 + `timing`（支持 `<ref>` / URL / 短前缀；`--msg=` 单条展开；**`--format=md --out=`**） |
+| `prompts` | 缓存 user prompts（单条 `<ref>` / `--id` / URL；批量 `--id=a,b` / 窗口过滤；`--jsonl` / `--out=`；默认每条截断 300 字符，`--truncate-chars=0` 全量原文） |
+| `set-title` | 缓存 `custom_title`（`<ref> <title>` · `--batch` stdin JSONL 批量 · `--clear` · OpenCode `--write-source`） |
+| `title-review` | 标题审查候选：`title` + prompt count + truncated prompts（**`--weak-only`** · `--cwd=` · `--jsonl` · `--format=table` · `--out=`） |
+| `stats` | **多维度聚合**：`by_model` / `tokensByDay` / `costByDay` / `split`(root vs subagent) / `tool_fail` / `quality`；**`--cwd=`** · **`--model=`** · **`--by=model,day`** · `--format=table\|md` |
+| `scan` | **跨 session prompt 检索**（缓存 prompts 表 + SQL 预筛；`--grep=` · `--regex` · `--days=` · `--format=table\|md`） |
+| `tool-calls` | **跨 session tool call 导出 jsonl**（支持 `--id=` · `--fresh` · **`--build --out=` 一步到位** · `--live` · `--tool=` · `--status=` · `--min-dur=` · `--sort=dur`） |
+| `skill-reads` | **skill 使用频次盘点**（`--id=` · `--build` 物化 / `--build --out=` 一步到位 / 默认 cache 导出 / `--live` / `--full` / `--skill=`） |
+| `texts` | **会话正文导出**（assistant 可见 text part，排除 reasoning/tool；`--id=` · `--build` · `--build --out=` / `--per=part\|session` / `--max-chars=` / `--include-user` / `--with-prompts` / `--live`） |
+| `sync` | 增量同步（`--reconcile` · `--full`；空参默认 help） |
 | `refs` | listRefs |
 | `schema` | 缓存表结构 + 口径速查（`--table=` 单表；裸查 sqlite 前先看） |
 
@@ -227,15 +227,15 @@ bun src/store/cli.ts stats --days=14 --model=deepseek --by=model,day   # 模型 
 **识别当前会话**（Agent 在对话中定位"我"是哪条 session；**标题不可信**——各 agent 标题生成机制不同，主要靠 prompts 识别）：
 
 ```bash
-bun src/store/cli.ts sync --days=1 --source=all           # cache-first, 先保证当前会话已落缓存 (增量很快)
-bun src/store/cli.ts list --cwd=. --days=0 --compact | jq '[.sessions[] | select(.session_status=="in-progress")]'
-bun src/store/cli.ts resolve --cwd=. --ref=latest          # 多数场景: 最近活跃一条就是当前会话
-bun src/store/cli.ts prompts --source=<s> --id=<id>        # 默认截断 300, 用 prompt 内容比对确认
+bun src/store/cli.ts list --cwd=. --days=0 --status=in-progress --table   # --days=0/1 为本地当天; 支持空格参数
+bun src/store/cli.ts list --cwd=. --days=0 --fresh --compact              # --fresh 先跑轻量增量脏检
+bun src/store/cli.ts resolve --cwd=. --ref=latest                         # 多数场景: 最近活跃一条就是当前会话
+bun src/store/cli.ts prompts <id_or_url>                                  # 省略 --source, 支持 URL(?source=) 与 >=6位短前缀
 ```
 
-- 判定顺序：`--cwd=` 圈定项目 → `session_status=="in-progress"` 且 `last_active_at_iso` 最新 → `prompts` 首条预览比对（当前会话的首条 prompt 就是你正在处理的请求）
-- 缓存可能滞后于本轮对话，拿不准就先 `sync --days=1`
-- `list --compact` 输出含 `session_status`（`in-progress`/`done`/`error`/`aborted`/`unknown`），无服务端 running 筛选参数，jq 客户端过滤即可
+- 判定顺序：`--cwd=` 圈定项目 → `--status=in-progress` + `last_active_at_iso` 最新 → `prompts` 首条预览比对（当前会话的首条 prompt 就是你正在处理的请求）
+- 缓存可能滞后于本轮对话，直接给读命令加 **`--fresh`**（或先 `sync --days=1`）
+- `--days=0` 与 `--days=1` 均表示本地时区当天（不传 `--days/--start/--end` 为全量）；参数支持 `--flag=val` 与 `--flag val` 空格传参，布尔 flag 支持 `=false`
 - 不要用 `title-review` 做自识别：它排除已有 `custom_title` 的 session，恰好会漏掉当前会话
 
 **轨迹推荐**（#1）：
@@ -293,21 +293,22 @@ bun src/store/cli.ts digest --cwd=. --format=md --out=digest.md   # 按 project 
 **改标题**（读 prompts → 生成 → 写缓存 overlay）：
 
 ```bash
-bun src/store/cli.ts list --untitled --days=7 --roots          # 机械弱标题
-bun src/store/cli.ts title-review --days=7 --roots             # Agent 审查: title + prompt count + truncated prompts
-bun src/store/cli.ts prompts --source=kimi --id=<id>
+bun src/store/cli.ts list --untitled --days=7 --roots --table    # 机械弱标题
+bun src/store/cli.ts title-review --weak-only --days=7 --roots --jsonl --out=/tmp/cand.jsonl
+bun src/store/cli.ts prompts <id_or_url_or_prefix>
 bun src/store/cli.ts prompts --source=kimi --id=<id1>,<id2>       # 同 source 批量 (逗号分隔)
 bun src/store/cli.ts prompts --source=kimi --days=7 --roots --limit=20   # 窗口批量 (默认 7 天; --jsonl 每行一个 session)
-bun src/store/cli.ts set-title --source=kimi --id=<id> --title="知乎爬虫评审"
+bun src/store/cli.ts set-title <id_or_url> "知乎爬虫评审"
+bun src/store/cli.ts set-title --batch < /tmp/titles.jsonl        # stdin JSONL {"source"?:,"id":,"title":} 批量更新
 bun src/store/cli.ts set-title --source=opencode --id=ses_xxx --title="..." --write-source
 ```
 
-- **机械弱标题**（`isWeakTitle`，`list --untitled` 过滤）：空 / `Untitled` / `New Session` / `New session - <ISO>` 前缀
-- **Agent 审查**（`title-review`）：非弱标题也可疑——源自动标题可能是整段 prompt、英文占位、词不达意。候选输出 `title + prompt_count + prompts_preview`（默认前 3 条 × 300 字符，`--prompt-count=` / `--prompt-chars=` 可调），由 Agent 依据 prompts 判断是否重写
+- **机械弱标题**（`isWeakTitle`，`list --untitled` / `title-review --weak-only` 过滤）：空 / `Untitled` / `New Session` / `New session - <ISO>` 前缀
+- **Agent 审查**（`title-review`）：非弱标题也可疑——源自动标题可能是整段 prompt、英文占位、词不达意。候选输出 `title + prompt_count + prompts_preview`（默认前 3 条 × 300 字符，`--prompt-count=` / `--prompt-chars=` 可调；`--weak-only` 只看机械弱标题；`--cwd=` 按项目过滤；`--jsonl` / `--out=` 直出），由 Agent 依据 prompts 判断是否重写
 - `prompts` 默认每条截断 300 字符（`--truncate-chars=` 可调，`0` = 全量原文）；标题生成用途够用，逐字核对时才关
-- 一次最多改约 5 条。标题短、可检索，不要整段 prompt。
+- 一次最多改约 5 条（或用 `--batch`）。标题短、可检索，不要整段 prompt。
 
-标志速查：`--cwd=` · `--ref=` · `--untitled` · `--title=` · `--clear` · `--write-source` · `--prompt-count=` · `--prompt-chars=` · `--include-empty` · `--truncate-chars=` · `--text-preview=` · `--max-files=` · `--max-work-items=` · `--max-user-turns=` · `--msg=` · `--io` · `--reasoning` · `--tools-only` · `--no-reasoning` · `--max-output-chars=` · `--from=`/`--to=` · `--tool=` · `--status=` · `--jsonl` · `--format=` · `--out=` · `--with-children` · `--raw` · `--verbose`  
+标志速查：`--cwd=` · `--ref=` · `--id=` · `--status=` · `--grep=`/`--search=` · `--untitled`/`--weak-only` · `--title=` · `--batch` · `--clear` · `--write-source` · `--fresh` · `--sparse` · `--table` · `--pretty` · `--prompt-count=` · `--prompt-chars=` · `--include-empty` · `--truncate-chars=` · `--text-preview=` · `--max-files=` · `--max-work-items=` · `--max-user-turns=` · `--msg=` · `--io` · `--reasoning` · `--tools-only` · `--no-reasoning` · `--max-output-chars=` · `--from=`/`--to=` · `--tool=` · `--jsonl` · `--format=json|jsonl|md|table` · `--out=` · `--with-children` · `--raw` · `--verbose`  
 完整说明 → [references/cli.md](./references/cli.md)
 
 ## 库 API 摘要

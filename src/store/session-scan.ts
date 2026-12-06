@@ -4,6 +4,8 @@
  * tool input 检索不走这里 — 用 tool-calls 导出 jsonl 后交给 agent grep/python。
  */
 import type { UnifiedSessionInfo } from '../sources/types';
+import { getStoreDb } from './db';
+import type { SourceId } from './schema';
 
 export interface ScanOptions {
   pattern: string;
@@ -135,4 +137,28 @@ export function scanSessions(
     matches,
     notes: ['prompt matches 来自缓存 prompts 表 (sync 后落库); tool input 检索用 tool-calls 导出后自行 grep'],
   };
+}
+
+/**
+ * 基于缓存库 prompts 表按子串大小写不敏感预筛命中的 `${source}:${session_id}` 集合。
+ * 空 pattern 返回 null；纯 SQLite 查询，不触碰外部目录。
+ */
+export function prefilterPromptSessionKeys(opts: {
+  pattern: string;
+  source?: SourceId | 'all';
+}): Set<string> | null {
+  if (!opts.pattern) return null;
+  const db = getStoreDb();
+  const hasSourceFilter = Boolean(opts.source && opts.source !== 'all');
+  const sql = hasSourceFilter
+    ? 'SELECT DISTINCT source, session_id FROM prompts WHERE instr(lower(text), lower(?)) > 0 AND source = ?'
+    : 'SELECT DISTINCT source, session_id FROM prompts WHERE instr(lower(text), lower(?)) > 0';
+  const rows = (hasSourceFilter
+    ? db.prepare(sql).all(opts.pattern, opts.source)
+    : db.prepare(sql).all(opts.pattern)) as Array<{ source: string; session_id: string }>;
+  const keys = new Set<string>();
+  for (const r of rows) {
+    keys.add(`${r.source}:${r.session_id}`);
+  }
+  return keys;
 }

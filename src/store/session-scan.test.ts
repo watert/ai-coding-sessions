@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { buildScanMatcher, scanPreview, scanPromptRows, scanSessions } from './session-scan';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { initStoreDb, closeStoreDb, getStoreDb } from './db';
+import { buildScanMatcher, prefilterPromptSessionKeys, scanPreview, scanPromptRows, scanSessions } from './session-scan';
 import type { UnifiedSessionInfo } from '../sources/types';
 
 function mkSession(overrides: Partial<UnifiedSessionInfo> = {}): UnifiedSessionInfo {
@@ -72,5 +76,61 @@ describe('session-scan (prompt-only)', () => {
     expect(result.matched).toBe(1);
     expect(result.matches[0]).toMatchObject({ id: 's-1', match_count: 1 });
     expect(result.notes.join('\n')).toContain('tool-calls');
+  });
+});
+
+describe('prefilterPromptSessionKeys', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-scan-prefilter-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const metaPath = path.join(tmpDir, 'test.meta.json');
+
+  beforeAll(async () => {
+    await initStoreDb({ dbPath, metaPath });
+  });
+
+  beforeEach(() => {
+    const db = getStoreDb();
+    db.exec('DELETE FROM prompts');
+    const insert = db.prepare(
+      'INSERT INTO prompts (source, session_id, idx, created_at, text, origin) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    insert.run('pi', 'sess-1', 0, 1000, 'Run Kimi -P task', null);
+    insert.run('pi', 'sess-1', 1, 2000, 'Second KIMI -P prompt in same session', null);
+    insert.run('dsh', 'sess-2', 0, 3000, 'Check kimi -p status', null);
+    insert.run('grok', 'sess-3', 0, 4000, 'Unrelated prompt text', null);
+  });
+
+  afterAll(() => {
+    closeStoreDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('空 pattern 返回 null', () => {
+    expect(prefilterPromptSessionKeys({ pattern: '' })).toBeNull();
+    expect(prefilterPromptSessionKeys({ pattern: '', source: 'pi' })).toBeNull();
+  });
+
+  it('大小写不敏感匹配并按 source:session_id 去重', () => {
+    const keys = prefilterPromptSessionKeys({ pattern: 'kImI -p' });
+    expect(keys).not.toBeNull();
+    expect(Array.from(keys!).sort()).toEqual(['dsh:sess-2', 'pi:sess-1']);
+  });
+
+  it('source 过滤仅返回目标源命中的 session key', () => {
+    const piKeys = prefilterPromptSessionKeys({ pattern: 'kimi -p', source: 'pi' });
+    expect(Array.from(piKeys!)).toEqual(['pi:sess-1']);
+
+    const allKeys = prefilterPromptSessionKeys({ pattern: 'kimi -p', source: 'all' });
+    expect(Array.from(allKeys!).sort()).toEqual(['dsh:sess-2', 'pi:sess-1']);
+  });
+
+  it('空命中返回空 Set', () => {
+    const empty1 = prefilterPromptSessionKeys({ pattern: 'non-existent-needle' });
+    expect(empty1).toBeInstanceOf(Set);
+    expect(empty1!.size).toBe(0);
+
+    const empty2 = prefilterPromptSessionKeys({ pattern: 'kimi -p', source: 'grok' });
+    expect(empty2).toBeInstanceOf(Set);
+    expect(empty2!.size).toBe(0);
   });
 });

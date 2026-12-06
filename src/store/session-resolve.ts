@@ -5,6 +5,7 @@
 
 import path from 'node:path';
 import { resolveHomeDir } from '../lib/home-paths';
+import { isSourceId, type SourceId } from './schema';
 import type { UnifiedSessionInfo } from '../sources/types';
 
 export type ResolveMatchKind = 'id' | 'latest' | 'title' | 'path';
@@ -187,10 +188,71 @@ function looksLikePath(ref: string): boolean {
 }
 
 /**
+ * 解析会话引用输入：支持 Web URL、`<id>?source=...` 片段与本地 session 文件路径。
+ * 本地 `.jsonl` / `.jsonl.zst` 路径完整保留，避免被剥成 basename 破坏后续路径识别。
+ */
+export function parseSessionRefInput(raw: string): { ref: string; sourceHint?: SourceId } {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { ref: '' };
+
+  const qIdx = trimmed.indexOf('?');
+  let pathPart = (qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed).trim();
+  let sourceHint: SourceId | undefined;
+
+  if (qIdx >= 0) {
+    const rawQuery = trimmed.slice(qIdx + 1).split('#')[0];
+    const params = new URLSearchParams(rawQuery);
+    const src = params.get('source')?.trim();
+    if (src && isSourceId(src)) {
+      sourceHint = src;
+    }
+  } else if (/^https?:\/\//i.test(pathPart)) {
+    pathPart = pathPart.split('#')[0].trim();
+  }
+
+  // 保留真实本地 .jsonl / .jsonl.zst 文件路径
+  if (/\.jsonl(\.zstd?)?$/i.test(pathPart) && !/^https?:\/\//i.test(pathPart)) {
+    return { ref: pathPart, sourceHint };
+  }
+
+  // 完整 http(s) URL：取最后一个非空 path segment
+  if (/^https?:\/\//i.test(pathPart)) {
+    try {
+      const u = new URL(pathPart);
+      const segs = u.pathname.split('/').filter(Boolean);
+      const last = segs[segs.length - 1] ?? '';
+      return { ref: decodeURIComponent(last), sourceHint };
+    } catch {
+      const segs = pathPart.split('/').filter(Boolean);
+      return { ref: segs[segs.length - 1] ?? pathPart, sourceHint };
+    }
+  }
+
+  // Web 相对路径（如 /myboard/coding-sessions/<id>、/dev/...、/coding-sessions/<id>）
+  if (
+    /^\/?(myboard|dev|coding-sessions)\//i.test(pathPart) ||
+    pathPart.includes('/coding-sessions/')
+  ) {
+    const segs = pathPart.split('/').filter(Boolean);
+    const last = segs[segs.length - 1] ?? '';
+    let decoded = last;
+    try {
+      decoded = decodeURIComponent(last);
+    } catch {
+      // 保留原始片段
+    }
+    return { ref: decoded, sourceHint };
+  }
+
+  return { ref: pathPart, sourceHint };
+}
+
+/**
  * 在已过滤的 session 列表上解析 ref。
  * - 空 / latest → 最近一条
- * - 精确 id（不区分大小写）
  * - 路径 → 抽 id
+ * - 精确 id（不区分大小写）
+ * - id 前缀（>=6 字符且非路径）
  * - 其余 → title 子串（歧义返回 candidates）
  */
 export function resolveSessionRef(
@@ -198,15 +260,23 @@ export function resolveSessionRef(
   ref?: string | null,
   opts?: { preferRoots?: boolean },
 ): ResolveResult {
-  let pool = sessions.slice();
+  const { ref: raw, sourceHint } = parseSessionRefInput(ref ?? '');
+
+  let scopedAll = sessions.slice().sort((a, b) => activityMs(b) - activityMs(a));
+  let pool = scopedAll.slice();
   if (opts?.preferRoots) {
     const roots = pool.filter((s) => s.parent_id == null || s.parent_id === '');
     if (roots.length) pool = roots;
   }
-  pool.sort((a, b) => activityMs(b) - activityMs(a));
 
-  // 支持从 URL 复制的 ref: session_xxx?source=kimi → 剥掉查询串
-  const raw = (ref ?? '').trim().split('?')[0].trim();
+  // 若 URL/片段带有有效 sourceHint 且对应集合内有记录，优先收窄池子
+  if (sourceHint) {
+    const hintedPool = pool.filter((s) => s.source === sourceHint);
+    if (hintedPool.length > 0) pool = hintedPool;
+    const hintedAll = scopedAll.filter((s) => s.source === sourceHint);
+    if (hintedAll.length > 0) scopedAll = hintedAll;
+  }
+
   if (!raw || raw.toLowerCase() === 'latest') {
     if (!pool.length) {
       return {
@@ -220,13 +290,14 @@ export function resolveSessionRef(
   }
 
   // path → id
-  if (looksLikePath(raw)) {
+  const isPathRef = looksLikePath(raw);
+  if (isPathRef) {
     const id = sessionIdFromPath(raw);
     if (id) {
       const hit = pool.find((s) => s.id.toLowerCase() === id.toLowerCase());
       if (hit) return { ok: true, session: hit, match: 'path' };
       // 也在未 preferRoots 的全集再找一次
-      const hit2 = sessions.find((s) => s.id.toLowerCase() === id.toLowerCase());
+      const hit2 = scopedAll.find((s) => s.id.toLowerCase() === id.toLowerCase());
       if (hit2) return { ok: true, session: hit2, match: 'path' };
       return {
         ok: false,
@@ -251,8 +322,44 @@ export function resolveSessionRef(
     };
   }
   // 全集 id（含 subagent）
-  const exactAll = sessions.filter((s) => s.id.toLowerCase() === raw.toLowerCase());
+  const exactAll = scopedAll.filter((s) => s.id.toLowerCase() === raw.toLowerCase());
   if (exactAll.length === 1) return { ok: true, session: exactAll[0], match: 'id' };
+  if (exactAll.length > 1) {
+    return {
+      ok: false,
+      error: 'ambiguous',
+      reference: raw,
+      matches: exactAll.slice(0, 20).map(compactMatch),
+      message: `id ${raw} matched ${exactAll.length} sessions; pass --source=`,
+    };
+  }
+
+  // id prefix（>=6 字符且非路径）
+  if (raw.length >= 6 && !isPathRef) {
+    const prefixLower = raw.toLowerCase();
+    const prefixHits = pool.filter((s) => s.id.toLowerCase().startsWith(prefixLower));
+    if (prefixHits.length === 1) return { ok: true, session: prefixHits[0], match: 'id' };
+    if (prefixHits.length > 1) {
+      return {
+        ok: false,
+        error: 'ambiguous',
+        reference: raw,
+        matches: prefixHits.slice(0, 20).map(compactMatch),
+        message: `id prefix ${raw} matched ${prefixHits.length} sessions; pass more characters or --source=`,
+      };
+    }
+    const prefixAll = scopedAll.filter((s) => s.id.toLowerCase().startsWith(prefixLower));
+    if (prefixAll.length === 1) return { ok: true, session: prefixAll[0], match: 'id' };
+    if (prefixAll.length > 1) {
+      return {
+        ok: false,
+        error: 'ambiguous',
+        reference: raw,
+        matches: prefixAll.slice(0, 20).map(compactMatch),
+        message: `id prefix ${raw} matched ${prefixAll.length} sessions; pass more characters or --source=`,
+      };
+    }
+  }
 
   // title substring（display / custom / 源标题）
   const q = raw.toLowerCase().replace(/\s+/g, ' ').trim();

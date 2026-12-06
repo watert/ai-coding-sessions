@@ -37,10 +37,10 @@
  * Handoff / cwd / resolve: https://github.com/watert/ai-coding-sessions/issues/4
  */
 
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { ALL_SOURCES, isSourceId, type SourceId } from './schema';
-import { syncSessions, reconcileSessions } from './sync';
+import { syncSessions, reconcileSessions, ensureFresh } from './sync';
 import { listRefs } from './list-refs';
 import { initStoreDb, closeStoreDb, getStoreDb } from './db';
 import {
@@ -57,7 +57,6 @@ import {
   listSessionPrompts,
   listTitleReview,
   truncatePromptRows,
-  PROMPTS_TRUNCATE_DEFAULT,
   type ListSessionPromptsOptions,
 } from './query';
 import {
@@ -77,12 +76,13 @@ import { buildHandoff, buildHandoffNextCommands, formatHandoffMarkdown } from '.
 import { buildDigest, formatDigestMarkdown } from './session-digest';
 import {
   filterSessionsByCwd,
+  parseSessionRefInput,
   resolveSessionRef,
   type ResolveResult,
 } from './session-resolve';
 import { computeCliStats, modelsUsedMatches } from './session-stats';
-import { collectSessionFailures } from './failure-stats';
-import { scanSessions } from './session-scan';
+import { collectSessionFailures, isFailureSource, type FailureSource } from './failure-stats';
+import { scanSessions, prefilterPromptSessionKeys } from './session-scan';
 import {
   extractToolCalls,
   getToolCallsBuiltAt,
@@ -109,7 +109,6 @@ import {
   textsCoverage,
   type TextPartEvent,
 } from './session-texts';
-import { countStats } from './upsert';
 import { loadMeta } from './meta';
 import { resolveStorePaths } from './paths';
 import {
@@ -121,476 +120,30 @@ import {
 import { initOpencodeDb, updateSessionTitle } from '../sources/opencode';
 import type { UnifiedSessionInfo, UnifiedSessionDetail } from '../sources/types';
 import { setSqliteQuiet } from '../lib/sqlite';
+import {
+  formatSubcommandHelp,
+  isCommand,
+  parseArgs,
+  resolveWindow,
+  type CliArgs,
+  type CliOutputFormat,
+  type Command,
+} from './cli-args';
+import {
+  formatDetailMarkdown,
+  formatListMarkdown,
+  formatListTable,
+  formatScanMarkdown,
+  formatScanTable,
+  formatStatsMarkdown,
+  formatStatsTable,
+  formatTitleReviewJsonl,
+  formatTitleReviewTable,
+  stripNullFields,
+} from './cli-format';
 
-const COMMANDS = [
-  'list',
-  'detail',
-  'trace',
-  'timeline', // alias → trace
-  'tool-errors',
-  'failures',
-  'handoff',
-  'resume-summary', // alias → handoff
-  'digest',
-  'resolve',
-  'children',
-  'prompts',
-  'set-title',
-  'title-review',
-  'stats',
-  'scan',
-  'tool-calls',
-  'skill-reads',
-  'texts',
-  'perf',
-  'sync',
-  'refs',
-  'schema',
-  'help',
-] as const;
-type Command = (typeof COMMANDS)[number];
-
-function isCommand(s: string): s is Command {
-  return (COMMANDS as readonly string[]).includes(s);
-}
-
-interface CliArgs {
-  cmd: Command;
-  days?: number;
-  startDate?: string;
-  endDate?: string;
-  source: SourceId | 'all';
-  full: boolean;
-  reconcile: boolean;
-  refsOnly: boolean;
-  promptsSpec?: string;
-  id?: string;
-  parentId?: string;
-  rootsOnly: boolean;
-  limit?: number;
-  offset?: number;
-  live: boolean;
-  compact: boolean;
-  messages: boolean;
-  dbPath?: string;
-  metaPath?: string;
-  help: boolean;
-  pretty: boolean;
-  /** detail/trace */
-  toolsOnly: boolean;
-  noReasoning: boolean;
-  maxOutputChars?: number;
-  from?: number;
-  to?: number;
-  /** handoff 截断覆盖 */
-  textPreview?: number;
-  /** handoff: files_touched 上限 (默认 30) */
-  maxFiles?: number;
-  /** handoff: work_done 条目上限 (默认 12) */
-  maxWorkItems?: number;
-  /** handoff: work_done 收录的最近 user turns 数 (默认 3) */
-  maxUserTurns?: number;
-  /** detail: 按 msg id 单条展开 (逗号分隔, 精确或前缀; 优先于 --from/--to) */
-  msgIds?: string[];
-  maxSteps?: number;
-  /** trace depth */
-  includeIo: boolean;
-  includeReasoning: boolean;
-  tool?: string;
-  status?: string;
-  jsonl: boolean;
-  /** detail: attach children from cache */
-  withChildren: boolean;
-  /** export path (trace/tool-errors); format inferred from ext or --format */
-  out?: string;
-  format?: TraceExportFormat;
-  /** list/handoff/resolve: project cwd filter */
-  cwd?: string;
-  /**
-   * handoff/resolve: latest | id | path | title substring
-   * (--id= still wins when set)
-   */
-  ref?: string;
-  /** list: 仅弱标题且无 custom_title */
-  untitledOnly: boolean;
-  /** set-title */
-  title?: string;
-  clearTitle: boolean;
-  writeSource: boolean;
-  /** title-review: 每条 session 预览 prompt 条数 */
-  promptPreviewCount: number;
-  /** title-review: 每条 prompt 预览字符上限 */
-  promptPreviewChars: number;
-  /** title-review: 无 prompt 的 session 也列出 */
-  includeEmptyReview: boolean;
-  /** prompts: 每条截断预览字符上限 (默认 300, 0 = 全量原文) */
-  truncateChars: number;
-  /** scan: 匹配 pattern */
-  grep?: string;
-  /** scan: pattern 按 RegExp 匹配 */
-  regex: boolean;
-  /** tool-calls: live 提取并物化到缓存表 (增量) */
-  build: boolean;
-  /** tool-calls: 只导出 dur_ms >= N 的行 */
-  minDur?: number;
-  /** tool-calls: 排序 (dur = dur_ms 降序) */
-  sort?: string;
-  /** skill-reads: skill 名过滤 (= / 前缀模糊 %) */
-  skill?: string;
-  /** texts: 导出粒度 part(默认, 一行一 part) | session(一行一 session, 正文拼接) */
-  per?: string;
-  /** texts: 单 part 字符上限 (0 = 不截断) */
-  maxChars?: number;
-  /** texts: 收录 user role 的 text part (默认只 assistant) */
-  includeUser: boolean;
-  /** texts: --per=session 时附带 user prompts */
-  withPrompts: boolean;
-  /** perf: detail 扫描窗口全部 session (找最慢任务, 默认只采样) */
-  all: boolean;
-  /** stats: --model= 子串匹配 modelKey (大小写不敏感) */
-  model?: string;
-  /** stats: --by=model,day 输出 model×day 交叉表 */
-  by?: string;
-  /** schema: 只看单表 */
-  table?: string;
-  /** sqlite 生命周期 banner 打到 stderr (默认静默) */
-  verbose: boolean;
-}
-
-function parseSource(s: string): SourceId | 'all' {
-  if (s === 'all' || isSourceId(s)) return s;
-  throw new Error(`invalid --source=${s}; use all|${ALL_SOURCES.join('|')}`);
-}
-
-function parseArgs(argv: string[]): CliArgs {
-  const out: CliArgs = {
-    cmd: 'sync',
-    source: 'all',
-    full: false,
-    reconcile: false,
-    refsOnly: false,
-    rootsOnly: false,
-    live: false,
-    compact: true,
-    messages: true,
-    help: false,
-    pretty: true,
-    toolsOnly: false,
-    noReasoning: false,
-    includeIo: false,
-    includeReasoning: false,
-    jsonl: false,
-    withChildren: false,
-    untitledOnly: false,
-    clearTitle: false,
-    writeSource: false,
-    promptPreviewCount: 3,
-    promptPreviewChars: 300,
-    includeEmptyReview: false,
-    truncateChars: PROMPTS_TRUNCATE_DEFAULT,
-    regex: false,
-    build: false,
-    all: false,
-    includeUser: false,
-    withPrompts: false,
-    verbose: false,
-  };
-
-  let i = 0;
-  if (argv[0] && !argv[0].startsWith('-') && isCommand(argv[0])) {
-    if (argv[0] === 'timeline') out.cmd = 'trace';
-    else if (argv[0] === 'resume-summary') out.cmd = 'handoff';
-    else out.cmd = argv[0];
-    i = 1;
-  }
-
-  for (; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--help' || a === '-h') out.help = true;
-    else if (a === '--full') out.full = true;
-    else if (a === '--reconcile') out.reconcile = true;
-    else if (a === '--refs-only') {
-      out.refsOnly = true;
-      if (out.cmd === 'sync') out.cmd = 'refs';
-    } else if (a === '--live') out.live = true;
-    else if (a === '--verbose' || a === '-v') out.verbose = true;
-    else if (a === '--compact') out.compact = true;
-    else if (a === '--full-fields' || a === '--no-compact') out.compact = false;
-    else if (a === '--no-messages') out.messages = false;
-    else if (a === '--raw' || a === '--compact-json') out.pretty = false;
-    else if (a === '--tools-only') out.toolsOnly = true;
-    else if (a === '--no-reasoning') out.noReasoning = true;
-    else if (a === '--io' || a === '--include-io') out.includeIo = true;
-    else if (a === '--reasoning' || a === '--include-reasoning') out.includeReasoning = true;
-    else if (a === '--jsonl') {
-      out.jsonl = true;
-      out.format = out.format || 'jsonl';
-    } else if (a === '--with-children' || a === '--children') out.withChildren = true;
-    else if (a === '--roots' || a === '--roots-only') out.rootsOnly = true;
-    else if (a === '--untitled' || a === '--untitled-only') out.untitledOnly = true;
-    else if (a === '--clear') out.clearTitle = true;
-    else if (a === '--write-source') out.writeSource = true;
-    else if (a === '--include-empty') out.includeEmptyReview = true;
-    else if (a === '--regex') out.regex = true;
-    else if (a === '--build') out.build = true;
-    else if (a === '--force-rebuild') out.full = true; // skill-reads --build 强制重提 (绕过 built_at 短路)
-    else if (a === '--all') out.all = true;
-    else if (a.startsWith('--grep=')) out.grep = a.slice('--grep='.length);
-    else if (a.startsWith('--prompt-count=')) {
-      out.promptPreviewCount = Number(a.slice('--prompt-count='.length));
-    } else if (a.startsWith('--prompt-chars=')) {
-      out.promptPreviewChars = Number(a.slice('--prompt-chars='.length));
-    } else if (a.startsWith('--truncate-chars=')) {
-      out.truncateChars = Number(a.slice('--truncate-chars='.length));
-    }
-    else if (a.startsWith('--days=')) out.days = Number(a.slice('--days='.length));
-    else if (a.startsWith('--start=')) out.startDate = a.slice('--start='.length);
-    else if (a.startsWith('--end=')) out.endDate = a.slice('--end='.length);
-    else if (a.startsWith('--source=')) out.source = parseSource(a.slice('--source='.length));
-    else if (a.startsWith('--model=')) out.model = a.slice('--model='.length);
-    else if (a.startsWith('--by=')) out.by = a.slice('--by='.length);
-    else if (a.startsWith('--table=')) out.table = a.slice('--table='.length);
-    else if (a.startsWith('--db=')) out.dbPath = a.slice('--db='.length);
-    else if (a.startsWith('--meta=')) out.metaPath = a.slice('--meta='.length);
-    else if (a.startsWith('--prompts=')) {
-      out.promptsSpec = a.slice('--prompts='.length);
-      if (out.cmd === 'sync') out.cmd = 'prompts';
-    } else if (a.startsWith('--id=')) out.id = a.slice('--id='.length);
-    else if (a.startsWith('--session=') || a.startsWith('--session_id=')) {
-      out.id = a.includes('session_id=')
-        ? a.slice('--session_id='.length)
-        : a.slice('--session='.length);
-    } else if (a.startsWith('--ref=')) out.ref = a.slice('--ref='.length);
-    else if (a.startsWith('--title=')) out.title = a.slice('--title='.length);
-    else if (a.startsWith('--cwd=')) out.cwd = a.slice('--cwd='.length);
-    else if (a.startsWith('--parent=')) out.parentId = a.slice('--parent='.length);
-    else if (a.startsWith('--limit=')) out.limit = Number(a.slice('--limit='.length));
-    else if (a.startsWith('--offset=')) out.offset = Number(a.slice('--offset='.length));
-    else if (a.startsWith('--max-output-chars=')) {
-      out.maxOutputChars = Number(a.slice('--max-output-chars='.length));
-    } else if (a.startsWith('--from=')) out.from = Number(a.slice('--from='.length));
-    else if (a.startsWith('--to=')) out.to = Number(a.slice('--to='.length));
-    else if (a.startsWith('--text-preview=')) {
-      out.textPreview = Number(a.slice('--text-preview='.length));
-    } else if (a.startsWith('--max-files=')) {
-      out.maxFiles = Number(a.slice('--max-files='.length));
-    } else if (a.startsWith('--max-work-items=')) {
-      out.maxWorkItems = Number(a.slice('--max-work-items='.length));
-    } else if (a.startsWith('--max-user-turns=')) {
-      out.maxUserTurns = Number(a.slice('--max-user-turns='.length));
-    } else if (a.startsWith('--msg=')) {
-      out.msgIds = a.slice('--msg='.length).split(',').map((s) => s.trim()).filter(Boolean);
-    } else if (a.startsWith('--max-steps=')) out.maxSteps = Number(a.slice('--max-steps='.length));
-    else if (a.startsWith('--tool=')) out.tool = a.slice('--tool='.length);
-    else if (a.startsWith('--skill=')) out.skill = a.slice('--skill='.length);
-    else if (a === '--include-user') out.includeUser = true;
-    else if (a === '--with-prompts') out.withPrompts = true;
-    else if (a.startsWith('--per=')) out.per = a.slice('--per='.length);
-    else if (a.startsWith('--max-chars=')) out.maxChars = Number(a.slice('--max-chars='.length));
-    else if (a.startsWith('--status=')) out.status = a.slice('--status='.length);
-    else if (a.startsWith('--min-dur=')) out.minDur = Number(a.slice('--min-dur='.length));
-    else if (a.startsWith('--sort=')) out.sort = a.slice('--sort='.length);
-    else if (a.startsWith('--out=') || a.startsWith('--output=')) {
-      out.out = a.includes('--output=')
-        ? a.slice('--output='.length)
-        : a.slice('--out='.length);
-    } else if (a.startsWith('--format=')) {
-      const f = a.slice('--format='.length).toLowerCase();
-      if (f === 'json' || f === 'jsonl' || f === 'md' || f === 'markdown') {
-        out.format = f === 'markdown' ? 'md' : f;
-      } else {
-        throw new Error(`--format expects json|jsonl|md, got ${f}`);
-      }
-    } else if (a === '--json') {
-      out.format = 'json';
-    } else if (a === '--md' || a === '--markdown') {
-      out.format = 'md';
-    } else if (a.startsWith('-')) {
-      throw new Error(`unknown flag: ${a}`);
-    } else {
-      throw new Error(`unexpected arg: ${a}`);
-    }
-  }
-
-  return out;
-}
-
-function usage() {
-  console.log(`ai-coding-sessions CLI
-
-Usage:
-  bun src/store/cli.ts <command> [options]
-  bun src/store/cli.ts [sync options]     # bare flags = sync (legacy)
-
-Commands:
-  list         List sessions (cache default; --live; --parent=; --roots; --cwd=; --model=)
-  children     List child sessions of --id (cache; alias of list --parent=)
-  detail       Session detail live (size flags for Agent context; --msg= 按 msg id 单条展开)
-  trace        Trajectory skeleton (default no tool I/O)  [alias: timeline]
-  tool-errors  Tool error/soft rows for one session
-  failures     跨 source 失败汇总 (API 异常 + Tool fail; --days/--start/--end/--source)
-  handoff      Cross-agent resume summary (inert)  [alias: resume-summary]
-  digest       Multi-session daily digest (roots → handoff 聚合; 默认 --days=1; --format=md)
-  resolve      Resolve --ref= / --id= under filters (cwd/source/window)
-  prompts      Cached user prompts (单条 --id / 批量 --id=a,b / 窗口批量 + --jsonl)
-  set-title    Cache overlay title (Agent/user; sync-safe)
-  title-review Review title candidates: title + prompt count + truncated prompts
-  stats        Aggregate counts / tokens; bySource + by_model + tokensByDay/costByDay
-               --model= 子串过滤模型; --by=model,day 出模型×日交叉; split=root vs subagent
-  scan         跨 session prompt 检索 (缓存 prompts 表, cache-first)
-  tool-calls   跨 session tool call 导出 jsonl (--build 物化 / --live 直读)
-  skill-reads  skill 读取抽取 (Skill tool + SKILL.md 等 skills/ 文件; --build 物化 / --live 直读)
-  texts        会话正文导出 (assistant 可见 text parts; --build 物化 / --per=part|session / --live 直读)
-  perf         性能检查: 各 source list(×2)/detail/extract 分阶段采样 + 阈值警告
-  sync         Incremental sync → SQLite
-  refs         listRefs only
-  schema       缓存表结构 + 口径速查 (--table= 单表; Agent 裸查 sqlite 前先看这个)
-  help
-
-Agent trajectory (issue #1):
-  list --source=kimi --days=3 --limit=20
-  children --source=kimi --id=<parent>
-  trace --source=kimi --id=<id>                 # skeleton
-  trace --source=kimi --id=<id> --io --tool=Bash
-  trace --source=kimi --id=<id> --format=md --out=trace.md
-  tool-errors --source=kimi --id=<id> --status=hard
-  detail --source=kimi --id=<id> --tools-only --max-output-chars=500
-  detail --source=kimi --id=<id> --from=0 --to=5 --no-reasoning
-  stats --source=all --days=7                   # clipped totals + quality
-
-Cross-agent handoff (issue #4):
-  # resume brief (not full transcript) — defaults: user/goal 500, last_assistant 3000
-  list --cwd=. --days=7 --roots --limit=20
-  resolve --source=grok --cwd=. --ref=latest
-  resolve --source=all --ref="partial title"
-  handoff --source=kimi --id=<id>
-  handoff --source=grok --cwd=. --ref=latest
-  handoff --source=claude --ref="fix auth" --format=md --out=handoff.md
-  handoff --source=kimi --id=<id> --text-preview=8000   # override both caps; 0 = 不截断
-  handoff --source=kimi --id=<id> --text-preview=0 --max-user-turns=20 --max-files=100  # 详细版
-  # 输出自带 next_commands 指引; turns[] 带 user_id / i_start..i_end 供选择性展开:
-  detail --source=kimi --id=<id> --msg=<msgId>          # 单条展开某条消息 (逗号批量, 支持前缀)
-  detail --source=kimi --id=<id> --from=N --to=M --no-reasoning   # 整轮展开某 turn
-  # need tool I/O / full messages → detail (not handoff)
-
-Multi-session digest (自动化 memory 聚合; 默认 roots-only + 当天):
-  digest                                  # 今日 roots digest (JSON)
-  digest --days=7 --source=all --limit=30
-  digest --cwd=. --format=md --out=digest.md   # 按 project 分组, 可 append 到 memory
-  digest --text-preview=800               # 覆盖 goal/stop/next 截断 cap
-
-Content scan (issue #7 方向 H; prompt 走缓存需先 sync):
-  scan --grep='kimi -p' --days=90                      # 7 CLI 入口归因 (prompt 侧)
-  scan --grep='parent_id' --regex --limit=10
-  # --limit=N 命中 session 数上限 (默认 20); --max-output-chars=N preview 长度 (默认 200)
-
-Tool calls export (数据出口与检索解耦; jsonl 每行自含 session 归因, 落盘后 grep/jq/python 接管):
-  tool-calls --build --days=90                         # live 提取物化 (增量, 已 built 且未过期的 session 跳过)
-  tool-calls --days=90 --out=tc.jsonl                  # cache-first 导出 jsonl
-  tool-calls --days=14 --tool=Bash | grep 'grok -m'    # 管道直查
-  tool-calls --days=7 --live --io --max-output-chars=500   # 跳过物化表 live 直读 + 附 output preview
-  tool-calls --days=30 --sort=dur | head -20           # 最慢 tool call (dur_ms 降序)
-  tool-calls --days=12 --min-dur=30000 --out=slow.jsonl   # 只导 dur_ms>=30000 的行
-  # 每行带 dur_ms (tool 耗时; pi=toolResult.durationMs, opencode=part.state.time; 无耗时信息为 null)
-  # 默认 cache-first (先 --build); --limit=N 行上限 (默认 5000); --format=json 包装数组
-
-Skill reads (skill 使用轨迹: Skill tool 调用 + read 类工具读 skills/<name>/ 文件; 三阶段: build 物化 / cache 导出 / live 兜底):
-  skill-reads --build --days=90                        # 第一步: 物化 (增量, 已 built 且未过期 session 跳过)
-  skill-reads --build --days=90 --force-rebuild        # 强制重提全部 (绕过 built_at 短路, 修识别漏接)
-  skill-reads --days=90 --out=skills.jsonl             # 第二步: 导出 (cache-first, 读物化表打平 jsonl)
-  skill-reads --days=30 --skill=vault-ops              # 按 skill 名过滤
-  skill-reads --days=30 --skill='ai-%' --format=json   # 前缀模糊 + JSON 包装
-  skill-reads --days=30 --live --out=/tmp/x.jsonl      # 第三步: 跳过物化表 live 直读 (兜底)
-
-Session texts (会话正文语料: assistant 可见 text parts, 排除 reasoning/tool; 三阶段同 skill-reads):
-  texts --build --days=90                           # 第一步: 物化 (增量, 已 built 且未过期 session 跳过)
-  texts --days=90 --per=part --out=texts.jsonl      # 第二步: 导出 (一行一 part, 自含 session 归因)
-  texts --days=90 --per=session --with-prompts --out=corpus.jsonl  # 一行一 session: title/date/正文/可选 prompts
-  texts --days=7 --live --per=session               # 第三步: 跳过物化表 live 直读
-  texts --days=30 --max-chars=20000 --include-user  # 单 part 截断 + 附带 user 侧文本
-  # 口径: 默认只取 assistant 的 text part; reasoning/thinking/tool I/O/snapshot 一律不收
-
-Perf check (变更 sources/store 后的性能回归; 详见 README「Performance check」):
-  perf                                                 # 全 source: list×2 + detail/extract 采样
-  perf --days=30 --limit=8                             # 30 天窗口, 每 source 采样 8 个
-  perf --source=grok                                   # 单 source
-  perf --all --days=30                                 # detail 扫全窗口, 输出最慢 session top5
-  # list2_ms 应显著低于 list_ms (list 缓存生效); detail_avg_ms>300 / list_ms>1000 → WARN
-
-Custom title (cache overlay; sync-safe):
-  list --untitled --days=7 --roots
-  title-review --days=7 --roots            # Agent 判断依据: title + prompts
-  prompts --source=kimi --id=<id>
-  prompts --source=kimi --id=a,b,c         # 同 source 批量 (逗号分隔 id)
-  prompts --source=kimi --days=7 --roots --limit=20   # 窗口批量 (默认 7 天; --jsonl 每行一条)
-  set-title --source=kimi --id=<id> --title="知乎爬虫评审"
-  set-title --source=opencode --id=ses_xxx --title="..." --write-source
-  set-title --source=kimi --id=<id> --clear
-
-Options:
-  --source=NAME       all|${ALL_SOURCES.join('|')}
-  --days=N --start= --end=
-  --id=SESSION        detail/trace/tool-errors/prompts/children/handoff (prompts 支持逗号批量)
-  --prompts=SRC:ID    prompts legacy: source:sessionId (逗号分隔多 spec)
-  --ref=REF           handoff/resolve: latest|id|path|title substring
-  --cwd=PATH          list/handoff/resolve: filter by project path
-  --parent=SESSION    list children of parent
-  --roots             list top-level only (no parent_id)
-  --untitled          list: weak source title and no custom_title
-  --title=TEXT        set-title
-  --clear             set-title: remove custom_title
-  --write-source      set-title: also write OpenCode source DB
-  --prompt-count=N    title-review: preview prompt count per session (default 3)
-  --prompt-chars=N    title-review: preview chars per prompt (default 300)
-  --truncate-chars=N  prompts: truncate each prompt (default 300; head/tail halves joined by
-                      '...', whitespace collapsed); 0 = full raw text
-  --include-empty     title-review: also list sessions with no prompts
-  --limit=N --offset=N
-  --model=PATTERN     list/stats: modelKey 子串匹配 (大小写不敏感)
-                      list → 只留用了该模型的 session; stats → 收窄 session 与模型维度统计
-  --by=model,day      stats: 额外输出 by_model_day (模型×日) 交叉表
-  --live              list: live convert; skill-reads: 跳过物化表 live 直读
-  --full-fields       list/detail info: full objects
-  --no-messages       detail: skip messages
-  --with-children     detail/trace/handoff: attach children from cache
-  --tools-only        detail: tool(+step) parts only
-  --no-reasoning      detail: drop reasoning/thinking parts
-  --max-output-chars=N  truncate tool I/O & long text
-  --from=N --to=N     message index range
-  --io                trace/tool-errors: include tool I/O previews
-  --grep=PATTERN      scan: 匹配 pattern (默认大小写不敏感 substring)
-  --regex             scan: pattern 按 RegExp (忽略大小写)
-  --build             tool-calls/skill-reads/texts: live 提取并物化 (增量; 需配合 --days)
-  --force-rebuild     * --build: 强制重提 (绕过 built_at 短路, 修识别漏接)
-  --per=part|session  texts: 导出粒度 (默认 part 一行一 text part; session 一行一 session 正文拼接)
-  --max-chars=N       texts: 单 part 字符上限 (head/tail 各半; 0 = 不截断)
-  --include-user      texts: 收录 user role 的 text part (默认只 assistant)
-  --with-prompts      texts --per=session: 附带 user prompts (缓存 prompts 表)
-  --tool=NAME --status=STATUS  tool-calls/filter tools (error|soft|hard|completed)
-  --min-dur=MS        tool-calls: 只导出 dur_ms >= MS 的行 (dur_ms 为 null 的丢弃)
-  --sort=dur          tool-calls: 按 dur_ms 降序 (默认原 idx 顺序)
-  --skill=NAME        skill-reads: skill 名过滤 (= / 前缀模糊 %)
-  --reasoning         trace: include reasoning_preview
-  --tool=NAME --status=STATUS  filter tools (error|soft|hard|completed)
-  --text-preview=N    handoff: override user+assistant caps (default 500/3000; 0 = 不截断);
-                      trace: text_preview length
-  --max-files=N       handoff: files_touched 上限 (default 30)
-  --max-work-items=N  handoff: work_done 条目上限 (default 12)
-  --max-user-turns=N  handoff: work_done 收录最近 user turns 数 (default 3)
-  --msg=ID[,ID...]    detail: 按 msg id 单条展开 (精确或前缀; 优先于 --from/--to)
-  --max-steps=N
-  --jsonl             trace: one JSON object per line; prompts 批量: 每行一个 session
-  --format=json|jsonl|md   export format (trace/handoff; default json)
-  --out=PATH          write export to file (format from ext if unset)
-  --full --reconcile  sync
-  --db=PATH --meta=PATH
-  --raw               single-line JSON
-  --compact           list/detail: 精简字段 (默认已开; 兼容旧 flag)
-  --verbose, -v       sqlite 生命周期日志打到 stderr (默认静默, 避免污染 JSON)
-  -h, --help
-
-Env: AI_CODING_SESSIONS_DB / AI_CODING_SESSIONS_META / AI_CODING_SESSIONS_QUIET
-`);
+function usage(cmd?: Command) {
+  console.log(formatSubcommandHelp(cmd));
 }
 
 /** Agent 常把 stdout+stderr 一起 JSON.parse; CLI 默认关掉 sqlite 开关库 banner */
@@ -607,18 +160,32 @@ function applyCliSqliteQuiet(args: CliArgs) {
   setSqliteQuiet(true);
 }
 
-function resolveExportFormat(args: CliArgs, fallback: TraceExportFormat = 'json'): TraceExportFormat {
+function resolveExportFormat(args: CliArgs, fallback: CliOutputFormat = 'json'): CliOutputFormat {
   if (args.format) return args.format;
   if (args.jsonl) return 'jsonl';
-  if (args.out) return inferTraceFormat(args.out, fallback);
+  if (args.out) return inferTraceFormat(args.out, fallback === 'table' ? 'json' : fallback);
   return fallback;
+}
+
+/** 校验命令是否支持解析出的输出格式 */
+function resolveCommandFormat<T extends CliOutputFormat>(
+  args: CliArgs,
+  fallback: T,
+  allowed: readonly T[],
+  cmdName: string,
+): T {
+  const fmt = resolveExportFormat(args, fallback) as CliOutputFormat;
+  if (!(allowed as readonly string[]).includes(fmt)) {
+    throw new Error(`${cmdName} does not support --format=${fmt}; expected ${allowed.join('|')}`);
+  }
+  return fmt as T;
 }
 
 /** 写 --out 或 stdout；有 out 时 stdout 回执 {ok,out,bytes,format} */
 function emitExport(
   body: string,
   args: CliArgs,
-  format: TraceExportFormat,
+  format: CliOutputFormat,
   meta?: Record<string, unknown>,
 ) {
   if (args.out) {
@@ -629,31 +196,37 @@ function emitExport(
         out: args.out,
         bytes: Buffer.byteLength(body, 'utf8'),
         format,
-        ...(meta || {}),
+        ...meta,
       },
       args.pretty,
+      args.sparse,
     );
     return;
   }
   process.stdout.write(body.endsWith('\n') ? body : `${body}\n`);
 }
 
-function printJson(data: unknown, pretty: boolean) {
-  console.log(pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data));
+function printJson(data: unknown, pretty: boolean, sparse = false) {
+  const payload = sparse ? stripNullFields(data) : data;
+  console.log(pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload));
 }
 
-function resolveWindow(args: CliArgs): { startDate?: string; endDate?: string } {
-  if (args.startDate || args.endDate) {
-    return { startDate: args.startDate, endDate: args.endDate };
-  }
-  if (args.days != null && args.days > 0) {
-    const end = new Date();
-    const start = new Date(end);
-    start.setDate(start.getDate() - (args.days - 1));
-    const fmt = (d: Date) => d.toISOString().slice(0, 10);
-    return { startDate: fmt(start), endDate: fmt(end) };
-  }
-  return {};
+/** --fresh 时在读库前跑一次增量脏检同步（minIntervalMs=0 绕过 90s 节流闸） */
+async function maybeEnsureFresh(args: CliArgs): Promise<void> {
+  if (!args.fresh) return;
+  const res = await ensureFresh({
+    minIntervalMs: 0,
+    sync: {
+      days: args.days ?? 7,
+      startDate: args.startDate,
+      endDate: args.endDate,
+      source: args.source,
+      dbPath: args.dbPath,
+      metaPath: args.metaPath,
+      closeAfter: false,
+    },
+  });
+  if (res.synced) closeAiCodingStats();
 }
 
 function compactSession(s: UnifiedSessionInfo) {
@@ -670,6 +243,7 @@ function compactSession(s: UnifiedSessionInfo) {
     session_status: s.session_status ?? null,
     models_used: s.models_used ?? null,
     thinking_effort: s.thinking_effort ?? null,
+    active_duration_ms: s.active_duration_ms ?? null,
     total_tokens: s.total_tokens ?? 0,
     total_input: s.total_input ?? 0,
     total_output: s.total_output ?? 0,
@@ -708,18 +282,6 @@ function parsePromptsSpec(spec: string): { source: SourceId; sessionId: string }
   return { source, sessionId };
 }
 
-function requireOneSource(args: CliArgs, cmd: string): SourceId {
-  if (args.source === 'all') {
-    throw new Error(`${cmd} requires --source=<one source>, not all`);
-  }
-  return args.source;
-}
-
-function requireId(args: CliArgs, cmd: string): string {
-  if (!args.id) throw new Error(`${cmd} requires --id=<sessionId>`);
-  return args.id;
-}
-
 // 约束与 overlaySessionDetail / getSessionDetail 对齐，避免泛型 T 与返回类型不兼容
 async function overlayLiveDetail<T extends UnifiedSessionDetail | null>(
   args: CliArgs,
@@ -743,14 +305,147 @@ function loadChildrenFromCache(
   return compact ? result.sessions.map(compactSession) : result.sessions;
 }
 
+/** 单 session 定位：支持 URL / ?source= / 位置参数 / ≥6位短前缀 / 省略 --source 自动反查 / latest */
+async function resolveSingleTarget(
+  args: CliArgs,
+  cmd: string,
+  opts?: { allowDefaultLatest?: boolean; allowLiveFallback?: boolean },
+): Promise<
+  | {
+      ok: true;
+      source: SourceId;
+      id: string;
+      match: string;
+      session?: UnifiedSessionInfo;
+      candidates: number;
+      startDate?: string;
+      endDate?: string;
+    }
+  | { ok: false }
+> {
+  const rawInput = args.id || args.ref || args.positionals[0];
+  if (!rawInput && !opts?.allowDefaultLatest) {
+    throw new Error(`${cmd} requires <ref> or --id=<sessionId>`);
+  }
+  const rawRef = rawInput || 'latest';
+  const parsed = parseSessionRefInput(rawRef);
+  const effectiveSource: SourceId | 'all' =
+    args.source !== 'all' ? args.source : (parsed.sourceHint ?? 'all');
+
+  const { startDate, endDate } = resolveWindow(args);
+  await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
+  let candidateCount = 0;
+  try {
+    // 快路径：显式或 URL 推断出单源 + 非 latest + 无过滤时，先直接查主键避免扫表
+    if (
+      effectiveSource !== 'all'
+      && parsed.ref
+      && parsed.ref.toLowerCase() !== 'latest'
+      && !args.cwd
+      && !args.parentId
+      && !args.rootsOnly
+    ) {
+      const exactCached = getCachedSession(effectiveSource, parsed.ref);
+      if (exactCached) {
+        return {
+          ok: true,
+          source: effectiveSource,
+          id: exactCached.id,
+          match: 'id',
+          session: exactCached,
+          candidates: 1,
+          startDate,
+          endDate,
+        };
+      }
+    }
+
+    const { sessions } = queryCached({
+      source: effectiveSource,
+      startDate,
+      endDate,
+      parentId: args.parentId,
+      rootsOnly: args.rootsOnly,
+      cwd: args.cwd,
+    });
+    candidateCount = sessions.length;
+
+    const resolved = resolveSessionRef(sessions, rawRef, {
+      preferRoots: !args.id && !args.parentId,
+    });
+    if (resolved.ok) {
+      if (!isSourceId(String(resolved.session.source))) {
+        printJson(
+          {
+            ok: false,
+            error: 'invalid_source',
+            message: `resolved session has invalid source: ${resolved.session.source}`,
+          },
+          args.pretty,
+        );
+        process.exitCode = 1;
+        return { ok: false };
+      }
+      return {
+        ok: true,
+        source: resolved.session.source as SourceId,
+        id: resolved.session.id,
+        match: resolved.match,
+        session: resolved.session,
+        candidates: candidateCount,
+        startDate,
+        endDate,
+      };
+    }
+
+    // 刚生成尚未 sync 进 SQLite 但明确给了单源 + id 时，允许直接回退 live detail 尝试
+    const looksLikeId =
+      parsed.ref.length >= 6
+      && parsed.ref.toLowerCase() !== 'latest'
+      && !/\s/.test(parsed.ref)
+      && !parsed.ref.includes('/')
+      && !parsed.ref.includes('\\');
+    if (opts?.allowLiveFallback && effectiveSource !== 'all' && (args.id || parsed.sourceHint) && looksLikeId) {
+      return {
+        ok: true,
+        source: effectiveSource,
+        id: parsed.ref,
+        match: 'id',
+        candidates: candidateCount,
+        startDate,
+        endDate,
+      };
+    }
+
+    printResolveFailure(resolved, args.pretty);
+    return { ok: false };
+  } finally {
+    closeStoreDb();
+  }
+}
+
 async function cmdList(args: CliArgs) {
   const { startDate, endDate } = resolveWindow(args);
-  const limit = args.limit;
+  const format = resolveCommandFormat(args, 'json', ['json', 'jsonl', 'md', 'table'], 'list');
+  const isHumanFormat = format === 'table' || format === 'md';
+  // 表格/Markdown 人类视图防炸屏：未指定 --limit 且未指定 --all 时默认 50 条
+  const limit = args.limit ?? (isHumanFormat && !args.all ? 50 : undefined);
   const offset = args.offset;
   const parentId = args.parentId;
   const cwd = args.cwd;
 
+  if (!args.live) {
+    await maybeEnsureFresh(args);
+  }
+
+  let sessions: UnifiedSessionInfo[];
+  let total: number;
+  let bySource: Record<string, number>;
+  let lastUpdatedAt: Date | undefined;
+  let mode: 'live' | 'cache' = 'cache';
+
   if (args.live) {
+    mode = 'live';
     await initAiCodingStats();
     try {
       const result = await listSessions({
@@ -758,7 +453,7 @@ async function cmdList(args: CliArgs) {
         startDate,
         endDate,
       });
-      let sessions = result.sessions;
+      sessions = result.sessions;
       await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
       try {
         sessions = applyCustomTitles(sessions);
@@ -771,94 +466,119 @@ async function cmdList(args: CliArgs) {
         sessions = sessions.filter((s) => s.parent_id == null || s.parent_id === '');
       }
       if (cwd) sessions = filterSessionsByCwd(sessions, cwd);
+      if (args.id) {
+        const q = args.id.trim().toLowerCase();
+        sessions = sessions.filter((s) =>
+          q.length >= 6 ? s.id.toLowerCase().startsWith(q) : s.id.toLowerCase() === q,
+        );
+      }
+      if (args.status) {
+        const allow = new Set(
+          args.status
+            .split(',')
+            .map((v) => v.trim().toLowerCase())
+            .filter(Boolean),
+        );
+        sessions = sessions.filter((s) => allow.has(String(s.session_status || '').toLowerCase()));
+      }
+      if (args.grep) {
+        const q = args.grep.toLowerCase();
+        sessions = sessions.filter((s) =>
+          [s.title, s.custom_title, s.source_title, s.project_name, s.directory, s.id]
+            .filter(Boolean)
+            .some((v) => String(v).toLowerCase().includes(q)),
+        );
+      }
       if (args.model) sessions = sessions.filter((s) => modelsUsedMatches(s.models_used, args.model!));
       if (args.untitledOnly) {
         sessions = sessions.filter((s) => !s.title_is_custom && isWeakTitle(s.source_title ?? s.title));
       }
-      const total = sessions.length;
+      total = sessions.length;
       if (offset) sessions = sessions.slice(offset);
       if (limit != null) sessions = sessions.slice(0, limit);
-      printJson(
-        {
-          mode: 'live',
-          total,
-          returned: sessions.length,
-          parent_id: parentId ?? null,
-          roots_only: args.rootsOnly || null,
-          cwd: cwd ?? null,
-          bySource: result.bySource,
-          startDate: startDate ?? null,
-          endDate: endDate ?? null,
-          sessions: args.compact ? sessions.map(compactSession) : sessions,
-        },
-        args.pretty,
-      );
+      bySource = result.bySource;
     } finally {
       closeAiCodingStats();
     }
+  } else {
+    await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
+    try {
+      const result = queryCached({
+        source: args.source,
+        startDate,
+        endDate,
+        id: args.id,
+        status: args.status,
+        grep: args.grep,
+        parentId,
+        rootsOnly: args.rootsOnly,
+        cwd,
+        untitledOnly: args.untitledOnly,
+        models: args.model ? [args.model] : undefined,
+        limit,
+        offset,
+      });
+      sessions = result.sessions;
+      total = result.total;
+      bySource = result.bySource;
+      lastUpdatedAt = result.lastUpdatedAt;
+    } finally {
+      closeStoreDb();
+    }
+  }
+
+  const truncated = sessions.length < total;
+  if (format === 'table') {
+    const body = formatListTable(sessions, {
+      total,
+      returned: sessions.length,
+      lastUpdatedAt,
+      truncated,
+      limit,
+    });
+    emitExport(body, args, 'table', { total, returned: sessions.length });
+    return;
+  }
+  if (format === 'md') {
+    const body = formatListMarkdown(sessions, {
+      total,
+      returned: sessions.length,
+      lastUpdatedAt,
+      truncated,
+      limit,
+    });
+    emitExport(body, args, 'md', { total, returned: sessions.length });
+    return;
+  }
+  if (format === 'jsonl') {
+    const rows = args.compact ? sessions.map(compactSession) : sessions;
+    const body = rows.map((r) => JSON.stringify(args.sparse ? stripNullFields(r) : r)).join('\n');
+    emitExport(body ? `${body}\n` : '', args, 'jsonl', { total, returned: sessions.length });
     return;
   }
 
-  await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
-  try {
-    const result = queryCached({
-      source: args.source,
-      startDate,
-      endDate,
-      parentId,
-      rootsOnly: args.rootsOnly,
-      cwd,
-      untitledOnly: args.untitledOnly,
-      models: args.model ? [args.model] : undefined,
-      limit,
-      offset,
-    });
-    printJson(
-      {
-        mode: 'cache',
-        total: result.total,
-        returned: result.sessions.length,
-        parent_id: parentId ?? null,
-        roots_only: args.rootsOnly || null,
-        cwd: cwd ?? null,
-        bySource: result.bySource,
-        lastUpdatedAt: result.lastUpdatedAt ?? null,
-        startDate: startDate ?? null,
-        endDate: endDate ?? null,
-        sessions: args.compact
-          ? result.sessions.map(compactSession)
-          : result.sessions,
-      },
-      args.pretty,
-    );
-  } finally {
-    closeStoreDb();
+  const payload = {
+    mode,
+    total,
+    returned: sessions.length,
+    truncated,
+    parent_id: parentId ?? null,
+    roots_only: args.rootsOnly || null,
+    cwd: cwd ?? null,
+    bySource,
+    lastUpdatedAt: lastUpdatedAt ?? null,
+    startDate: startDate ?? null,
+    endDate: endDate ?? null,
+    sessions: args.compact ? sessions.map(compactSession) : sessions,
+  };
+  if (args.out) {
+    const body = args.pretty
+      ? JSON.stringify(args.sparse ? stripNullFields(payload) : payload, null, 2)
+      : JSON.stringify(args.sparse ? stripNullFields(payload) : payload);
+    emitExport(body, args, 'json', { total, returned: sessions.length });
+    return;
   }
-}
-
-/** 加载候选 sessions（cache；供 resolve/handoff） */
-async function loadCandidateSessions(args: CliArgs): Promise<{
-  sessions: UnifiedSessionInfo[];
-  startDate?: string;
-  endDate?: string;
-  mode: 'cache';
-}> {
-  const { startDate, endDate } = resolveWindow(args);
-  await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
-  try {
-    const result = queryCached({
-      source: args.source,
-      startDate,
-      endDate,
-      parentId: args.parentId,
-      rootsOnly: args.rootsOnly,
-      cwd: args.cwd,
-      // resolve 需要全量候选后再 limit；handoff 同理
-    });
-    return { sessions: result.sessions, startDate, endDate, mode: 'cache' };
-  } finally {
-    closeStoreDb();
-  }
+  printJson(payload, args.pretty, args.sparse);
 }
 
 function printResolveFailure(result: Extract<ResolveResult, { ok: false }>, pretty: boolean) {
@@ -876,75 +596,51 @@ function printResolveFailure(result: Extract<ResolveResult, { ok: false }>, pret
 }
 
 async function cmdResolve(args: CliArgs) {
-  const { sessions, startDate, endDate } = await loadCandidateSessions(args);
-  const ref = args.id || args.ref || 'latest';
-  const result = resolveSessionRef(sessions, ref, { preferRoots: !args.id && !args.parentId });
+  await maybeEnsureFresh(args);
+  const target = await resolveSingleTarget(args, 'resolve', { allowDefaultLatest: true });
+  if (!target.ok) return;
 
-  if (!result.ok) {
-    printResolveFailure(result, args.pretty);
-    return;
-  }
-
+  const ref = args.id || args.ref || args.positionals[0] || 'latest';
   printJson(
     {
       ok: true,
-      match: result.match,
+      match: target.match,
       reference: ref,
       cwd: args.cwd ?? null,
       source_filter: args.source,
-      startDate: startDate ?? null,
-      endDate: endDate ?? null,
-      candidates: sessions.length,
-      session: args.compact ? compactSession(result.session) : result.session,
+      startDate: target.startDate ?? null,
+      endDate: target.endDate ?? null,
+      candidates: target.candidates,
+      session: args.compact && target.session ? compactSession(target.session) : target.session,
     },
     args.pretty,
+    args.sparse,
   );
 }
 
-/** 组装可复制的 CLI 前缀：argv[1] 相对 cwd 还原调用路径 */
+/** 组装可复制的 CLI 前缀：全局 bin 调用时直接返回 ai-coding-sessions */
 function resolveCliPrefix(): string {
   const script = process.argv[1];
   if (!script) return 'bun src/store/cli.ts';
+  if (
+    script.endsWith('/ai-coding-sessions/src/store/cli.ts')
+    || script.endsWith('\\ai-coding-sessions\\src\\store\\cli.ts')
+    || script.includes('/.bun/bin/')
+  ) {
+    return 'ai-coding-sessions';
+  }
   const rel = relative(process.cwd(), resolve(script));
   return `bun ${rel && !rel.startsWith('..') ? rel : script}`;
 }
 
 async function cmdHandoff(args: CliArgs) {
-  // 1) resolve id+source
-  let source: SourceId;
-  let id: string;
-  let matchKind: string | null = null;
-
-  if (args.id && args.source !== 'all') {
-    source = args.source;
-    id = args.id;
-    matchKind = 'id';
-  } else {
-    const { sessions } = await loadCandidateSessions(args);
-    const ref = args.id || args.ref || 'latest';
-    const resolved = resolveSessionRef(sessions, ref, {
-      preferRoots: !args.id && !args.parentId,
-    });
-    if (!resolved.ok) {
-      printResolveFailure(resolved, args.pretty);
-      return;
-    }
-    if (!isSourceId(String(resolved.session.source))) {
-      printJson(
-        {
-          ok: false,
-          error: 'invalid_source',
-          message: `resolved session has invalid source: ${resolved.session.source}`,
-        },
-        args.pretty,
-      );
-      process.exitCode = 1;
-      return;
-    }
-    source = resolved.session.source as SourceId;
-    id = resolved.session.id;
-    matchKind = resolved.match;
-  }
+  await maybeEnsureFresh(args);
+  const target = await resolveSingleTarget(args, 'handoff', {
+    allowDefaultLatest: true,
+    allowLiveFallback: true,
+  });
+  if (!target.ok) return;
+  const { source, id, match: matchKind } = target;
 
   await initAiCodingStats();
   try {
@@ -982,7 +678,7 @@ async function cmdHandoff(args: CliArgs) {
 
     const nextCommands = buildHandoffNextCommands(handoff, { cliPrefix: resolveCliPrefix() });
 
-    const format = resolveExportFormat(args, 'json');
+    const format = resolveCommandFormat(args, 'json', ['json', 'md'], 'handoff');
     const payload = {
       ok: true,
       match: matchKind,
@@ -997,20 +693,25 @@ async function cmdHandoff(args: CliArgs) {
     }
 
     if (args.out) {
-      const body = args.pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload);
+      const data = args.sparse ? stripNullFields(payload) : payload;
+      const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
       emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', { source, id });
       return;
     }
-    printJson(payload, args.pretty);
+    printJson(payload, args.pretty, args.sparse);
   } finally {
     closeAiCodingStats();
   }
 }
 
 async function cmdChildren(args: CliArgs) {
-  const id = requireId(args, 'children');
-  // children = list --parent=id
-  args.parentId = id;
+  await maybeEnsureFresh(args);
+  const raw = args.id || args.ref || args.positionals[0];
+  if (!raw) throw new Error('children requires <parentId> or --id=<parentId>');
+  const target = await resolveSingleTarget(args, 'children', { allowLiveFallback: true });
+  if (!target.ok) return;
+  args.parentId = target.id;
+  args.source = args.source !== 'all' ? args.source : target.source;
   args.id = undefined;
   await cmdList(args);
 }
@@ -1023,6 +724,7 @@ async function cmdDigest(args: CliArgs) {
   // digest 默认窗口 = 当天（list 默认全量，对 digest 无意义）
   if (!args.startDate && !args.endDate && args.days == null) args.days = 1;
   const { startDate, endDate } = resolveWindow(args);
+  await maybeEnsureFresh(args);
 
   let sessions: UnifiedSessionInfo[];
   await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
@@ -1057,43 +759,54 @@ async function cmdDigest(args: CliArgs) {
       },
     );
 
-    const format = resolveExportFormat(args, 'json');
+    const format = resolveCommandFormat(args, 'json', ['json', 'md'], 'digest');
     if (format === 'md') {
       emitExport(formatDigestMarkdown(result), args, 'md', { digested: result.digested });
       return;
     }
     if (args.out) {
-      const body = args.pretty ? JSON.stringify(result, null, 2) : JSON.stringify(result);
+      const data = args.sparse ? stripNullFields(result) : result;
+      const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
       emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', {
         digested: result.digested,
       });
       return;
     }
-    printJson(result, args.pretty);
+    printJson(result, args.pretty, args.sparse);
   } finally {
     closeAiCodingStats();
   }
 }
 
-/** 跨 session prompt 检索 (缓存 prompts 表; tool input 用 tool-calls 导出后自行 grep) */
+/** 跨 session prompt 检索 (缓存 prompts 表; 非 regex 时 SQL 预筛避免 N+1 全表扫描) */
 async function cmdScan(args: CliArgs) {
   if (!args.grep) throw new Error('scan requires --grep=<pattern>');
-  // 默认窗口 7 天 (90d 归因需显式 --days=90)
   if (!args.startDate && !args.endDate && args.days == null) args.days = 7;
   const { startDate, endDate } = resolveWindow(args);
+  const format = resolveCommandFormat(args, 'json', ['json', 'md', 'table'], 'scan');
+  await maybeEnsureFresh(args);
 
   await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
   try {
-    const { sessions } = queryCached({
+    const { sessions: windowSessions } = queryCached({
       source: args.source,
       startDate,
       endDate,
+      id: args.id,
       rootsOnly: args.rootsOnly || undefined,
       cwd: args.cwd,
     });
 
+    let candidates = windowSessions;
+    if (!args.regex) {
+      const hitKeys = prefilterPromptSessionKeys({ pattern: args.grep, source: args.source });
+      if (hitKeys) {
+        candidates = windowSessions.filter((s) => hitKeys.has(`${s.source}:${s.id}`));
+      }
+    }
+
     const result = scanSessions(
-      sessions,
+      candidates,
       { pattern: args.grep, regex: args.regex, maxChars: args.maxOutputChars },
       {
         getPrompts: (s) => {
@@ -1102,40 +815,103 @@ async function cmdScan(args: CliArgs) {
         },
       },
     );
-
-    // --limit 截命中 session 数 (默认 20)
+    // scanned 口径仍保持窗口 session 总数，与全量扫描语义一致
+    const fullResult = { ...result, scanned: windowSessions.length };
     const limit = args.limit ?? 20;
-    const output = { ...result, matches: result.matches.slice(0, limit), truncated: result.matched > limit };
-    printJson(output, args.pretty);
+    const slicedMatches = fullResult.matches.slice(0, limit);
+    const truncated = fullResult.matched > limit;
+    const output = { ...fullResult, matches: slicedMatches, truncated };
+
+    if (format === 'table') {
+      emitExport(formatScanTable(output, { truncated, shown: slicedMatches.length }), args, 'table', {
+        matched: output.matched,
+        scanned: output.scanned,
+      });
+      return;
+    }
+    if (format === 'md') {
+      emitExport(formatScanMarkdown(output, { truncated, shown: slicedMatches.length }), args, 'md', {
+        matched: output.matched,
+        scanned: output.scanned,
+      });
+      return;
+    }
+    if (args.out) {
+      const data = args.sparse ? stripNullFields(output) : output;
+      const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
+      emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', {
+        matched: output.matched,
+        scanned: output.scanned,
+      });
+      return;
+    }
+    printJson(output, args.pretty, args.sparse);
   } finally {
     closeStoreDb();
   }
 }
 
+/** 从 --id 或位置参数解析窗口命令的 id 与 sourceHint */
+function resolveIdFilterForWindowCmd(args: CliArgs): { id?: string; source: SourceId | 'all' } {
+  if (!args.id) return { id: undefined, source: args.source };
+  const parsed = parseSessionRefInput(args.id);
+  return {
+    id: parsed.ref || args.id,
+    source: args.source !== 'all' ? args.source : (parsed.sourceHint ?? 'all'),
+  };
+}
+
+/** 仅预热本次待扫描 sessions 实际涉及的 source，避免 --id 过滤成单条还触发全源 warm 扫盘 */
+async function warmSourcesForSessions(
+  sessions: UnifiedSessionInfo[],
+  fallbackSource: SourceId | 'all',
+): Promise<void> {
+  if (sessions.length === 0) return;
+  const srcs = new Set<SourceId>();
+  for (const s of sessions) {
+    if (isSourceId(String(s.source))) srcs.add(s.source as SourceId);
+  }
+  if (srcs.size === 0) return;
+  if (fallbackSource !== 'all') {
+    await warmSourceListCache(fallbackSource);
+    return;
+  }
+  if (srcs.size >= ALL_SOURCES.length) {
+    await warmSourceListCache('all');
+    return;
+  }
+  await Promise.all([...srcs].map((src) => warmSourceListCache(src)));
+}
+
 /**
  * 跨 session tool call 导出 (jsonl 流, 数据出口与检索解耦):
  * 默认 cache-first 读物化表; --build live 提取物化 (增量); --live 仅本次 live 直读。
- * 导出行自含 session 归因字段, 落盘后 grep/jq/python 随意。
+ * 支持 --build --out=... 一步物化并导出。
  */
 async function cmdToolCalls(args: CliArgs) {
   if (!args.startDate && !args.endDate && args.days == null) args.days = 7;
   if (args.sort != null && args.sort !== 'dur') throw new Error(`--sort expects dur, got ${args.sort}`);
   const { startDate, endDate } = resolveWindow(args);
+  await maybeEnsureFresh(args);
 
+  const scoped = resolveIdFilterForWindowCmd(args);
   await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
   const { sessions } = queryCached({
-    source: args.source,
+    source: scoped.source,
     startDate,
     endDate,
+    id: scoped.id,
     rootsOnly: args.rootsOnly || undefined,
     cwd: args.cwd,
   });
 
+  let buildSummary: Record<string, unknown> | undefined;
+  const wantExportAfterBuild = Boolean(args.out || args.format != null || args.jsonl);
+
   // ---- build: live 提取 → 物化表 (session 级增量, last_active 晚于 built_at 才重提) ----
   if (args.build) {
     await initAiCodingStats();
-    // 批量扫描前 warm list 缓存 (长 TTL), 避免 TTL 过期重扫尖刺混入 detail 计时
-    await warmSourceListCache(args.source);
+    await warmSourcesForSessions(sessions, scoped.source);
     try {
       let built = 0;
       let skipped = 0;
@@ -1155,30 +931,25 @@ async function cmdToolCalls(args: CliArgs) {
         totalRows += replaceToolCalls(source, s.id, rows);
         built += 1;
       }
-      const coverage = toolCallsCoverage(args.source);
-      printJson(
-        {
-          ok: true,
-          build: {
-            sessions: sessions.length,
-            built,
-            skipped,
-            total_rows: totalRows,
-            /** 全表覆盖（含历史 build）: 一眼看出是否补齐窗口 / 是否空表 */
-            coverage,
-            /** 老缓存（schema<9 建成）dur_ms 为 NULL：提示重建 */
-            ...(coverage.rows > coverage.dur_rows
-              ? { hint: 'dur_ms 有 NULL 行 (老缓存 schema<9); 用 tool-calls --build --full 重建' }
-              : {}),
-          },
-        },
-        args.pretty,
-      );
+      const coverage = toolCallsCoverage(scoped.source);
+      buildSummary = {
+        sessions: sessions.length,
+        built,
+        skipped,
+        total_rows: totalRows,
+        coverage,
+        ...(coverage.rows > coverage.dur_rows
+          ? { hint: 'dur_ms 有 NULL 行 (老缓存 schema<9); 用 tool-calls --build --full 重建' }
+          : {}),
+      };
     } finally {
       closeAiCodingStats();
-      closeStoreDb();
     }
-    return;
+    if (!wantExportAfterBuild) {
+      closeStoreDb();
+      printJson({ ok: true, build: buildSummary }, args.pretty, args.sparse);
+      return;
+    }
   }
 
   // ---- 导出 ----
@@ -1191,34 +962,36 @@ async function cmdToolCalls(args: CliArgs) {
     const picked: Array<{ s: UnifiedSessionInfo; row: Record<string, any> }> = [];
     const limit = args.limit ?? 5000;
     const sortDur = args.sort === 'dur';
-    /** 收集一行; 返回 true 表示无排序场景已满 limit（可提前停） */
     const push = (s: UnifiedSessionInfo, row: Record<string, any>): boolean => {
       if (args.minDur != null && (typeof row.dur_ms !== 'number' || row.dur_ms < args.minDur)) return false;
       picked.push({ s, row });
       return !sortDur && picked.length >= limit;
     };
     if (args.live) await initAiCodingStats();
-    let done = false;
-    for (const s of sessions) {
-      if (done) break;
-      if (!isSourceId(String(s.source))) continue;
-      const source = s.source as SourceId;
-      let rows: Record<string, any>[];
-      if (args.live) {
-        const detail = await getSessionDetail({ sessionId: s.id, source });
-        rows = extractToolCalls(detail?.messages, { tool: args.tool, maxOutputChars }) as any;
-        if (args.status) rows = rows.filter((r) => String(r.status) === args.status);
-      } else {
-        rows = queryToolCallsBySession(source, s.id, filters) as any;
-      }
-      for (const r of rows) {
-        if (push(s, r)) {
-          done = true;
-          break;
+    try {
+      let done = false;
+      for (const s of sessions) {
+        if (done) break;
+        if (!isSourceId(String(s.source))) continue;
+        const source = s.source as SourceId;
+        let rows: Record<string, any>[];
+        if (args.live) {
+          const detail = await getSessionDetail({ sessionId: s.id, source });
+          rows = extractToolCalls(detail?.messages, { tool: args.tool, maxOutputChars }) as any;
+          if (args.status) rows = rows.filter((r) => String(r.status) === args.status);
+        } else {
+          rows = queryToolCallsBySession(source, s.id, filters) as any;
+        }
+        for (const r of rows) {
+          if (push(s, r)) {
+            done = true;
+            break;
+          }
         }
       }
+    } finally {
+      if (args.live) closeAiCodingStats();
     }
-    // --sort=dur: 全量收集后按 dur_ms 降序（null 排最后），再截 limit
     const finalRows = sortDur
       ? picked.sort((a, b) => (b.row.dur_ms ?? -1) - (a.row.dur_ms ?? -1)).slice(0, limit)
       : picked;
@@ -1228,19 +1001,38 @@ async function cmdToolCalls(args: CliArgs) {
   try {
     if (args.format === 'json') {
       const all = (await collect()).split('\n').filter(Boolean).map((l) => JSON.parse(l));
-      printJson({ ok: true, count: all.length, truncated: all.length >= (args.limit ?? 5000), records: all }, args.pretty);
+      printJson(
+        {
+          ok: true,
+          count: all.length,
+          truncated: all.length >= (args.limit ?? 5000),
+          ...(buildSummary ? { build: buildSummary } : {}),
+          records: all,
+        },
+        args.pretty,
+        args.sparse,
+      );
       return;
     }
     const body = await collect();
     if (args.out) {
       writeFileSync(args.out, body ? `${body}\n` : '', 'utf8');
-      printJson({ ok: true, out: args.out, bytes: Buffer.byteLength(body, 'utf8'), lines: body ? body.split('\n').length : 0 }, args.pretty);
+      printJson(
+        {
+          ok: true,
+          out: args.out,
+          bytes: Buffer.byteLength(body, 'utf8'),
+          lines: body ? body.split('\n').length : 0,
+          ...(buildSummary ? { build: buildSummary } : {}),
+        },
+        args.pretty,
+        args.sparse,
+      );
       return;
     }
     if (body) process.stdout.write(`${body}\n`);
     else console.error('[cli] tool_calls 表为空或窗口无 session; 先 tool-calls --build 物化, 或 --live 直读');
   } finally {
-    if (args.live) closeAiCodingStats();
     closeStoreDb();
   }
 }
@@ -1248,13 +1040,7 @@ async function cmdToolCalls(args: CliArgs) {
 /**
  * skill-read 导出 (session 级物化, reads JSON 列):
  * 三阶段: --build 物化 (增量; --force-rebuild 强制重提); --live 跳过物化表直接 export; 默认 cache-first。
- * 口径: Skill tool 调用 + read 类工具命中 skills/<name>/ (含 SKILL.md 主文件)。
- */
-
-/**
- * --build 阶段核心循环 (单独 export 便于单元测试):
- * 边界语义 — `detail === null` (getSessionDetail transient 失败 / 找不到) → **skip 本次 replace**, 让下次增量重试;
- * `detail` 有值但 `extractSkillReads` 返回 `[]` (extractor 真没找到 skill) → **仍走 replace** (清旧 reads + 刷 built_at, 与 ①A 语义一致)。
+ * 支持 --build --out=... 一步物化并导出。
  */
 export async function runSkillReadsBuild(
   sessions: UnifiedSessionInfo[],
@@ -1287,29 +1073,37 @@ export async function runSkillReadsBuild(
 async function cmdSkillReads(args: CliArgs) {
   if (!args.startDate && !args.endDate && args.days == null) args.days = 7;
   const { startDate, endDate } = resolveWindow(args);
+  await maybeEnsureFresh(args);
 
+  const scoped = resolveIdFilterForWindowCmd(args);
   await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
   const { sessions } = queryCached({
-    source: args.source,
+    source: scoped.source,
     startDate,
     endDate,
+    id: scoped.id,
     rootsOnly: args.rootsOnly || undefined,
     cwd: args.cwd,
   });
 
-  // ---- build: live 提取 → 物化 (session 级增量, last_active 晚于 built_at 才重提; --force-rebuild / --full 强制重提) ----
+  let buildSummary: Record<string, unknown> | undefined;
+  const wantExportAfterBuild = Boolean(args.out || args.format != null || args.jsonl);
+
+  // ---- build: live 提取 → 物化 ----
   if (args.build) {
     await initAiCodingStats();
-    // 批量扫描前 warm list 缓存 (长 TTL), 避免 TTL 过期重扫尖刺混入 detail 计时
-    await warmSourceListCache(args.source);
+    await warmSourcesForSessions(sessions, scoped.source);
     try {
       const buildResult = await runSkillReadsBuild(sessions, { full: args.full });
-      printJson({ ok: true, build: { sessions: sessions.length, ...buildResult, force_rebuild: args.full } }, args.pretty);
+      buildSummary = { sessions: sessions.length, ...buildResult, force_rebuild: args.full };
     } finally {
       closeAiCodingStats();
-      closeStoreDb();
     }
-    return;
+    if (!wantExportAfterBuild) {
+      closeStoreDb();
+      printJson({ ok: true, build: buildSummary }, args.pretty, args.sparse);
+      return;
+    }
   }
 
   // ---- 导出 (默认 cache-first; --live 跳过物化表) ----
@@ -1321,7 +1115,6 @@ async function cmdSkillReads(args: CliArgs) {
       directory: s.directory || null,
       ...e,
     });
-  // skill 名过滤: = 全等 / 含 % 视为前缀模糊 substring
   const matchesSkill = (skill: string): boolean => {
     if (!args.skill) return true;
     const name = skill.toLowerCase();
@@ -1340,7 +1133,6 @@ async function cmdSkillReads(args: CliArgs) {
         const source = s.source as SourceId;
         let events: SkillReadEvent[];
         if (live) {
-          // --live: detail 直读 + extractSkillReads, 跳过物化表 (issue #14 ②)
           const detail = await getSessionDetail({ sessionId: s.id, source });
           events = extractSkillReads(detail?.messages);
         } else {
@@ -1366,13 +1158,35 @@ async function cmdSkillReads(args: CliArgs) {
     if (args.format === 'json') {
       const body = await collect(limit);
       const all = body.split('\n').filter(Boolean).map((l) => JSON.parse(l));
-      printJson({ ok: true, count: all.length, truncated: all.length >= limit, records: all, live: !!args.live }, args.pretty);
+      printJson(
+        {
+          ok: true,
+          count: all.length,
+          truncated: all.length >= limit,
+          records: all,
+          live: !!args.live,
+          ...(buildSummary ? { build: buildSummary } : {}),
+        },
+        args.pretty,
+        args.sparse,
+      );
       return;
     }
     const body = await collect(limit);
     if (args.out) {
       writeFileSync(args.out, body ? `${body}\n` : '', 'utf8');
-      printJson({ ok: true, out: args.out, bytes: Buffer.byteLength(body, 'utf8'), lines: body ? body.split('\n').length : 0, live: !!args.live }, args.pretty);
+      printJson(
+        {
+          ok: true,
+          out: args.out,
+          bytes: Buffer.byteLength(body, 'utf8'),
+          lines: body ? body.split('\n').length : 0,
+          live: !!args.live,
+          ...(buildSummary ? { build: buildSummary } : {}),
+        },
+        args.pretty,
+        args.sparse,
+      );
       return;
     }
     if (body) process.stdout.write(`${body}\n`);
@@ -1384,14 +1198,8 @@ async function cmdSkillReads(args: CliArgs) {
 
 /**
  * texts: 会话正文导出（session 级物化, texts JSON 列）
- * 口径: 会话正文 = assistant 可见 text part（默认; --include-user 附 user 侧）,
- *       reasoning/thinking/tool I/O/snapshot 一律不收 —— tool 量级是 text 的十倍以上, 是纯噪音。
- * 三阶段: --build 物化（增量; --force-rebuild 强制重提）→ cache-first 导出 → --live 直读。
- * 边界: detail === null（transient / 找不到）→ skip 本次 replace, 下次增量重试;
- *       detail 有值但 messages 空（源侧确实无可读消息）→ 仍 replace 并记 empty, 避免每轮重拉。
+ * 支持 --build --out=... 一步物化并导出。
  */
-
-/** --build 阶段核心循环（单独 export 便于单元测试） */
 export async function runTextsBuild(
   sessions: UnifiedSessionInfo[],
   opts: { full?: boolean; includeUser?: boolean; maxCharsPerPart?: number } = {},
@@ -1412,7 +1220,6 @@ export async function runTextsBuild(
     }
     const detail = await getSessionDetail({ sessionId: s.id, source });
     if (detail == null) {
-      // transient 失败 / 找不到: 不调 replace, 让下次增量重试 (与 skill-reads 同语义)
       skipped += 1;
       continue;
     }
@@ -1432,44 +1239,46 @@ export async function runTextsBuild(
 async function cmdTexts(args: CliArgs) {
   if (!args.startDate && !args.endDate && args.days == null) args.days = 7;
   const { startDate, endDate } = resolveWindow(args);
+  await maybeEnsureFresh(args);
 
+  const scoped = resolveIdFilterForWindowCmd(args);
   await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
   const { sessions } = queryCached({
-    source: args.source,
+    source: scoped.source,
     startDate,
     endDate,
+    id: scoped.id,
     rootsOnly: args.rootsOnly || undefined,
     cwd: args.cwd,
   });
 
-  // ---- build: live 提取 → 物化 (session 级增量, last_active 晚于 built_at 才重提) ----
+  let buildSummary: Record<string, unknown> | undefined;
+  const wantExportAfterBuild = Boolean(args.out || args.format != null || args.jsonl);
+
+  // ---- build: live 提取 → 物化 ----
   if (args.build) {
     await initAiCodingStats();
-    // 批量扫描前 warm list 缓存 (长 TTL), 避免 TTL 过期重扫尖刺混入 detail 计时
-    await warmSourceListCache(args.source);
+    await warmSourcesForSessions(sessions, scoped.source);
     try {
       const buildResult = await runTextsBuild(sessions, {
         full: args.full,
         includeUser: args.includeUser,
         maxCharsPerPart: args.maxChars,
       });
-      printJson(
-        {
-          ok: true,
-          build: {
-            sessions: sessions.length,
-            ...buildResult,
-            force_rebuild: args.full,
-            coverage: textsCoverage(args.source),
-          },
-        },
-        args.pretty,
-      );
+      buildSummary = {
+        sessions: sessions.length,
+        ...buildResult,
+        force_rebuild: args.full,
+        coverage: textsCoverage(scoped.source),
+      };
     } finally {
       closeAiCodingStats();
-      closeStoreDb();
     }
-    return;
+    if (!wantExportAfterBuild) {
+      closeStoreDb();
+      printJson({ ok: true, build: buildSummary }, args.pretty, args.sparse);
+      return;
+    }
   }
 
   // ---- 导出 (默认 cache-first; --live 跳过物化表) ----
@@ -1549,8 +1358,17 @@ async function cmdTexts(args: CliArgs) {
       const body = await collect(limit);
       const all = body.split('\n').filter(Boolean).map((l) => JSON.parse(l));
       printJson(
-        { ok: true, count: all.length, truncated: all.length >= limit, per, records: all, live: !!args.live },
+        {
+          ok: true,
+          count: all.length,
+          truncated: all.length >= limit,
+          per,
+          records: all,
+          live: !!args.live,
+          ...(buildSummary ? { build: buildSummary } : {}),
+        },
         args.pretty,
+        args.sparse,
       );
       return;
     }
@@ -1558,8 +1376,17 @@ async function cmdTexts(args: CliArgs) {
     if (args.out) {
       writeFileSync(args.out, body ? `${body}\n` : '', 'utf8');
       printJson(
-        { ok: true, out: args.out, bytes: Buffer.byteLength(body, 'utf8'), lines: body ? body.split('\n').length : 0, per, live: !!args.live },
+        {
+          ok: true,
+          out: args.out,
+          bytes: Buffer.byteLength(body, 'utf8'),
+          lines: body ? body.split('\n').length : 0,
+          per,
+          live: !!args.live,
+          ...(buildSummary ? { build: buildSummary } : {}),
+        },
         args.pretty,
+        args.sparse,
       );
       return;
     }
@@ -1665,8 +1492,11 @@ async function cmdPerf(args: CliArgs) {
 }
 
 async function cmdDetail(args: CliArgs) {
-  const id = requireId(args, 'detail');
-  const source = requireOneSource(args, 'detail');
+  await maybeEnsureFresh(args);
+  const target = await resolveSingleTarget(args, 'detail', { allowLiveFallback: true });
+  if (!target.ok) return;
+  const { source, id } = target;
+  const format = resolveCommandFormat(args, 'json', ['json', 'md'], 'detail');
 
   await initAiCodingStats();
   try {
@@ -1709,6 +1539,33 @@ async function cmdDetail(args: CliArgs) {
     };
     const advisor = summarizeAdvisorFromMessages(detail.messages);
 
+    if (format === 'md') {
+      const md = formatDetailMarkdown(
+        {
+          source,
+          id,
+          info: detail.info,
+          messages: args.messages ? messages : [],
+          editDiffs: detail.editDiffs,
+          timing,
+          pricing: detail.pricing ?? null,
+          advisor,
+          totalMessages: detail.messages?.length ?? 0,
+        },
+        {
+          noReasoning: args.noReasoning,
+          toolsOnly: args.toolsOnly,
+        },
+      );
+      emitExport(md, args, 'md', {
+        source,
+        id,
+        message_count: detail.messages?.length ?? 0,
+        messages_returned: args.messages ? messages.length : 0,
+      });
+      return;
+    }
+
     const payload: Record<string, unknown> = {
       ok: true,
       source,
@@ -1746,15 +1603,28 @@ async function cmdDetail(args: CliArgs) {
       }
     }
 
-    printJson(payload, args.pretty);
+    if (args.out) {
+      const data = args.sparse ? stripNullFields(payload) : payload;
+      const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
+      emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', {
+        source,
+        id,
+        message_count: detail.messages?.length ?? 0,
+        messages_returned: args.messages ? messages.length : 0,
+      });
+      return;
+    }
+    printJson(payload, args.pretty, args.sparse);
   } finally {
     closeAiCodingStats();
   }
 }
 
 async function cmdTrace(args: CliArgs) {
-  const id = requireId(args, 'trace');
-  const source = requireOneSource(args, 'trace');
+  await maybeEnsureFresh(args);
+  const target = await resolveSingleTarget(args, 'trace', { allowLiveFallback: true });
+  if (!target.ok) return;
+  const { source, id } = target;
 
   await initAiCodingStats();
   try {
@@ -1785,7 +1655,7 @@ async function cmdTrace(args: CliArgs) {
     const tool_summary = summarizeTraceTools(steps);
     const advisor = summarizeAdvisorFromMessages(detail.messages);
     const timing = summarizeSessionTimingFromMessages(detail.messages);
-    const format = resolveExportFormat(args, 'json');
+    const format = resolveCommandFormat(args, 'json', ['json', 'jsonl', 'md'], 'trace') as TraceExportFormat;
 
     const payload: Record<string, unknown> = {
       ok: true,
@@ -1853,7 +1723,8 @@ async function cmdTrace(args: CliArgs) {
 
     // json
     if (args.out) {
-      const body = args.pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload);
+      const data = args.sparse ? stripNullFields(payload) : payload;
+      const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
       emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', {
         step_count: steps.length,
         source,
@@ -1861,15 +1732,17 @@ async function cmdTrace(args: CliArgs) {
       });
       return;
     }
-    printJson(payload, args.pretty);
+    printJson(payload, args.pretty, args.sparse);
   } finally {
     closeAiCodingStats();
   }
 }
 
 async function cmdToolErrors(args: CliArgs) {
-  const id = requireId(args, 'tool-errors');
-  const source = requireOneSource(args, 'tool-errors');
+  await maybeEnsureFresh(args);
+  const target = await resolveSingleTarget(args, 'tool-errors', { allowLiveFallback: true });
+  if (!target.ok) return;
+  const { source, id } = target;
 
   await initAiCodingStats();
   try {
@@ -1915,7 +1788,7 @@ async function cmdToolErrors(args: CliArgs) {
       errors,
     };
 
-    const format = resolveExportFormat(args, 'json');
+    const format = resolveCommandFormat(args, 'json', ['json', 'jsonl', 'md'], 'tool-errors');
     if (format === 'jsonl') {
       const body = errors.map((e) => JSON.stringify(e)).join('\n') + (errors.length ? '\n' : '');
       emitExport(body, args, 'jsonl', { count: errors.length, source, id });
@@ -1941,7 +1814,8 @@ async function cmdToolErrors(args: CliArgs) {
     }
 
     if (args.out) {
-      const body = args.pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload);
+      const data = args.sparse ? stripNullFields(payload) : payload;
+      const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
       emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', {
         count: errors.length,
         source,
@@ -1949,7 +1823,7 @@ async function cmdToolErrors(args: CliArgs) {
       });
       return;
     }
-    printJson(payload, args.pretty);
+    printJson(payload, args.pretty, args.sparse);
   } finally {
     closeAiCodingStats();
   }
@@ -1957,10 +1831,13 @@ async function cmdToolErrors(args: CliArgs) {
 
 /** failures: 跨 source 失败事件汇总（API 异常 + Tool Call Fail） */
 async function cmdFailures(args: CliArgs) {
-  const source = (args.source ?? 'all') as 'all' | 'grok' | 'opencode' | 'kimi';
+  const source = args.source;
+  if (source !== 'all' && !isFailureSource(source)) {
+    throw new Error(`failures: unsupported --source=${source}; use all|${ALL_SOURCES.join('|')}`);
+  }
   const result = await collectSessionFailures({
     days: args.days ?? 14,
-    source,
+    source: source as 'all' | FailureSource,
     startDate: args.startDate,
     endDate: args.endDate,
     top: 20,
@@ -1971,7 +1848,7 @@ async function cmdFailures(args: CliArgs) {
     return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   };
 
-  const format = resolveExportFormat(args, 'json');
+  const format = resolveCommandFormat(args, 'json', ['json', 'md'], 'failures');
   if (format === 'md') {
     const lines = [
       `# Session Failures (${result.range.start} ~ ${result.range.end}, ${result.range.days}d)`,
@@ -2045,22 +1922,117 @@ async function cmdFailures(args: CliArgs) {
     emitExport(lines.join('\n'), args, 'md', { total: result.total, source });
     return;
   }
-  printJson(result, args.pretty);
+  if (args.out) {
+    const data = args.sparse ? stripNullFields(result) : result;
+    const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
+    emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', { total: result.total, source });
+    return;
+  }
+  printJson(result, args.pretty, args.sparse);
 }
 
-async function cmdSetTitle(args: CliArgs) {
-  const source = requireOneSource(args, 'set-title');
-  const id = requireId(args, 'set-title');
-  if (args.clearTitle && args.title) {
-    throw new Error('set-title: use either --title= or --clear, not both');
-  }
-  if (!args.clearTitle && args.title == null) {
-    throw new Error('set-title requires --title=... or --clear');
-  }
+/** 批量 stdin JSONL 改标题: 每行 {"source"?: string, "id": string, "title": string|null} */
+async function runSetTitleBatch(args: CliArgs) {
+  const raw = readFileSync(0, 'utf8');
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
 
   await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
   try {
-    const result = setSessionTitle(source, id, args.clearTitle ? null : args.title ?? null);
+    const db = getStoreDb();
+    let updated = 0;
+    let failed = 0;
+    const results: Array<Record<string, unknown>> = [];
+
+    for (let idx = 0; idx < lines.length; idx++) {
+      let item: { source?: string; id?: string; title?: string | null };
+      try {
+        item = JSON.parse(lines[idx]);
+      } catch (e) {
+        failed += 1;
+        results.push({ line: idx + 1, ok: false, error: `invalid json: ${e instanceof Error ? e.message : String(e)}` });
+        continue;
+      }
+
+      const rawId = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!rawId) {
+        failed += 1;
+        results.push({ line: idx + 1, ok: false, error: 'missing id' });
+        continue;
+      }
+      const parsed = parseSessionRefInput(rawId);
+      const id = parsed.ref || rawId;
+
+      let source: SourceId | undefined;
+      if (item.source && isSourceId(item.source)) {
+        source = item.source;
+      } else if (parsed.sourceHint) {
+        source = parsed.sourceHint;
+      } else if (args.source !== 'all') {
+        source = args.source;
+      } else {
+        const hits = db
+          .prepare(`SELECT source FROM sessions WHERE session_id = ? AND orphaned_at IS NULL`)
+          .all(id) as Array<{ source: string }>;
+        if (hits.length === 1 && isSourceId(hits[0].source)) {
+          source = hits[0].source;
+        }
+      }
+
+      if (!source) {
+        failed += 1;
+        results.push({ line: idx + 1, id, ok: false, error: 'source missing or ambiguous' });
+        continue;
+      }
+
+      const nextTitle = args.clearTitle ? null : item.title ?? null;
+      if (!args.clearTitle && nextTitle == null) {
+        failed += 1;
+        results.push({ line: idx + 1, source, id, ok: false, error: 'missing title' });
+        continue;
+      }
+
+      const res = setSessionTitle(source, id, nextTitle);
+      if (res.ok) updated += 1;
+      else failed += 1;
+      results.push({ line: idx + 1, ...res });
+    }
+
+    if (failed > 0 && updated === 0 && lines.length > 0) process.exitCode = 1;
+    printJson(
+      { ok: failed === 0, batch: true, total: lines.length, updated, failed, results },
+      args.pretty,
+      args.sparse,
+    );
+  } finally {
+    closeStoreDb();
+  }
+}
+
+async function cmdSetTitle(args: CliArgs) {
+  if (args.batch) {
+    await runSetTitleBatch(args);
+    return;
+  }
+
+  const refFromPositional = !args.id && !args.ref;
+  const resolvedTitle = args.title ?? (refFromPositional ? args.positionals[1] : args.positionals[0]);
+  if (args.clearTitle && resolvedTitle != null) {
+    throw new Error('set-title: use either --title= or --clear, not both');
+  }
+  if (!args.clearTitle && resolvedTitle == null) {
+    throw new Error('set-title requires --title=... (or second positional <title>) or --clear');
+  }
+
+  const target = await resolveSingleTarget(args, 'set-title');
+  if (!target.ok) return;
+  const { source, id } = target;
+
+  await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
+  try {
+    const result = setSessionTitle(source, id, args.clearTitle ? null : resolvedTitle ?? null);
     const body: Record<string, unknown> = { ...result };
 
     if (args.writeSource) {
@@ -2083,7 +2055,7 @@ async function cmdSetTitle(args: CliArgs) {
     }
 
     if (!result.ok) process.exitCode = 1;
-    printJson(body, args.pretty);
+    printJson(body, args.pretty, args.sparse);
   } finally {
     closeStoreDb();
   }
@@ -2093,8 +2065,8 @@ async function cmdSetTitle(args: CliArgs) {
  * prompts 批量判定：
  *  - --prompts=src:id1,src:id2       多 spec（逗号分隔）
  *  - --id=a,b(同 source)             多 id
- *  - 以上均未给                  → 窗口批量（--days/--roots/--limit, 默认 7 天）
- *  单条（无逗号）返回 null，走原 cmdPrompts 单条逻辑
+ *  - 以上及 --ref / positionals 均未给 → 窗口批量（--days/--roots/--limit, 默认 7 天）
+ *  单条返回 null，走单条 resolveSingleTarget 逻辑
  */
 function buildPromptsBatch(args: CliArgs): ListSessionPromptsOptions | null {
   if (args.promptsSpec) {
@@ -2108,12 +2080,18 @@ function buildPromptsBatch(args: CliArgs): ListSessionPromptsOptions | null {
   }
   if (args.id) {
     if (!args.id.includes(',')) return null;
-    const source = requireOneSource(args, 'prompts');
+    if (args.source === 'all') {
+      throw new Error('prompts batch --id=a,b requires --source=<one source>, not all');
+    }
+    const source = args.source;
     return {
       ids: args.id.split(',').map((id) => ({ source, id: id.trim() })),
     };
   }
-  // 窗口批量：无显式 id → 与 scan/tool-calls 一致默认 7 天
+  if (args.ref || args.positionals.length > 0) {
+    return null;
+  }
+  // 窗口批量：无显式单条目标 → 与 scan/tool-calls 一致默认 7 天
   if (!args.startDate && !args.endDate && args.days == null) args.days = 7;
   const { startDate, endDate } = resolveWindow(args);
   return {
@@ -2128,43 +2106,64 @@ function buildPromptsBatch(args: CliArgs): ListSessionPromptsOptions | null {
 }
 
 async function cmdPrompts(args: CliArgs) {
-  await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
-  try {
-    const batch = buildPromptsBatch(args);
-    if (batch) {
+  await maybeEnsureFresh(args);
+  const batch = buildPromptsBatch(args);
+
+  if (batch) {
+    await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
+    try {
       batch.truncateChars = args.truncateChars;
       const { sessions, total, skipped } = listSessionPrompts(batch);
       if (args.jsonl) {
-        // 流式：每行一个 session 条目，管道 grep/jq 接管
-        for (const s of sessions) console.log(JSON.stringify(s));
+        const body = sessions.map((s) => JSON.stringify(args.sparse ? stripNullFields(s) : s)).join('\n');
+        emitExport(body ? `${body}\n` : '', args, 'jsonl', { count: sessions.length, total, skipped });
         return;
       }
-      printJson({ count: sessions.length, total, skipped, sessions }, args.pretty);
+      const payload = { count: sessions.length, total, skipped, sessions };
+      if (args.out) {
+        const data = args.sparse ? stripNullFields(payload) : payload;
+        const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
+        emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', { count: sessions.length, total, skipped });
+        return;
+      }
+      printJson(payload, args.pretty, args.sparse);
       return;
+    } finally {
+      closeStoreDb();
     }
+  }
 
-    // 单条模式
-    let source: SourceId;
-    let sessionId: string;
-    if (args.promptsSpec) {
-      ({ source, sessionId } = parsePromptsSpec(args.promptsSpec));
-    } else {
-      sessionId = requireId(args, 'prompts');
-      source = requireOneSource(args, 'prompts');
-    }
+  // 单条模式
+  let source: SourceId;
+  let sessionId: string;
+  if (args.promptsSpec) {
+    ({ source, sessionId } = parsePromptsSpec(args.promptsSpec));
+  } else {
+    const target = await resolveSingleTarget(args, 'prompts');
+    if (!target.ok) return;
+    source = target.source;
+    sessionId = target.id;
+  }
+
+  await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
+  try {
     const rows = getSessionPrompts(source, sessionId);
     const cached = getCachedSession(source, sessionId);
-    printJson(
-      {
-        source,
-        sessionId,
-        count: rows.length,
-        title: cached?.title ?? null,
-        parent_id: cached?.parent_id ?? null,
-        prompts: args.truncateChars > 0 ? truncatePromptRows(rows, args.truncateChars) : rows,
-      },
-      args.pretty,
-    );
+    const payload = {
+      source,
+      sessionId,
+      count: rows.length,
+      title: cached?.title ?? null,
+      parent_id: cached?.parent_id ?? null,
+      prompts: args.truncateChars > 0 ? truncatePromptRows(rows, args.truncateChars) : rows,
+    };
+    if (args.out) {
+      const data = args.sparse ? stripNullFields(payload) : payload;
+      const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
+      emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', { source, sessionId, count: rows.length });
+      return;
+    }
+    printJson(payload, args.pretty, args.sparse);
   } finally {
     closeStoreDb();
   }
@@ -2173,6 +2172,9 @@ async function cmdPrompts(args: CliArgs) {
 /** 标题审查候选：当前标题 + prompt count + truncated prompts（Agent 判断是否需重写标题） */
 async function cmdTitleReview(args: CliArgs) {
   const { startDate, endDate } = resolveWindow(args);
+  const format = resolveCommandFormat(args, 'json', ['json', 'jsonl', 'table'], 'title-review');
+  await maybeEnsureFresh(args);
+
   await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
   try {
     const result = listTitleReview({
@@ -2180,24 +2182,53 @@ async function cmdTitleReview(args: CliArgs) {
       startDate,
       endDate,
       rootsOnly: args.rootsOnly,
+      cwd: args.cwd,
+      weakOnly: args.untitledOnly,
       promptPreviewCount: args.promptPreviewCount,
       promptPreviewChars: args.promptPreviewChars,
       includeEmpty: args.includeEmptyReview,
       limit: args.limit,
       offset: args.offset,
     });
-    printJson(
-      {
-        mode: 'cache',
+
+    if (format === 'table') {
+      emitExport(
+        formatTitleReviewTable({ total: result.total, returned: result.sessions.length, sessions: result.sessions }),
+        args,
+        'table',
+        { total: result.total, returned: result.sessions.length },
+      );
+      return;
+    }
+    if (format === 'jsonl') {
+      emitExport(formatTitleReviewJsonl(result.sessions), args, 'jsonl', {
         total: result.total,
         returned: result.sessions.length,
-        startDate: startDate ?? null,
-        endDate: endDate ?? null,
-        sessions: result.sessions,
-        note: 'Agent 依据 title + prompt_count + prompts_preview 判断是否需重写;需改则 set-title --source=<s> --id=<id> --title=...',
-      },
-      args.pretty,
-    );
+      });
+      return;
+    }
+
+    const payload = {
+      mode: 'cache',
+      total: result.total,
+      returned: result.sessions.length,
+      weak_only: args.untitledOnly || false,
+      cwd: args.cwd ?? null,
+      startDate: startDate ?? null,
+      endDate: endDate ?? null,
+      sessions: result.sessions,
+      note: 'Agent 依据 title + prompt_count + prompts_preview 判断是否需重写;需改则 set-title <id> "<new_title>" (或 set-title --batch)',
+    };
+    if (args.out) {
+      const data = args.sparse ? stripNullFields(payload) : payload;
+      const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
+      emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', {
+        total: result.total,
+        returned: result.sessions.length,
+      });
+      return;
+    }
+    printJson(payload, args.pretty, args.sparse);
   } finally {
     closeStoreDb();
   }
@@ -2206,16 +2237,18 @@ async function cmdTitleReview(args: CliArgs) {
 async function cmdStats(args: CliArgs) {
   const { startDate, endDate } = resolveWindow(args);
   const paths = resolveStorePaths({ dbPath: args.dbPath, metaPath: args.metaPath });
+  const format = resolveCommandFormat(args, 'json', ['json', 'md', 'table'], 'stats');
+  await maybeEnsureFresh(args);
 
   await initStoreDb({ dbPath: args.dbPath, metaPath: args.metaPath });
   try {
-    // list overlap 过滤 session；token 再按 usage_by_day 窗口裁剪（issue #2）
     const result = queryCached({
       source: args.source,
       startDate,
       endDate,
       parentId: args.parentId,
       rootsOnly: args.rootsOnly,
+      cwd: args.cwd,
     });
 
     const byDims = new Set(
@@ -2234,39 +2267,62 @@ async function cmdStats(args: CliArgs) {
       modelFilter: args.model,
       includeModelDay: byDims.has('model') && byDims.has('day'),
     });
-    const meta = loadMeta(paths.metaPath);
-    const dbStats = countStats();
 
-    printJson(
-      {
-        mode: 'cache',
-        source: args.source,
-        startDate: startDate ?? null,
-        endDate: endDate ?? null,
-        sessions: stats.sessions,
-        clipped: stats.clipped,
-        window: stats.window,
-        split: stats.split,
-        quality: stats.quality,
-        bySource: stats.bySource,
-        bySourceDetail: stats.bySourceDetail,
-        by_model: stats.by_model,
-        by_model_day: stats.by_model_day,
-        model_filter: stats.model_filter,
-        totals: stats.totals,
-        tokensByDay: stats.tokensByDay,
-        costByDay: stats.costByDay,
-        tool_fail: stats.tool_fail,
-        store: {
-          paths,
-          meta_last_sync_at: meta.last_sync_at ?? null,
-          db_stats: dbStats,
-        },
-        note:
-          'split=root vs subagent; bySource/by_model/by_model_day=模型维度; tokensByDay/costByDay 默认全模型, 传 --model= 时收窄为命中模型; 窗口裁剪见 clipped/quality',
+    if (format === 'table') {
+      emitExport(
+        formatStatsTable(stats, { source: args.source, model: args.model, cwd: args.cwd }),
+        args,
+        'table',
+        { sessions: stats.sessions },
+      );
+      return;
+    }
+    if (format === 'md') {
+      emitExport(
+        formatStatsMarkdown(stats, { source: args.source, model: args.model, cwd: args.cwd }),
+        args,
+        'md',
+        { sessions: stats.sessions },
+      );
+      return;
+    }
+
+    const meta = loadMeta(paths.metaPath);
+    const payload = {
+      mode: 'cache',
+      source: args.source,
+      cwd: args.cwd ?? null,
+      startDate: startDate ?? null,
+      endDate: endDate ?? null,
+      sessions: stats.sessions,
+      clipped: stats.clipped,
+      window: stats.window,
+      split: stats.split,
+      quality: stats.quality,
+      bySource: stats.bySource,
+      bySourceDetail: stats.bySourceDetail,
+      by_model: stats.by_model,
+      by_model_day: stats.by_model_day,
+      model_filter: stats.model_filter,
+      totals: stats.totals,
+      tokensByDay: stats.tokensByDay,
+      costByDay: stats.costByDay,
+      tool_fail: stats.tool_fail,
+      store: {
+        paths,
+        meta_last_sync_at: meta.last_sync_at ?? null,
+        db_stats: meta.stats ?? null,
       },
-      args.pretty,
-    );
+      note:
+        'split=root vs subagent; bySource/by_model/by_model_day=模型维度; tokensByDay/costByDay 默认全模型, 传 --model= 时收窄为命中模型; 窗口裁剪见 clipped/quality',
+    };
+    if (args.out) {
+      const data = args.sparse ? stripNullFields(payload) : payload;
+      const body = args.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
+      emitExport(body.endsWith('\n') ? body : `${body}\n`, args, 'json', { sessions: stats.sessions });
+      return;
+    }
+    printJson(payload, args.pretty, args.sparse);
   } finally {
     closeStoreDb();
   }
@@ -2364,9 +2420,11 @@ async function cmdRefs(args: CliArgs) {
 }
 
 async function cmdSync(args: CliArgs) {
-  console.error(
-    `[cli] sync source=${args.source} start=${args.startDate || '-'} end=${args.endDate || '-'} days=${args.days ?? 7} full=${args.full}`,
-  );
+  if (args.verbose) {
+    console.error(
+      `[cli] sync source=${args.source} start=${args.startDate || '-'} end=${args.endDate || '-'} days=${args.days ?? 7} full=${args.full}`,
+    );
+  }
   const result = await syncSessions({
     days: args.days,
     startDate: args.startDate,
@@ -2388,7 +2446,7 @@ async function cmdSync(args: CliArgs) {
   };
 
   if (args.reconcile) {
-    console.error('[cli] reconcile…');
+    if (args.verbose) console.error('[cli] reconcile…');
     const rec = await reconcileSessions({
       days: args.days,
       startDate: args.startDate,
@@ -2403,17 +2461,31 @@ async function cmdSync(args: CliArgs) {
     if (!rec.ok) process.exitCode = 2;
   }
 
-  printJson(body, args.pretty);
+  printJson(body, args.pretty, args.sparse);
 
-  const cached = queryCached({ source: args.source, limit: 3 });
-  console.error(
-    `[cli] cache sample total_query=${cached.total} first_titles=${cached.sessions
-      .slice(0, 3)
-      .map((s) => `${s.source}:${(s.title || '').slice(0, 24)}`)
-      .join(' | ')}`,
-  );
-  console.error(`[cli] meta last_sync_at=${loadMeta(result.paths.metaPath).last_sync_at}`);
-  console.error(`[cli] stats`, countStats());
+  if (args.verbose) {
+    const db = getStoreDb();
+    const where: string[] = ['orphaned_at IS NULL'];
+    const params: string[] = [];
+    if (args.source !== 'all') {
+      where.push('source = ?');
+      params.push(args.source);
+    }
+    const sample = db
+      .prepare(
+        `SELECT source, COALESCE(custom_title, title) AS title FROM sessions
+         WHERE ${where.join(' AND ')}
+         ORDER BY COALESCE(last_active_at, time_updated, 0) DESC LIMIT 3`,
+      )
+      .all(...params) as Array<{ source: string; title: string | null }>;
+    console.error(
+      `[cli] cache sample first_titles=${sample
+        .map((s) => `${s.source}:${(s.title || '').slice(0, 24)}`)
+        .join(' | ')}`,
+    );
+    console.error(`[cli] meta last_sync_at=${loadMeta(result.paths.metaPath).last_sync_at}`);
+    console.error('[cli] stats', result.stats);
+  }
 
   closeAiCodingStats();
   closeStoreDb();
@@ -2423,7 +2495,10 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   applyCliSqliteQuiet(args);
   if (args.help || args.cmd === 'help') {
-    usage();
+    const targetCmd = args.cmd === 'help'
+      ? (args.positionals[0] && isCommand(args.positionals[0]) ? args.positionals[0] : undefined)
+      : args.cmd;
+    usage(targetCmd);
     return;
   }
 
@@ -2499,7 +2574,9 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error(e instanceof Error ? e.message : e);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((e) => {
+    console.error(e instanceof Error ? e.message : e);
+    process.exit(1);
+  });
+}

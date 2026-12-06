@@ -15,12 +15,16 @@ import {
   collectCodexSessionEvents,
   collectZcodeSessionEvents,
   collectWorkbuddySessionEvents,
+  collectUnifiedMessagesFailures,
+  FAILURE_SOURCES,
+  isFailureSource,
   extractToolPartInfo,
   normalizeToolName,
   aggregateSourceModelTool,
   wrapBashBreakdown,
   type FailureEvent,
 } from './failure-stats';
+import { ALL_SOURCES } from './schema';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'failure-stats-'));
 // resolveGrokSessionsRoot: basename 非 sessions 时会拼 /sessions，须显式建同名目录
@@ -688,5 +692,186 @@ describe('dailyTopFailedTools', () => {
   it('timestamp 字段兼容 (宿主 ToolErrorEvent duck-typed)', () => {
     const r = dailyTopFailedTools([{ timestamp: d1, toolName: 'bash' }]);
     expect(r['2026-08-29'][0].key).toBe('bash');
+  });
+});
+
+// ==================== 全源扩展 + 统一协议采集 ====================
+
+describe('isFailureSource 与非法 source 校验', () => {
+  it('FAILURE_SOURCES 覆盖全部 ALL_SOURCES，isFailureSource 精确校验', () => {
+    expect(FAILURE_SOURCES).toEqual(ALL_SOURCES);
+    for (const s of ALL_SOURCES) {
+      expect(isFailureSource(s)).toBe(true);
+    }
+    expect(isFailureSource('all')).toBe(false);
+    expect(isFailureSource('unknown-src')).toBe(false);
+    expect(isFailureSource('')).toBe(false);
+  });
+
+  it('传入非法 opts.source 时直接 throw Error', async () => {
+    await expect(collectFailureEvents({ source: 'not-a-source' as any })).rejects.toThrow(/Invalid failure source/);
+    await expect(collectSessionFailures({ source: 'bogus' as any })).rejects.toThrow(/Invalid failure source/);
+  });
+});
+
+describe('collectUnifiedMessagesFailures', () => {
+  const sinceMs = dayjs('2026-09-01T00:00:00Z').valueOf();
+  const endMs = dayjs('2026-09-30T23:59:59Z').valueOf();
+  const inWin = dayjs('2026-09-10T12:00:00Z').valueOf();
+
+  it('tool hard/soft fail + bash command 提取 + part.state.time.end 优先', () => {
+    const partEnd = inWin + 5_000;
+    const msgs = [
+      {
+        info: {
+          role: 'assistant',
+          time: { created: inWin, completed: inWin + 1_000 },
+          model: { providerID: 'anthropic', modelID: 'claude-sonnet-4' },
+          finish: 'toolUse',
+        },
+        parts: [
+          {
+            type: 'tool',
+            tool: 'Bash',
+            state: {
+              status: 'error',
+              input: { command: 'bun test src/foo.test.ts' },
+              output: 'exit code 1: assertion failed',
+              time: { start: inWin + 100, end: partEnd },
+            },
+          },
+          {
+            type: 'tool',
+            tool: 'read',
+            state: {
+              status: 'failed',
+              input: { path: 'a.ts' },
+              error: 'Tool execution aborted',
+              metadata: { errorSeverity: 'soft' },
+              time: { start: inWin + 200 },
+            },
+          },
+          {
+            type: 'tool',
+            tool: 'write',
+            state: { status: 'completed', input: { path: 'b.ts' }, output: 'ok' },
+          },
+        ],
+      },
+    ];
+
+    const out: FailureEvent[] = [];
+    collectUnifiedMessagesFailures('pi', 'pi-sess-1', 'PI Title', msgs, sinceMs, endMs, out);
+
+    expect(out).toHaveLength(2);
+    // hard tool fail
+    expect(out[0]).toMatchObject({
+      source: 'pi',
+      sessionId: 'pi-sess-1',
+      sessionTitle: 'PI Title',
+      ts: partEnd,
+      kind: 'tool',
+      model: 'anthropic/claude-sonnet-4',
+      toolName: 'bash',
+      command: 'bun test src/foo.test.ts',
+      soft: false,
+    });
+    expect(out[0].error).toContain('assertion failed');
+
+    // soft tool fail
+    expect(out[1]).toMatchObject({
+      source: 'pi',
+      ts: inWin + 200,
+      kind: 'tool',
+      toolName: 'file edit',
+      soft: true,
+      errorKind: 'aborted_user',
+    });
+  });
+
+  it('API error（info.error / 异常 finish）与正常 finish 区分', () => {
+    const msgs = [
+      // 1) info.error 有值时必记（即使 finish=stop）
+      {
+        info: {
+          role: 'assistant',
+          time: { created: inWin },
+          modelID: 'minimax-m3',
+          finish: 'stop',
+          error: { message: 'API error (status 429): rate limit exceeded' },
+        },
+        parts: [],
+      },
+      // 2) 无 info.error 但异常 finish（aborted / error / content_filter 等）
+      {
+        info: {
+          role: 'assistant',
+          time: { completed: inWin + 1_000 },
+          model: { providerID: 'dsh', modelID: 'deepseek-r1' },
+          finish: 'error',
+        },
+        parts: [],
+      },
+      // 3) 各种正常 finish（end_turn / stop / tool_calls / tool-calls / length）不误记
+      ...['end_turn', 'stop', 'tool_calls', 'tool-calls', 'length'].map((finish) => ({
+        info: { role: 'assistant', time: { completed: inWin + 2_000 }, modelID: 'm', finish },
+        parts: [],
+      })),
+      // 4) user 消息有 error 字段也不误记为 assistant API 异常
+      {
+        info: { role: 'user', time: { created: inWin }, error: 'ignored' },
+        parts: [],
+      },
+    ];
+
+    const out: FailureEvent[] = [];
+    collectUnifiedMessagesFailures('dsh', 'dsh-1', undefined, msgs, sinceMs, endMs, out);
+
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({
+      source: 'dsh',
+      kind: 'api',
+      model: 'minimax-m3',
+      stopReason: 'stop',
+      statusCode: 429,
+    });
+    expect(out[0].error).toContain('rate limit exceeded');
+    expect(out[1]).toMatchObject({
+      source: 'dsh',
+      kind: 'api',
+      model: 'dsh/deepseek-r1',
+      stopReason: 'error',
+      error: 'finish:error',
+    });
+  });
+
+  it('窗口过滤 + 秒级时间戳兼容', () => {
+    const outOfWindowSec = Math.floor(dayjs('2026-08-01T00:00:00Z').valueOf() / 1000);
+    const inWinSec = Math.floor(inWin / 1000);
+    const msgs = [
+      {
+        info: { role: 'assistant', time: { created: outOfWindowSec }, error: 'too old' },
+        parts: [
+          {
+            type: 'tool',
+            tool: 'bash',
+            state: { status: 'error', error: 'old tool', time: { end: outOfWindowSec } },
+          },
+          // part 时间在窗口内，仍应纳入
+          {
+            type: 'tool',
+            tool: 'bash',
+            state: { status: 'error', error: 'in window tool', time: { end: inWinSec } },
+          },
+        ],
+      },
+    ];
+
+    const out: FailureEvent[] = [];
+    collectUnifiedMessagesFailures('mmx', 'mmx-1', 't', msgs, sinceMs, endMs, out);
+    expect(out).toHaveLength(1);
+    expect(out[0].kind).toBe('tool');
+    expect(out[0].ts).toBe(inWinSec * 1000);
+    expect(out[0].error).toBe('in window tool');
   });
 });

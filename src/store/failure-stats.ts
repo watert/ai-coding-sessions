@@ -1,11 +1,9 @@
 /**
  * Session 失败事件查询模块（API 异常 + Tool Call Fail + soft fail）
  *
- * 直接读各 source 原始数据（不走缓存），按近 N 天窗口聚合失败事件：
- * - grok:    updates.jsonl turn_completed.stop_reason≠end_turn（API 异常，含 agent_result 全文）
- *            + toolCalls status=failed/error（hard tool fail）
- * - opencode: message.data.error 非空（API/消息级异常）+ part state.status failed/error
- * - kimi:    tool part failed/error（hard）+ AgentSwarm 结果中 failed/aborted 子 agent（失败任务）
+ * 按近 N 天窗口聚合失败事件，覆盖全部 SourceId：
+ * - grok/opencode/kimi/claude/codex/zcode/workbuddy: 保留专用底层采集路径
+ * - 其余源（pi/dsh/mmx/qoder/doubao/cursor/antigravity 等）: 走统一协议 getSessionDetail 采集路径
  *
  * 供 CLI `failures` 与宿主 REST 汇总（/api/ai-coding/failure-stats）复用。
  */
@@ -20,10 +18,21 @@ import { listCodexSessions, listCodexMessages } from '../sources/codex-code';
 import { listZcodeSessions, listZcodeMessages } from '../sources/zcode-code';
 import { listWorkbuddySessions, readWorkbuddyJsonl } from '../sources/workbuddy-code';
 import { classifySoftToolError } from '../sources/tool-error-soft';
+import { getSessionDetail, initAiCodingStats } from '../sources/index';
 import { classifyBashCategory, extractBashCmdFamily, extractBashExitCode, normCommand } from './bash-breakdown';
+import { ALL_SOURCES, isSourceId, type SourceId } from './schema';
+import { listRefs } from './list-refs';
 
-/** 已实现失败采集的 source */
-export type FailureSource = 'grok' | 'opencode' | 'kimi' | 'claude' | 'codex' | 'zcode' | 'workbuddy';
+/** 支持失败采集的 source（覆盖全 SourceId） */
+export type FailureSource = SourceId;
+
+/** 全部支持失败采集的 source 列表 */
+export const FAILURE_SOURCES = ALL_SOURCES;
+
+/** 校验是否为合法 FailureSource */
+export function isFailureSource(s: string): s is FailureSource {
+  return isSourceId(s);
+}
 
 export type FailureKind = 'api' | 'tool';
 
@@ -63,7 +72,7 @@ export interface FailureCollectOptions {
   /** YYYY-MM-DD 或 ISO，优先于 days */
   startDate?: string;
   endDate?: string;
-  /** 默认 all（仅已实现源） */
+  /** 默认 all（覆盖全部 SourceId） */
   source?: 'all' | FailureSource;
   top?: number;
 }
@@ -880,14 +889,187 @@ export function dailyTopFailedTools(
   return out;
 }
 
+// ==================== 统一协议通用采集（pi / dsh / mmx / qoder / doubao / cursor / antigravity 等） ====================
+
+/** 拥有专用底层采集器的 source；其余 ALL_SOURCES 成员走统一协议采集 */
+const DEDICATED_FAILURE_SOURCES: ReadonlySet<FailureSource> = new Set([
+  'grok',
+  'opencode',
+  'kimi',
+  'claude',
+  'codex',
+  'zcode',
+  'workbuddy',
+]);
+
+/** 统一协议中视为正常终止的 finish/stop_reason（小写） */
+const NORMAL_FINISH_REASONS = new Set([
+  'stop',
+  'end_turn',
+  'completed',
+  'done',
+  'tool_calls',
+  'tool-calls',
+  'tool_use',
+  'tooluse',
+  'length',
+  'max_tokens',
+  'pause_turn',
+  'turn_ended',
+]);
+
+const UNIFIED_DETAIL_BATCH = 8;
+
+function extractUnifiedModel(info: Record<string, any>, msg: Record<string, any>): string | undefined {
+  const m = info.model;
+  if (typeof m === 'string' && m.trim()) return m.trim();
+  const provider =
+    (typeof m?.providerID === 'string' ? m.providerID.trim() : '')
+    || (typeof info.providerID === 'string' ? info.providerID.trim() : '');
+  const modelId =
+    (typeof m?.modelID === 'string' ? m.modelID.trim() : '')
+    || (typeof info.modelID === 'string' ? info.modelID.trim() : '')
+    || (typeof msg.model === 'string' ? msg.model.trim() : '');
+  if (!modelId) return undefined;
+  return provider && !modelId.includes('/') ? `${provider}/${modelId}` : modelId;
+}
+
+/**
+ * 纯提取函数：从统一协议 messages 提取 API 异常与 Tool Call 失败事件。
+ */
+export function collectUnifiedMessagesFailures(
+  source: FailureSource,
+  sessionId: string,
+  sessionTitle: string | undefined,
+  messages: any[],
+  sinceMs: number,
+  endMs: number,
+  events: FailureEvent[],
+): void {
+  for (const msg of messages || []) {
+    if (!msg || typeof msg !== 'object') continue;
+    const info = (msg.info && typeof msg.info === 'object' ? msg.info : {}) as Record<string, any>;
+    const msgTs =
+      toMs(info.time?.completed)
+      ?? toMs(info.time?.created)
+      ?? toMs(msg.createdAt)
+      ?? toMs(msg.timestamp)
+      ?? 0;
+    const model = extractUnifiedModel(info, msg as Record<string, any>);
+
+    // 1) assistant API/消息级异常：info.error 有值或异常 finish/stop_reason
+    if (info.role === 'assistant') {
+      const hasError = info.error != null && (typeof info.error !== 'string' || info.error.trim().length > 0);
+      const finishRaw = String(info.finish ?? info.stop_reason ?? info.stopReason ?? '').trim();
+      const finishLower = finishRaw.toLowerCase();
+      const isAbnormalFinish = finishLower.length > 0 && !NORMAL_FINISH_REASONS.has(finishLower);
+      if ((hasError || isAbnormalFinish) && tsInWindow(msgTs, sinceMs, endMs)) {
+        const rawText = hasError
+          ? errText(info.error)
+          : (errText(info.errorMessage ?? info.reason) || `finish:${finishRaw}`);
+        events.push({
+          source,
+          sessionId,
+          sessionTitle,
+          ts: msgTs,
+          kind: 'api',
+          model,
+          stopReason: finishRaw || 'message-error',
+          statusCode: extractStatusCode(rawText),
+          error: normError(rawText),
+          errorRaw: rawText.slice(0, 400).replace(/\s+/g, ' '),
+        });
+      }
+    }
+
+    // 2) parts Tool Call 失败
+    for (const part of msg.parts || []) {
+      const partInfo = extractToolPartInfo(part);
+      if (!partInfo) continue;
+      const p = part as Record<string, any>;
+      const state = (p.state && typeof p.state === 'object' ? p.state : undefined) as Record<string, any> | undefined;
+      const status = String(state?.status ?? p.status ?? '').toLowerCase();
+      if (status !== 'error' && status !== 'failed') continue;
+
+      const partTs =
+        toMs(state?.time?.end)
+        ?? toMs(state?.time?.start)
+        ?? toMs(p.time?.end)
+        ?? toMs(p.time?.start)
+        ?? msgTs;
+      if (!tsInWindow(partTs, sinceMs, endMs)) continue;
+
+      const metadata = (state?.metadata && typeof state.metadata === 'object' ? state.metadata : undefined) as
+        | Record<string, unknown>
+        | undefined;
+      const raw = state?.error ?? state?.output ?? p.error ?? p.output ?? '';
+      const rawText = errText(raw);
+      const { isSoft, kind } = toolSoftFlag(rawText, metadata);
+      events.push({
+        source,
+        sessionId,
+        sessionTitle,
+        ts: partTs,
+        kind: 'tool',
+        model,
+        toolName: normalizeToolName(partInfo.name),
+        command: partInfo.command,
+        soft: isSoft,
+        errorKind: kind,
+        error: isSoft ? normError(rawText) || `soft:${kind || 'unknown'}` : normError(rawText),
+        errorRaw: rawText.slice(0, 400).replace(/\s+/g, ' '),
+      });
+    }
+  }
+}
+
+/**
+ * 通用 source 采集：先用 listRefs 过滤窗口内 session，再按并发上限拉取 getSessionDetail 抽失败事件。
+ */
+async function collectUnifiedSourceFailures(
+  source: FailureSource,
+  sinceMs: number,
+  endMs: number,
+  events: FailureEvent[],
+): Promise<void> {
+  // cursor/antigravity 等 DB 源依赖 initAiCodingStats（内部幂等且容错）
+  await initAiCodingStats();
+  const refs = await listRefs({ source, since: sinceMs, light: true });
+  for (let i = 0; i < refs.length; i += UNIFIED_DETAIL_BATCH) {
+    const batch = refs.slice(i, i + UNIFIED_DETAIL_BATCH);
+    await Promise.all(
+      batch.map(async (r) => {
+        try {
+          const detail = await getSessionDetail({ source, sessionId: r.session_id });
+          if (!detail) return;
+          collectUnifiedMessagesFailures(
+            source,
+            r.session_id,
+            detail.info?.title || r.title,
+            detail.messages || [],
+            sinceMs,
+            endMs,
+            events,
+          );
+        } catch {
+          // 单 session 失败跳过
+        }
+      }),
+    );
+  }
+}
+
 /**
  * 仅采集窗口内失败事件，不做聚合（宿主薄适配 #11 T5）。
- * 每个 source 独立 try/catch：单源失败不影响其他源结果。
+ * 每个 source 独立 try/catch：单源失败不影响其他源结果；非法 source 直接抛错。
  */
 export async function collectFailureEvents(
   opts: FailureCollectOptions = {},
 ): Promise<{ events: FailureEvent[]; sinceMs: number; endMs: number; days: number }> {
   const source = opts.source ?? 'all';
+  if (source !== 'all' && !isFailureSource(source)) {
+    throw new Error(`Invalid failure source: "${String(source)}" (expected "all" or one of ${FAILURE_SOURCES.join(', ')})`);
+  }
   const { sinceMs, endMs, days } = resolveFailureWindow(opts);
   const events: FailureEvent[] = [];
 
@@ -987,6 +1169,14 @@ export async function collectFailureEvents(
         }
       }
     });
+  }
+
+  // 其余 ALL_SOURCES 成员走统一协议采集（pi/dsh/mmx/qoder/doubao/cursor/antigravity 等）
+  const unifiedTargets = source === 'all'
+    ? ALL_SOURCES.filter((s) => !DEDICATED_FAILURE_SOURCES.has(s))
+    : (DEDICATED_FAILURE_SOURCES.has(source) ? [] : [source]);
+  for (const s of unifiedTargets) {
+    run(s, () => collectUnifiedSourceFailures(s, sinceMs, endMs, events));
   }
 
   await Promise.all(tasks);
