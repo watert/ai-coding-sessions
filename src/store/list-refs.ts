@@ -64,7 +64,7 @@ const SEMANTICS: Partial<Record<SourceId, string>> = {
   cursor: 'composerHeaders lastUpdatedAt; activity prefers bubbles',
   pi: 'jsonl mtime:size (cwd-slug/*.jsonl + sidecar <stem>/<runId>/run-N/session.jsonl + forks/*.jsonl)',
   dsh: 'session.vN.jsonl(.zstd) mtime:size (highest generation per session dir)',
-  mmx: 'messages.jsonl mtime:size:cwd + user-message-locators.jsonl mtime:size (v2/sessions/<Y>/<M>/<D>/<dir>/manifest.json + runtime-state.sqlite)',
+  mmx: 'messages.jsonl mtime:size:cwd + user-message-locators.jsonl mtime:size + snapshots/g*.jsonl count:size:mtime (v2/sessions/<Y>/<M>/<D>/<dir>/manifest.json + runtime-state.sqlite)',
   qoder: 'projects/<cwd-slug>/<sid>.jsonl mtime:size + <sid>/subagents/ fingerprint (Agent children)',
   doubao: 'agents/*/system/{assignment.md,trajectory.jsonl} mtime:size (Doubao desktop agent_mode)',
   antigravity: 'conversation_summaries.db + brain/<id>/.system_generated/logs/transcript_full.jsonl mtime:size',

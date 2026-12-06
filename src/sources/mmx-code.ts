@@ -98,14 +98,19 @@ export type MmxUsage = {
   };
 };
 
-/** mmx message 体（三种 role 共用一份结构，字段按 role 可选） */
+/** mmx message 体（三种主力 role + compactionSummary / custom 共用结构） */
 export type MmxMessage = {
-  role: 'user' | 'assistant' | 'toolResult';
+  role: 'user' | 'assistant' | 'toolResult' | 'compactionSummary' | 'custom';
   content: MmxContentPart[];
   /** user: 提交时刻；assistant: 请求发起时刻；toolResult: 完成时刻（均为 ms） */
   timestamp?: number;
   /** user 专有：真实输入在 content text 中的字符区间（注入内容不计入） */
   canonicalTextRange?: { startOffset: number; endOffset: number };
+
+  // compactionSummary / custom 专有
+  summary?: string;
+  tokensBefore?: number;
+  customType?: string;
 
   // assistant 专有
   api?: string;
@@ -290,11 +295,39 @@ export function mmxTextOf(message: MmxMessage | undefined): string {
 }
 
 /**
+ * 判断是否 mmx 系统注入的伪 user 消息（如 <background-task-finished> / <system-reminder>）：
+ * - 合法 canonicalTextRange 为空区间（start===end）或切片空白时，属于系统注入而非用户提问
+ * - 缺失/越界 range 时，剥离已知系统注入标签后为空白也视为系统注入
+ */
+export function isMmxSystemUserMessage(message: MmxMessage | undefined): boolean {
+  if (!message || message.role !== 'user') return false;
+  const full = mmxTextOf(message);
+  const range = message.canonicalTextRange;
+  if (
+    range
+    && Number.isFinite(range.startOffset)
+    && Number.isFinite(range.endOffset)
+    && range.startOffset >= 0
+    && range.endOffset >= range.startOffset
+    && range.endOffset <= full.length
+  ) {
+    if (range.endOffset === range.startOffset) return true;
+    return full.slice(range.startOffset, range.endOffset).trim() === '';
+  }
+  const stripped = full
+    .replace(/<background-task-finished>[\s\S]*?<\/background-task-finished>/g, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+    .trim();
+  return stripped === '';
+}
+
+/**
  * 取 user message 的真实输入：优先 canonicalTextRange 切片，越界/缺失时回退全文。
  * mmx 会把 agent-context / system-reminder 注入和真实输入拼在同一条 text 里，
- * 直接拿全文会把 4KB 注入串当成用户 prompt。
+ * 直接拿全文会把 4KB 注入串当成用户 prompt；系统注入伪 user 直接返回空串。
  */
 export function mmxUserText(message: MmxMessage | undefined): string {
+  if (isMmxSystemUserMessage(message)) return '';
   const full = mmxTextOf(message);
   const range = message?.canonicalTextRange;
   if (
@@ -592,21 +625,67 @@ export function mergeMmxEnvelopes(
   return items.map((it) => it.env);
 }
 
-/** 读 messages.jsonl + locator 恢复的 user 消息（detail / list / stats 统一入口） */
+/** 按 generation 升序列出 snapshots/g<N>--*.jsonl 历史快照文件 */
+export function listMmxSnapshotFiles(sessionDir: string): string[] {
+  const snapDir = path.join(sessionDir, 'snapshots');
+  try {
+    const entries: Array<{ gen: number; name: string; full: string }> = [];
+    for (const name of fs.readdirSync(snapDir)) {
+      const m = name.match(/^g(\d+)--.+\.jsonl$/);
+      if (!m) continue;
+      const full = path.join(snapDir, name);
+      try {
+        if (fs.statSync(full).isFile()) entries.push({ gen: Number(m[1]), name, full });
+      } catch {
+        /* ignore stat error */
+      }
+    }
+    entries.sort((a, b) => (a.gen !== b.gen ? a.gen - b.gen : a.name.localeCompare(b.name)));
+    return entries.map((e) => e.full);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 读全部历史快照 + 当前 active messages.jsonl，并保留 locator 兜底。
+ *
+ * 背景:
+ * - mmx compaction 时旧 messages.jsonl 会整体归档到 snapshots/g<N>--ctx_<uuid>.jsonl，
+ *   active messages.jsonl 从 compactionSummary 重新起段（包含后续 assistant / toolResult / tokens）
+ * - 早期版本写 user-message-locators.jsonl + history-catalog.json，新版已不再落这两个文件
+ * - 因此优先按代际顺序拼装 snapshots/g*.jsonl + messages.jsonl（按 message_id 去重），
+ *   再用 locator 补齐可能落在非标准文件名里的历史 user
+ */
 export function readMmxMessagesWithLocators(
   messagesPath: string,
   sessionDir: string,
 ): MmxMessageEnvelope[] {
-  const base = readMmxMessages(messagesPath);
+  const files = [...listMmxSnapshotFiles(sessionDir), messagesPath];
+  const seenIds = new Set<string>();
+  const combined: MmxMessageEnvelope[] = [];
+  for (const file of files) {
+    for (const env of readMmxMessages(file)) {
+      const id = env?.message_id ? String(env.message_id) : '';
+      if (id) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      }
+      combined.push(env);
+    }
+  }
   const extra = readMmxLocatedUserEnvelopes(sessionDir);
-  return mergeMmxEnvelopes(base, extra);
+  if (!extra.length) return combined;
+  return mergeMmxEnvelopes(combined, extra);
 }
 
-/** 仅读前 64KB 找首条真实 user text + cwd（listRefs 预览） */
-function peekUserInfo(messagesPath: string, sessionDir: string): { firstUserText?: string; cwd?: string } {
-  const out: { firstUserText?: string; cwd?: string } = {};
+/** 仅读前 64KB 找首条真实 user text + cwd（单文件） */
+function peekFirstUserFromFile(
+  filePath: string,
+  acc: { firstUserText?: string; cwd?: string },
+): void {
   try {
-    const fd = fs.openSync(messagesPath, 'r');
+    const fd = fs.openSync(filePath, 'r');
     try {
       const buf = Buffer.alloc(65536);
       const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
@@ -623,12 +702,12 @@ function peekUserInfo(messagesPath: string, sessionDir: string): { firstUserText
         // 末尾行可能被 64KB 截断成坏 JSON —— 只认完整解析成功的
         const msg = obj?.message;
         if (msg?.role !== 'user') continue;
-        if (!out.cwd) out.cwd = extractWorkspaceDir(mmxTextOf(msg));
-        if (!out.firstUserText) {
+        if (!acc.cwd) acc.cwd = extractWorkspaceDir(mmxTextOf(msg));
+        if (!acc.firstUserText) {
           const text = mmxUserText(msg);
-          if (text) out.firstUserText = text;
+          if (text) acc.firstUserText = text;
         }
-        if (out.cwd && out.firstUserText) break;
+        if (acc.cwd && acc.firstUserText) break;
       }
     } finally {
       fs.closeSync(fd);
@@ -636,7 +715,19 @@ function peekUserInfo(messagesPath: string, sessionDir: string): { firstUserText
   } catch {
     /* ignore */
   }
-  // compaction 后 messages.jsonl 无 user：从 locator 指回的 snapshot 取首条
+}
+
+/** 仅读前 64KB 找首条真实 user text + cwd（listRefs 预览；优先首代 snapshot） */
+function peekUserInfo(messagesPath: string, sessionDir: string): { firstUserText?: string; cwd?: string } {
+  const out: { firstUserText?: string; cwd?: string } = {};
+  const snapshots = listMmxSnapshotFiles(sessionDir);
+  if (snapshots.length > 0) {
+    peekFirstUserFromFile(snapshots[0], out);
+  }
+  if (!out.firstUserText || !out.cwd) {
+    peekFirstUserFromFile(messagesPath, out);
+  }
+  // 兜底：前 64KB 未找到时从 locator 指回的 snapshot 取首条
   if (!out.firstUserText) {
     for (const env of readMmxLocatedUserEnvelopes(sessionDir)) {
       const msg = env.message;
@@ -661,9 +752,18 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
       ? manifest.paths.messages
       : path.join(sessionDir, 'messages.jsonl');
     const stat = fileStat(messagesPath);
-    // locator 标记纳入脏检测：compaction 后 user 消息只在 locator/snapshot 里，
-    // 仅看 messages.jsonl 会漏掉旧缓存里的空 user（也顺带让老缓存重算一次）
+    // locator 与 snapshots 标记纳入脏检测：compaction 后历史消息迁入 snapshots/g*.jsonl，
+    // 需确保旧缓存能自动触发重算
     const locStat = fileStat(path.join(sessionDir, 'user-message-locators.jsonl'));
+    const snapFiles = listMmxSnapshotFiles(sessionDir);
+    let totalSnapSize = 0;
+    let maxSnapMtime = 0;
+    for (const sf of snapFiles) {
+      const s = fileStat(sf);
+      totalSnapSize += s.size;
+      if (s.mtimeMs > maxSnapMtime) maxSnapMtime = s.mtimeMs;
+    }
+    const snapMark = `${snapFiles.length}:${totalSnapSize}:${maxSnapMtime}`;
     const createdAt = numTs(manifest.createdAtMs) || stat.mtimeMs;
     const updatedAt = Math.max(stat.mtimeMs || 0, numTs(manifest.updatedAtMs) || 0) || createdAt;
     const peek = opts?.peekUser ? peekUserInfo(messagesPath, sessionDir) : undefined;
@@ -678,7 +778,7 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
       createdAt,
       updatedAt,
       cwd,
-      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}:${locStat.mtimeMs}:${locStat.size}`,
+      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}:${locStat.mtimeMs}:${locStat.size}:${snapMark}`,
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       firstUserText: peek?.firstUserText,
