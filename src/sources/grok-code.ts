@@ -455,8 +455,9 @@ export async function scanGrokSubagentRelations(): Promise<{
 // ==================== Session 列表 ====================
 
 /**
- * list 结果进程内 TTL 缓存: 全量扫描 (subagent relations + 逐 session summary) 代价 ~800ms,
- * detail 逐 session 调用会 O(N²) 放大。TTL 归属缓存条目 (写入时声明): 默认 3s,
+ * list 结果进程内 TTL 缓存: 全量扫描 (subagent relations + 逐 session summary)
+ * 本机规模可达数秒 (768 session / 2GB+ updates)。detail 走 getGrokSessionItemsByIds，
+ * 不经此缓存。TTL 归属缓存条目 (写入时声明): 默认 3s,
  * 批量扫描入口可 warm 更长 ttlMs (fresh: true 强制重扫); sync 脏检测走 listRefs 不受影响。
  */
 const GROK_LIST_TTL_MS = 3000;
@@ -609,29 +610,95 @@ export async function listGrokSessionRefs(): Promise<GrokSessionRef[]> {
   return refs;
 }
 
+/** parent/subagents/<child>/meta.json → GrokSubagentMeta（child 自己的 updates 没有 spawn 事件） */
+function parseGrokSubagentSidecar(metaPath: string, fallbackParentId: string): GrokSubagentMeta | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+    const parentId = raw?.parent_session_id || fallbackParentId;
+    const childSessionId = raw?.child_session_id || raw?.subagent_id;
+    if (!parentId || !childSessionId || parentId === childSessionId) return null;
+    return {
+      parentId,
+      childSessionId,
+      tokensUsed: typeof raw.tokens_used === 'number' ? raw.tokens_used : undefined,
+      toolCalls: typeof raw.tool_calls === 'number' ? raw.tool_calls : undefined,
+      turns: typeof raw.turns === 'number' ? raw.turns : undefined,
+      durationMs: typeof raw.duration_ms === 'number' ? raw.duration_ms : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 按 childId 在各 session 的 subagents/ sidecar 里找 parent 元数据。
+ * 只读 meta.json，不碰 updates.jsonl。
+ */
+function lookupGrokSubagentSidecars(
+  childIds: Set<string>,
+  walked: Array<{ sessionId: string; sessionDir: string }>,
+): Map<string, GrokSubagentMeta> {
+  const found = new Map<string, GrokSubagentMeta>();
+  if (!childIds.size) return found;
+  for (const { sessionId, sessionDir } of walked) {
+    const subRoot = path.join(sessionDir, 'subagents');
+    if (!fs.existsSync(subRoot)) continue;
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(subRoot);
+    } catch {
+      continue;
+    }
+    for (const childId of names) {
+      if (!childIds.has(childId) || found.has(childId)) continue;
+      const meta = parseGrokSubagentSidecar(
+        path.join(subRoot, childId, 'meta.json'),
+        sessionId,
+      );
+      if (meta) found.set(childId, meta);
+      if (found.size === childIds.size) return found;
+    }
+  }
+  return found;
+}
+
 /**
  * 按 id 批量取 GrokSessionItem（仅扫指定 dirs 的 updates 建 parent 关系）。
- * 供 incremental sync 用，避免全量 listGrokCodeSessions。
+ * 供 incremental sync / detail 用，避免全量 listGrokCodeSessions。
+ * subagent 的 parent 在父 session 的 updates 里，by-ids 扫不到时回退 sidecar meta.json。
  */
 export async function getGrokSessionItemsByIds(sessionIds: string[]): Promise<GrokSessionItem[]> {
   if (!sessionIds.length) return [];
   const want = new Set(sessionIds);
-  const walked = walkGrokSessionDirs().filter((w) => want.has(w.sessionId));
+  const allWalked = walkGrokSessionDirs();
+  const walked = allWalked.filter((w) => want.has(w.sessionId));
   if (!walked.length) return [];
 
   const updatesPaths = walked.map((w) => path.join(w.sessionDir, 'updates.jsonl'));
   const { metaByChild, childrenByParent } = await scanGrokSubagentRelationsForPaths(updatesPaths);
 
-  const sessions: GrokSessionItem[] = [];
+  const summaries = new Map<string, any>();
+  const needSidecar = new Set<string>();
   for (const w of walked) {
     const sum = parseSummary(path.join(w.sessionDir, 'summary.json'));
+    if (!sum?.info?.id) continue;
+    summaries.set(w.sessionId, sum);
+    if (!metaByChild.has(sum.info.id) && sum.session_kind === 'subagent') {
+      needSidecar.add(sum.info.id);
+    }
+  }
+  const sidecars = lookupGrokSubagentSidecars(needSidecar, allWalked);
+
+  const sessions: GrokSessionItem[] = [];
+  for (const w of walked) {
+    const sum = summaries.get(w.sessionId);
     if (!sum?.info?.id) continue;
     const created = sum.created_at ? new Date(sum.created_at).getTime() : 0;
     const updated = sum.last_active_at
       ? new Date(sum.last_active_at).getTime()
       : (sum.updated_at ? new Date(sum.updated_at).getTime() : created);
     const sessionId = sum.info.id;
-    const subagentMeta = metaByChild.get(sessionId);
+    const subagentMeta = metaByChild.get(sessionId) || sidecars.get(sessionId);
     sessions.push({
       sessionId,
       sessionDir: w.sessionDir,

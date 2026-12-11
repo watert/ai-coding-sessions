@@ -11,7 +11,7 @@
 import dayjs from 'dayjs';
 import { diffLines } from 'diff';
 import {
-  listGrokCodeSessions,
+  getGrokSessionItemsByIds,
   listGrokCodeMessages,
   getGrokSessionUsageSummary,
   splitGrokContextTokens,
@@ -1079,8 +1079,9 @@ function enrichGrokTurnTrendsWithCost(
 }
 
 export async function getGrokSessionDetail(sessionId: string): Promise<UnifiedSessionDetail | null> {
-  const sessions = await listGrokCodeSessions();
-  const session = sessions.find(s => s.sessionId === sessionId);
+  // 按 id 取单条，勿 listGrokCodeSessions（会扫全部 updates.jsonl，本机 7s+）
+  const sessions = await getGrokSessionItemsByIds([sessionId]);
+  const session = sessions[0];
   if (!session) return null;
 
   const messages = await listGrokCodeMessages({ sessionId, sessionDir: session.sessionDir });
