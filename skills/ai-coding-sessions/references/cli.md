@@ -1,38 +1,44 @@
 # AI Coding Sessions · CLI
 
-## 包内 CLI（默认 / 开源）
+- [全局与包内 CLI](#全局与包内-cli) · [Agent 轨迹](#agent-轨迹) · [识别当前会话](#识别当前会话agent-自定位) · [跨 agent handoff 与 L0→L1→L2 读链路](#跨-agent-handoff-与-l0l1l2-读链路4)
+- [多 session digest](#多-session-digest自动化-memory-整理) · [按模型 / 趋势分析（stats）](#按模型--趋势分析stats) · [会话正文导出（texts）](#会话正文导出texts) · [tool call 导出与耗时](#tool-call-导出与耗时tool-calls)
+- [直查 sqlite](#直查-sqlitecli-聚合不够用时) · [同步与改标题](#同步) · [宿主 monorepo CLI](#宿主-monorepo-cli可选不在本包)
+
+## 全局与包内 CLI
 
 ```bash
-# 包根
-bun src/store/cli.ts <command> [options]
-bun run cli -- <command> [options]
+# 全局命令（bun link 后任意 cwd 可用，推荐）
+ai-coding-sessions <command> [options]
 
-# monorepo 工作区
-bun packages/ai-coding-sessions/src/store/cli.ts <command> [options]
+# 兜底 / 包内开发路径
+bun ~/fetch-av-cover/packages/ai-coding-sessions/src/store/cli.ts <command> [options]
+bun src/store/cli.ts <command> [options]
 ```
 
-| 命令 | 用途 |
-|------|------|
-| `list` | 列表（cache 默认；`--live`；`--fresh`；`--parent=` / `--roots` / **`--cwd=`** / **`--status=`** / **`--grep=`** / **`--id=`** / **`--model=`** / `--format=table\|md`） |
-| `children` | 子 session（支持 `<parentId>`；`list --parent=<id>`） |
-| `trace` / `timeline` | **轨迹骨架**（支持 `<ref>` / URL / 短前缀；turn + soft-fail + lag/prefill；默认无 tool I/O；`--io` / `--format=md` / `--out=`） |
-| `tool-errors` | 单 session soft/hard 工具失败（支持 `<ref>` / URL / 短前缀；`--status=hard` / `--tool=` / `--out=`） |
-| `handoff` / `resume-summary` | **跨 agent 续作摘要**（inert + L0 turns 索引 + 最近 2 轮 L1 condensed 骨架；支持 `--recent-turns=` / `--tool-display=`） |
-| `digest` | **多 session 日度 digest**（roots → handoff 聚合；默认当天 roots-only；`--format=md` 按 project 分组，可 append memory） |
-| `resolve` | 解析 session 引用：`latest` \| id \| ≥6 位前缀 \| URL(`?source=`) \| path \| 标题子串（歧义 exit 2） |
-| `detail` | 详情 live（支持 `<ref>` / URL / 短前缀；**`--view=l1` / `--l1` / `--turns=` / `--tool-display=`** / `--tools-only` / `--max-output-chars` / `--from`/`--to` / `--msg=` / `--no-reasoning` / `--with-children` / **`--format=md --out=`**） |
-| `prompts` | 缓存 user prompts（单条 `<ref>` / `--id` / URL；批量 `--id=a,b` / 窗口过滤；`--jsonl` / `--out=`；默认每条截断 300 字符，`--truncate-chars=0` 全量） |
-| `set-title` | 缓存 `custom_title` overlay（`<ref> <title>` · `--batch` stdin JSONL · `--clear`；OpenCode `--write-source`） |
-| `title-review` | **标题审查候选**：`title` + prompt count + truncated prompts（**`--weak-only`** · `--cwd=` · `--jsonl` · `--format=table` · `--out=`） |
-| `stats` | **多维度聚合**：`bySource` / `by_model` / `tokensByDay` / `costByDay` / root-vs-subagent split / `tool_fail`；**`--cwd=`** · **`--model=`** · **`--by=model,day`** · `--format=table\|md` |
-| `sync` | 增量同步缓存（`--reconcile` / `--full`；空参默认 help） |
-| `scan` | **跨 session prompt 检索**（`--grep=` · `--regex` · `--format=table\|md`；缓存 prompts 表 + SQL 预筛） |
-| `tool-calls` | **跨 session tool call 导出 jsonl**（`--id=` · `--fresh` · **`--build --out=` 一步到位** / `--live` / `--tool=` / `--status=` / `--min-dur=` / `--sort=dur`） |
-| `skill-reads` | **skill 使用轨迹**（`--id=` · `--build` / `--build --out=` / `--live` / `--skill=`） |
-| `texts` | **会话正文导出**（`--id=` · `--build` / `--build --out=` / `--per=part\|session` / `--max-chars=` / `--include-user` / `--with-prompts` / `--live`） |
-| `refs` | listRefs（无 convert/write） |
-| `schema` | **缓存表结构 + 口径速查**（`--table=` 单表；裸查 sqlite 前的第一站） |
-| `help [cmd]` | 全局帮助或单子命令帮助 |
+| 命令 | 源 | 用途 |
+|------|----|------|
+| `list` | `cache (--live)` | 列表（cache 默认；`--live`；`--fresh`；`--parent=` / `--roots` / **`--cwd=`** / **`--status=`** / **`--grep=`** / **`--id=`** / **`--model=`** / `--format=table\|md`） |
+| `children` | `cache (--live)` | 子 session（支持 `<parentId>`；`list --parent=<id>`） |
+| `trace` / `timeline` | `live` | **轨迹骨架**（支持 `<ref>` / URL / 短前缀；turn + soft-fail + lag/prefill；默认无 tool I/O；`--turns=` / `--after-msg=` / `--io` / `--format=md` / `--out=`） |
+| `tool-errors` | `live` | 单 session soft/hard 工具失败（支持 `<ref>` / URL / 短前缀；`--status=hard` / `--tool=` / `--out=`） |
+| `failures` | `live` | 跨 source API 异常与工具失败汇总（`--days=` / `--start=` / `--end=` / `--source=`） |
+| `handoff` / `resume-summary` | `live` | **跨 agent 续作摘要**（inert + L0 turns 索引 + 最近 2 轮 L1 condensed 骨架；支持 `--recent-turns=` / `--tool-display=`） |
+| `digest` | `live` | **多 session 日度 digest**（roots → handoff 聚合；默认当天 roots-only；`--format=md` 按 project 分组，可 append memory） |
+| `resolve` | `cache` | 解析 session 引用：`latest` \| id \| ≥6 位前缀 \| URL(`?source=`) \| path \| 标题子串（歧义 exit 2） |
+| `detail` | `live` | 详情 live（支持 `<ref>` / URL / 短前缀；**`--view=l1` / `--l1` / `--turns=` / `--after-msg=` / `--tool-display=`** / `--tools-only` / `--max-output-chars=`（`0` 不截断）/ `--from`/`--to` / `--msg=` / `--no-reasoning` / `--with-children` / **`--format=md --out=`**） |
+| `prompts` | `cache` | 缓存 user prompts（单条 `<ref>` / `--id` / URL；批量 `--id=a,b` / 窗口过滤；`--jsonl` / `--out=`；默认每条截断 300 字符，`--truncate-chars=0` 全量） |
+| `set-title` | `cache` | 缓存 `custom_title` overlay（`<ref> <title>` · `--batch` stdin JSONL · `--clear`；OpenCode `--write-source`） |
+| `title-review` | `cache` | **标题审查候选**：`title` + prompt count + truncated prompts（**`--weak-only`** · `--cwd=` · `--jsonl` · `--format=table` · `--out=`） |
+| `stats` | `cache` | **多维度聚合**：`bySource` / `by_model` / `tokensByDay` / `costByDay` / root-vs-subagent split / `tool_fail`；**`--cwd=`** · **`--model=`** · **`--by=source\|model\|day\|fails`** · `--format=table\|md` |
+| `sync` | `live → cache` | 增量同步缓存（`--reconcile` / `--full`；空参默认 help） |
+| `scan` | `cache` | **跨 session prompt 检索**（`--grep=` · `--regex` · `--format=table\|md`；缓存 prompts 表 + SQL 预筛） |
+| `tool-calls` | `cache (--live)` | **跨 session tool call 导出 jsonl**（`--id=` · `--fresh` · **`--build --out=` 一步到位** / `--live` / `--tool=` / `--status=` / `--min-dur=` / `--sort=dur`） |
+| `skill-reads` | `cache (--live)` | **skill 使用轨迹**（`--id=` · `--build` / `--build --out=` / `--live` / `--skill=`） |
+| `texts` | `cache (--live)` | **会话正文导出**（`--id=` · `--build` / `--build --out=` / `--per=part\|session` / `--max-chars=` / `--include-user` / `--with-prompts` / `--live`） |
+| `perf` | `live` | 压测 `list` / `detail` / 提取链路耗时 |
+| `refs` | `live` | listRefs（无 convert/write） |
+| `schema` | `cache` | **缓存表结构 + 口径速查**（`--table=` 单表；裸查 sqlite 前的第一站） |
+| `help [cmd]` | — | 全局帮助或单子命令帮助 |
 
 默认 stdout **JSON**（`--raw` 单行；`--sparse` 省略 null；`--format=table` / `--table` 终端对齐表格；`--format=md --out=x.md` 落盘；参数支持 `--flag=val` 与 `--flag val` 空格传参）。日志走 **stderr**。sqlite 开关库 banner **默认静默**（`--verbose` / `AI_CODING_SESSIONS_QUIET=0` 打开）。
 
@@ -82,6 +88,9 @@ bun src/store/cli.ts list --cwd=. --days=7 --roots --limit=20
 bun src/store/cli.ts resolve --source=grok --cwd=. --ref=latest
 bun src/store/cli.ts handoff --source=grok --cwd=. --ref=latest --format=md
 bun src/store/cli.ts handoff --source=kimi --id=<id> --recent-turns=0
+bun src/store/cli.ts trace <ref> --turns=-1 --io --format=md                  # 续读最新一轮轨迹
+bun src/store/cli.ts detail <ref> --turns=-1 --format=md                      # 续读最新一轮详情
+bun src/store/cli.ts detail <ref> --after-msg=14 --format=md --max-output-chars=0  # 增量续读且不截断
 bun src/store/cli.ts detail --source=kimi --id=<id> --view=l1 --turns=-2 --format=md
 bun src/store/cli.ts detail --source=kimi --id=<id> --l1 --tool-display=verbose --turns=0..3
 # 超长 prompt/结论：抬双 cap（默认已够多数 session）
@@ -140,8 +149,12 @@ bun src/store/cli.ts list --model=deepseek-flash --days=7 --roots
 # 只看某模型（modelKey 大小写不敏感子串; 收窄 session 与模型维度统计）
 bun src/store/cli.ts stats --source=all --days=7 --model=deepseek-flash
 
-# 模型 × 日 交叉（by_model_day, 只有传了才输出）
+# 模型 × 日 交叉（by_model_day, 只有传了 --by=model,day 才输出）
 bun src/store/cli.ts stats --days=14 --model=deepseek --by=model,day
+
+# 按板块裁剪 table/md 输出（支持 source|model|day|fails 任意逗号子集）
+bun src/store/cli.ts stats --days=30 --by=source --format=table
+bun src/store/cli.ts stats --days=14 --by=source,fails --format=md
 ```
 
 **口径**（输出里的 `model_filter.scope_note` 同款）：
@@ -166,7 +179,7 @@ bun src/store/cli.ts texts --days=30 --max-chars=20000 --include-user
 - `--per=part|session`：`part` 一行一 text part（含 `day`/`msg_idx`/`turn`/`role`/`text`）；`session` 一行一 session（`text` 拼接 + `date`/`part_count`/`chars`，`--with-prompts` 时附 `prompts[]`）
 - `--max-chars=N`：单 part 上限（head/tail 各半 + `…`；0 = 不截断）；导出侧幂等重截，cache-first 与 `--live` 一致
 - `--build` 回报 `{built, skipped, empty, total_parts, chars, coverage}`；`--full` / `--force-rebuild` 强制重提
-- 缺 `session_texts` 数据时导出会提示先 `--build`；`--build --out=` 同一条命令不落盘（分两步）
+- 缺 `session_texts` 数据时导出会提示先 `--build`；支持 `--build --out=` 一步物化并导出，也支持先 `--build` 再导出
 - 典型下游：vault 的 content-search 新 source 直接吃 `--per=session` 的产出（一行一 session → 一条 doc）
 
 ### tool call 导出与耗时（tool-calls）
@@ -287,6 +300,6 @@ bun opencode analyze-tool-calls --days=30 --source=all [--json]
 bun opencode analyze-prompt-perf --days=7 --source=kimi [--sortBy=cost|duration|tokens|selfRatio] [--minDuration=5m] [--json]
 ```
 
-- source：`all|opencode|claude|kimi|grok|codex|zcode|workbuddy|cursor|pi|dsh|mmx|qoder`
+- source：见包内 `ALL_SOURCES`（与 `--source=all` 一致）
 - 日期：`YYYY-MM-DD` 或 `-Nd`
 - token 聚合：宿主 `ai-coding-stats-cli.ts token-stats`（默认总览表 JSON；`--models` 分模型；`--all` 与 API 同份；`--audit` 单价表。→ token-stats skill）
