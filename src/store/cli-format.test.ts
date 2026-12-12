@@ -24,6 +24,7 @@ import {
   formatTitleReviewTable,
   formatTitleReviewJsonl,
   formatDetailMarkdown,
+  type StatsSection,
 } from './cli-format';
 
 function mkSession(overrides: Partial<UnifiedSessionInfo> = {}): UnifiedSessionInfo {
@@ -535,5 +536,251 @@ describe('cli-format', () => {
     expect(toolsOnly).not.toContain('我先读取相关文件确认实现。');
     expect(toolsOnly).toContain('- **Tool**: `Read` [completed]');
     expect(toolsOnly).toContain('- **Tool**: `Bash` [error]');
+  });
+
+  test('formatDetailMarkdown 支持 maxOutputChars 截断/不截断与 prorated 标记', () => {
+    const longOutput = 'X'.repeat(1500);
+    const detail = {
+      source: 'codex',
+      id: 'ses_max_chars',
+      info: mkSession({ title: '长输出与摊分测试' }),
+      messages: [
+        {
+          info: {
+            id: 'm1',
+            role: 'assistant',
+            tokens: { input: 5600, output: 599, cacheRead: 13901, total: 20100, prorated: true },
+          },
+          parts: [
+            {
+              type: 'tool',
+              tool: 'Read',
+              state: {
+                status: 'completed',
+                input: { path: 'big.txt' },
+                output: longOutput,
+              },
+            },
+          ],
+        },
+        {
+          info: {
+            id: 'm2',
+            role: 'assistant',
+            tokens: { input: 1000, output: 200, total: 1200, prorated: false },
+          },
+          parts: [{ type: 'text', text: 'done' }],
+        },
+      ],
+    };
+
+    // 默认按 1200 字符截断，且 prorated=true 展示约等号和 turn avg
+    const defaultMd = formatDetailMarkdown(detail);
+    expect(defaultMd).toContain('tok≈20.1K (in:5.6K out:599, turn avg)');
+    expect(defaultMd).toContain('tok=1.2K (in:1K out:200)');
+    expect(defaultMd).toContain('… (truncated)');
+    expect(defaultMd).not.toContain(longOutput);
+
+    // 自定义更小的 maxOutputChars=60
+    const customMd = formatDetailMarkdown(detail, { maxOutputChars: 60 });
+    expect(customMd).toContain('X'.repeat(60));
+    expect(customMd).not.toContain('X'.repeat(61));
+    expect(customMd).toContain('… (truncated)');
+
+    // maxOutputChars=0 时不截断
+    const fullMd = formatDetailMarkdown(detail, { maxOutputChars: 0 });
+    expect(fullMd).toContain(longOutput);
+    expect(fullMd).not.toContain('… (truncated)');
+  });
+
+  test('formatDetailMarkdown 精简 web_search / x_keyword_search 与单行 JSON 工具输出', () => {
+    const detail = {
+      source: 'grok',
+      id: 'ses_search_fmt',
+      info: mkSession({ title: '搜索工具展示优化' }),
+      messages: [
+        {
+          info: { id: 'm1', role: 'assistant' },
+          parts: [
+            {
+              type: 'tool',
+              tool: 'web_search',
+              state: {
+                status: 'completed',
+                output: JSON.stringify({
+                  id: 'ws_0123456789abcdef',
+                  status: 'completed',
+                  action: {
+                    type: 'search',
+                    query: 'bun test runner',
+                    sources: [
+                      { type: 'url', url: 'https://bun.sh/docs/cli/test' },
+                      { type: 'url', url: 'https://github.com/oven-sh/bun' },
+                    ],
+                  },
+                }),
+              },
+            },
+            {
+              type: 'tool',
+              tool: 'web_search',
+              state: {
+                status: 'completed',
+                output: {
+                  id: 'ws_open_999',
+                  status: 'completed',
+                  action: { type: 'open_page', url: 'https://bun.sh/docs' },
+                },
+              },
+            },
+            {
+              type: 'tool',
+              tool: 'x_keyword_search',
+              state: {
+                status: 'completed',
+                input: { variant: 'grok-3', backend: 'x-search' },
+                output: {
+                  input: JSON.stringify({
+                    query: 'ai coding',
+                    limit: 10,
+                    mode: 'Top',
+                    extraDebugFlag: true,
+                  }),
+                  results: [{ id: 't1', text: 'hello' }],
+                },
+              },
+            },
+            {
+              type: 'tool',
+              tool: 'x_keyword_search',
+              state: {
+                status: 'completed',
+                input: { variant: 'grok-3', query: 'explicit query' },
+                output: JSON.stringify({
+                  input: JSON.stringify({ query: 'explicit query', limit: 5, mode: 'Latest' }),
+                  results: [],
+                }),
+              },
+            },
+            {
+              type: 'tool',
+              tool: 'custom_json_tool',
+              state: {
+                status: 'completed',
+                output: '{"ok":true,"items":[1,2]}',
+              },
+            },
+            {
+              type: 'tool',
+              tool: 'broken_json_tool',
+              state: {
+                status: 'completed',
+                output: '{not valid json',
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const md = formatDetailMarkdown(detail);
+    // web_search search 精简，去除 ws_ id 与 {type:'url'}
+    expect(md).not.toContain('ws_0123456789abcdef');
+    expect(md).not.toContain('"type": "url"');
+    expect(md).toContain('"query": "bun test runner"');
+    expect(md).toContain('"https://bun.sh/docs/cli/test"');
+    expect(md).toContain('"https://github.com/oven-sh/bun"');
+
+    // web_search open_page 精简
+    expect(md).toContain('open_page: https://bun.sh/docs [completed]');
+    expect(md).not.toContain('ws_open_999');
+
+    // x_keyword_search: 仅含 variant/backend 时省略冗余 Input 块，并解包嵌套转义 input
+    expect(md).not.toContain('"backend": "x-search"');
+    expect(md).not.toContain('extraDebugFlag');
+    expect(md).toContain('"query": "ai coding"');
+    expect(md).toContain('"limit": 10');
+    expect(md).toContain('"mode": "Top"');
+
+    // x_keyword_search: 含除 variant/backend 外有意义字段时保留 Input 块
+    expect(md).toContain('"query": "explicit query"');
+    expect(md).toContain('"mode": "Latest"');
+
+    // 其它工具单行 JSON 字符串自动缩进格式化；无效 JSON 原样输出
+    expect(md).toContain('```json\n{\n  "ok": true,\n  "items": [\n    1,\n    2\n  ]\n}\n```');
+    expect(md).toContain('```\n{not valid json\n```');
+  });
+
+  test('formatStatsTable & formatStatsMarkdown 支持 sections 板块裁剪与向后兼容', () => {
+    const statsWithModelDay = mkStats({
+      by_model_day: [
+        {
+          day: '2026-05-10',
+          modelKey: 'anthropic/claude-sonnet-4',
+          tokens: 900_000,
+          input: 500_000,
+          output: 150_000,
+          cache_read: 250_000,
+          cache_write: 0,
+          sessions: 6,
+          usd: 3.15,
+          cny: 22.68,
+        },
+      ],
+    });
+
+    // 空 Set 等同未传，全量渲染
+    const emptySetMd = formatStatsMarkdown(statsWithModelDay, { sections: new Set<StatsSection>() });
+    const defaultMd = formatStatsMarkdown(statsWithModelDay);
+    expect(emptySetMd).toBe(defaultMd);
+    expect(emptySetMd).toContain('## By Source');
+    expect(emptySetMd).toContain('## By Model');
+    expect(emptySetMd).toContain('## Model x Day');
+    expect(emptySetMd).toContain('## Top Tool Fails');
+
+    // 只选 source
+    const onlySource = formatStatsTable(statsWithModelDay, { sections: new Set<StatsSection>(['source']) });
+    expect(onlySource).toContain('Window:');
+    expect(onlySource).toContain('[By Source]');
+    expect(onlySource).not.toContain('[By Model]');
+    expect(onlySource).not.toContain('[Model x Day]');
+    expect(onlySource).not.toContain('[Daily Trend]');
+    expect(onlySource).not.toContain('[Top Tool Fails]');
+
+    // 只选 model (不选 day 时不输出 Model x Day 与 Daily Trend)
+    const onlyModel = formatStatsMarkdown(statsWithModelDay, { sections: new Set<StatsSection>(['model']) });
+    expect(onlyModel).toContain('# AI Coding Stats');
+    expect(onlyModel).toContain('## By Model');
+    expect(onlyModel).not.toContain('## By Source');
+    expect(onlyModel).not.toContain('## Model x Day');
+    expect(onlyModel).not.toContain('## Daily Trend');
+    expect(onlyModel).not.toContain('## Top Tool Fails');
+
+    // 只选 day (即便存在 by_model_day，未选 model 时渲染 Daily Trend)
+    const onlyDay = formatStatsMarkdown(statsWithModelDay, { sections: new Set<StatsSection>(['day']) });
+    expect(onlyDay).toContain('## Daily Trend');
+    expect(onlyDay).not.toContain('## Model x Day');
+    expect(onlyDay).not.toContain('## By Model');
+    expect(onlyDay).not.toContain('## By Source');
+
+    // 同时选 model + day：有 by_model_day 时渲染 Model x Day
+    const modelAndDay = formatStatsMarkdown(statsWithModelDay, { sections: new Set<StatsSection>(['model', 'day']) });
+    expect(modelAndDay).toContain('## By Model');
+    expect(modelAndDay).toContain('## Model x Day');
+    expect(modelAndDay).not.toContain('## Daily Trend');
+    expect(modelAndDay).not.toContain('## By Source');
+
+    // 同时选 model + day 但无 by_model_day 时回退 Daily Trend
+    const statsNoModelDay = mkStats({ by_model_day: [] });
+    const modelAndDayFallback = formatStatsMarkdown(statsNoModelDay, { sections: new Set<StatsSection>(['model', 'day']) });
+    expect(modelAndDayFallback).toContain('## By Model');
+    expect(modelAndDayFallback).toContain('## Daily Trend');
+    expect(modelAndDayFallback).not.toContain('## Model x Day');
+
+    // 只选 fails
+    const onlyFails = formatStatsTable(statsWithModelDay, { sections: new Set<StatsSection>(['fails']) });
+    expect(onlyFails).toContain('[Top Tool Fails]');
+    expect(onlyFails).not.toContain('[By Source]');
+    expect(onlyFails).not.toContain('[By Model]');
   });
 });

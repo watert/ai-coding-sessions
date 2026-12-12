@@ -6,6 +6,12 @@
 
 import type { UnifiedSessionInfo } from '../sources/types';
 import {
+  buildL1Rounds,
+  formatL1RoundsMarkdown,
+  type L1Round,
+  type L1ToolDisplay,
+} from './session-l1';
+import {
   buildTraceSteps,
   collectToolErrors,
   summarizeTraceTools,
@@ -22,6 +28,9 @@ export interface HandoffWarning {
 export const HANDOFF_DEFAULT_USER_PREVIEW = 500;
 /** last_assistant_action 默认 cap（收口结论常 1–2k） */
 export const HANDOFF_DEFAULT_ASSISTANT_PREVIEW = 3000;
+/** 默认内联最近 2 轮 L1 骨架（0 = 关闭） */
+export const HANDOFF_DEFAULT_RECENT_TURNS = 2;
+const HANDOFF_TURN_ASSISTANT_PREVIEW = 200;
 
 export interface BuildHandoffOptions {
   /**
@@ -40,6 +49,10 @@ export interface BuildHandoffOptions {
   maxWorkItems?: number;
   /** include last N user turns as goal context */
   maxUserTurns?: number;
+  /** 内联最近 N 轮 L1 骨架（默认 2；0 = 不内联） */
+  recentTurns?: number;
+  /** recent_rounds 工具展示模式（默认 condensed） */
+  toolDisplay?: L1ToolDisplay;
 }
 
 export interface SessionHandoff {
@@ -81,12 +94,14 @@ export interface SessionHandoff {
     files?: string[];
   } | null;
 
-  /** compact turns for agent navigation */
+  /** compact turns for agent navigation (L0 index) */
   turns: Array<{
     turn: number;
     user_preview: string | null;
+    assistant_preview: string | null;
     tool_count: number;
     soft_tool_count: number;
+    hard_error_count: number;
     /** user 消息的 msg id / index，供 detail --msg= 单条展开 */
     user_i: number | null;
     user_id: string | null;
@@ -94,6 +109,9 @@ export interface SessionHandoff {
     i_start: number | null;
     i_end: number | null;
   }>;
+
+  /** 最近 N 轮 L1 确定性骨架（默认 2 轮 condensed） */
+  recent_rounds: L1Round[];
 }
 
 /** 后续操作命令指引（可直接复制执行） */
@@ -393,6 +411,27 @@ export function buildHandoff(
       }
     : null;
 
+  // 为 L0 turns 补充每轮末段 assistant 简览与 hard error 计数
+  const assistantByTurn = new Map<number, string>();
+  for (const s of steps) {
+    if (s.role === 'assistant' && s.text_preview) {
+      const prev = oneLine(s.text_preview, HANDOFF_TURN_ASSISTANT_PREVIEW);
+      if (prev) assistantByTurn.set(s.turn, prev);
+    }
+  }
+  const hardErrByTurn = new Map<number, number>();
+  for (const e of toolErrors) {
+    if (!e.soft) {
+      hardErrByTurn.set(e.turn, (hardErrByTurn.get(e.turn) ?? 0) + 1);
+    }
+  }
+
+  const recentTurns = opts.recentTurns ?? HANDOFF_DEFAULT_RECENT_TURNS;
+  const toolDisplay: L1ToolDisplay = opts.toolDisplay ?? 'condensed';
+  const recent_rounds = recentTurns > 0
+    ? buildL1Rounds(messages, { recentTurns, toolDisplay })
+    : [];
+
   return {
     inert: true,
     mode: 'handoff',
@@ -424,18 +463,21 @@ export function buildHandoff(
     turns: turns.map((t) => ({
       turn: t.turn,
       user_preview: t.text_preview,
+      assistant_preview: assistantByTurn.get(t.turn) ?? null,
       tool_count: t.tool_count,
       soft_tool_count: t.soft_tool_count,
+      hard_error_count: hardErrByTurn.get(t.turn) ?? 0,
       user_i: t.user_i,
       user_id: t.user_id,
       i_start: t.i_start,
       i_end: t.i_end,
     })),
+    recent_rounds,
   };
 }
 
 /**
- * 生成后续操作命令指引：按 handoff 内容状态（截断 / hard 失败 / 进行中）挑可执行命令。
+ * 生成后续操作命令指引：按 L0 → L1 → L2 三层漏斗给出可执行命令。
  * cliPrefix 由 CLI 侧按 argv[1] 相对 cwd 组装（如 `bun src/store/cli.ts`）。
  */
 export function buildHandoffNextCommands(
@@ -444,6 +486,19 @@ export function buildHandoffNextCommands(
 ): HandoffNextCommand[] {
   const sel = `--source=${h.source} --id=${h.id}`;
   const cmds: HandoffNextCommand[] = [];
+
+  // L1 展开：若有未内联的更早轮次，优先给出局部区间 L1 命令
+  const earliestShown = h.recent_rounds[0]?.turn;
+  if (h.turns.length > h.recent_rounds.length && earliestShown != null && earliestShown > 0) {
+    cmds.push({
+      cmd: `${opts.cliPrefix} detail ${sel} --view=l1 --turns=0..${earliestShown - 1} --format=md`,
+      note: `L1 展开更早轮次骨架 (turns 0..${earliestShown - 1}; 加 --tool-display=verbose 看工具参数)`,
+    });
+  }
+  cmds.push({
+    cmd: `${opts.cliPrefix} detail ${sel} --view=l1 --format=md`,
+    note: 'L1 全会话骨架 (默认 condensed; 加 --tool-display=verbose 看工具参数)',
+  });
 
   const truncated = [h.goal, h.last_user_request, h.last_assistant_action].some(
     (s) => typeof s === 'string' && s.endsWith('…'),
@@ -459,14 +514,14 @@ export function buildHandoffNextCommands(
   if (lastUserTurn?.user_id) {
     cmds.push({
       cmd: `${opts.cliPrefix} detail ${sel} --msg=${lastUserTurn.user_id}`,
-      note: `单条展开最后 user 请求 (turn ${lastUserTurn.turn})`,
+      note: `L2 单条展开最后 user 请求 (turn ${lastUserTurn.turn})`,
     });
   }
   const lastTurn = h.turns[h.turns.length - 1];
   if (lastTurn && lastTurn.i_start != null && lastTurn.i_end != null) {
     cmds.push({
       cmd: `${opts.cliPrefix} detail ${sel} --from=${lastTurn.i_start} --to=${lastTurn.i_end} --no-reasoning`,
-      note: `整轮展开最近 turn ${lastTurn.turn}（msg ${lastTurn.i_start}..${lastTurn.i_end - 1}）`,
+      note: `L2 整轮展开最近 turn ${lastTurn.turn}（msg ${lastTurn.i_start}..${lastTurn.i_end - 1} 含原始 tool I/O）`,
     });
   }
 
@@ -477,10 +532,16 @@ export function buildHandoffNextCommands(
   if (h.tool_error_hard > 0) {
     cmds.push({
       cmd: `${opts.cliPrefix} tool-errors ${sel} --status=hard --io`,
-      note: `排查 ${h.tool_error_hard} 个 hard tool 失败`,
+      note: `L2 排查 ${h.tool_error_hard} 个 hard tool 失败`,
     });
   }
   return cmds;
+}
+
+function escapeMdCell(s: string | null | undefined, max = 60): string {
+  if (!s) return '—';
+  const clean = s.replace(/\s+/g, ' ').replace(/\|/g, '\\|').trim();
+  return clean.length <= max ? clean : `${clean.slice(0, max)}…`;
 }
 
 export function formatHandoffMarkdown(h: SessionHandoff, nextCommands?: HandoffNextCommand[]): string {
@@ -520,6 +581,36 @@ export function formatHandoffMarkdown(h: SessionHandoff, nextCommands?: HandoffN
   lines.push('', '## Open hints');
   for (const o of h.open_hints) lines.push(`- ${o}`);
   lines.push('', '## Stop point', h.stop_point || '—', '', '## Next action', h.next_action || '—', '');
+
+  if (h.turns.length) {
+    lines.push(
+      '## Turns (L0 index)',
+      '',
+      '| turn | msgs | tools | hard-err | user -> assistant |',
+      '| ---: | --- | ---: | ---: | --- |',
+    );
+    for (const t of h.turns) {
+      const span = t.i_start != null && t.i_end != null ? `${t.i_start}..${t.i_end - 1}` : '—';
+      const u = escapeMdCell(t.user_preview, 50);
+      const a = escapeMdCell(t.assistant_preview, 50);
+      lines.push(`| ${t.turn} | ${span} | ${t.tool_count} | ${t.hard_error_count} | ${u} → ${a} |`);
+    }
+    lines.push('');
+  }
+
+  if (h.recent_rounds.length) {
+    lines.push('## Recent rounds (L1 skeleton)', '');
+    lines.push(
+      formatL1RoundsMarkdown(h.recent_rounds, {
+        includeHeader: false,
+        headingLevel: 3,
+        source: h.source,
+        id: h.id,
+      }).trimEnd(),
+      '',
+    );
+  }
+
   if (h.warnings.length) {
     lines.push('## Warnings');
     for (const w of h.warnings) lines.push(`- \`[${w.code}]\` ${w.message}`);

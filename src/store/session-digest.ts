@@ -106,6 +106,7 @@ export async function buildDigest(
       continue;
     }
     const h = buildHandoff(detail, {
+      recentTurns: 0,
       ...(opts.textPreview != null
         ? { textPreview: opts.textPreview }
         : { userPreview: opts.userPreview ?? 300, assistantPreview: opts.assistantPreview ?? 1200 }),

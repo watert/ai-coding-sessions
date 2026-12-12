@@ -294,10 +294,13 @@ export function formatListMarkdown(sessions: ListFormatSession[], meta: ListForm
 
 // ==================== 3. Stats 格式化 ====================
 
+export type StatsSection = 'source' | 'model' | 'day' | 'fails';
+
 export interface StatsFormatOptions {
   source?: string;
   model?: string;
   cwd?: string;
+  sections?: Set<StatsSection>;
 }
 
 const MAX_STATS_MODELS = 20;
@@ -392,7 +395,7 @@ function prepareStatsSections(stats: CliStatsResult, opts?: StatsFormatOptions):
 
   let dailyRows: string[][] = [];
   let dailyTotal = 0;
-  if (allModelDay.length === 0 && stats.tokensByDay) {
+  if (stats.tokensByDay) {
     const days = Object.keys(stats.tokensByDay).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
     dailyTotal = days.length;
     dailyRows = days.slice(0, MAX_STATS_DAILY).map((day) => {
@@ -441,6 +444,10 @@ function renderStatsOutput(stats: CliStatsResult, opts: StatsFormatOptions | und
   const heading = (title: string) => (md ? `## ${title}` : `[${title}]`);
   const out: string[] = [];
 
+  // 未传或空 Set 时保持全量渲染; 传入非空 sections 时按板块裁剪
+  const hasSections = Boolean(opts?.sections && opts.sections.size > 0);
+  const want = (s: StatsSection) => !hasSections || opts!.sections!.has(s);
+
   if (md) {
     out.push('# AI Coding Stats', '');
     for (const [k, v] of data.summaryPairs) out.push(`- **${k}**: ${v}`);
@@ -448,7 +455,7 @@ function renderStatsOutput(stats: CliStatsResult, opts: StatsFormatOptions | und
     for (const [k, v] of data.summaryPairs) out.push(`${padDisplay(`${k}:`, 10)} ${v}`);
   }
 
-  if (data.bySourceRows.length) {
+  if (want('source') && data.bySourceRows.length) {
     out.push('', heading('By Source'), '');
     out.push(
       renderTbl(
@@ -459,7 +466,7 @@ function renderStatsOutput(stats: CliStatsResult, opts: StatsFormatOptions | und
     );
   }
 
-  if (data.byModelRows.length) {
+  if (want('model') && data.byModelRows.length) {
     out.push('', heading('By Model'), '');
     out.push(
       renderTbl(
@@ -473,7 +480,8 @@ function renderStatsOutput(stats: CliStatsResult, opts: StatsFormatOptions | und
     }
   }
 
-  if (data.byModelDayRows.length) {
+  const showModelDay = want('model') && want('day') && data.byModelDayRows.length > 0;
+  if (showModelDay) {
     out.push('', heading('Model x Day'), '');
     out.push(
       renderTbl(
@@ -485,7 +493,7 @@ function renderStatsOutput(stats: CliStatsResult, opts: StatsFormatOptions | und
     if (data.byModelDayTotal > MAX_STATS_MODEL_DAY) {
       out.push(`... showing top ${MAX_STATS_MODEL_DAY} of ${data.byModelDayTotal} rows`);
     }
-  } else if (data.dailyRows.length) {
+  } else if (want('day') && (!want('model') || !data.byModelDayRows.length) && data.dailyRows.length) {
     out.push('', heading('Daily Trend'), '');
     out.push(
       renderTbl(
@@ -499,7 +507,7 @@ function renderStatsOutput(stats: CliStatsResult, opts: StatsFormatOptions | und
     }
   }
 
-  if (data.toolFailRows.length && data.toolFailHeader) {
+  if (want('fails') && data.toolFailRows.length && data.toolFailHeader) {
     out.push('', heading('Top Tool Fails'), '');
     out.push(md ? `- ${data.toolFailHeader}` : data.toolFailHeader);
     out.push('');
@@ -623,6 +631,7 @@ export interface DetailFormatInput {
 export interface DetailFormatOptions {
   noReasoning?: boolean;
   toolsOnly?: boolean;
+  maxOutputChars?: number;
 }
 
 /** 用不与正文冲突的反引号围栏包裹代码块 */
@@ -645,8 +654,117 @@ function serializeCompactBlock(val: unknown, maxChars = 1200): string {
     }
   }
   const trimmed = raw.trimEnd();
-  if (trimmed.length <= maxChars) return trimmed;
+  // maxChars === 0 时不截断
+  if (maxChars <= 0 || trimmed.length <= maxChars) return trimmed;
   return `${trimmed.slice(0, maxChars)}\n… (truncated)`;
+}
+
+function tryParseJsonString(val: unknown): { ok: true; value: unknown } | { ok: false } {
+  if (typeof val !== 'string') return { ok: false };
+  const trimmed = val.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return { ok: false };
+  try {
+    return { ok: true, value: JSON.parse(trimmed) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function asPlainObject(val: unknown): Record<string, any> | null {
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    return val as Record<string, any>;
+  }
+  const parsed = tryParseJsonString(val);
+  if (parsed.ok && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)) {
+    return parsed.value as Record<string, any>;
+  }
+  return null;
+}
+
+function isSingleLineJsonString(val: unknown): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) return false;
+  return trimmed.startsWith('{') || trimmed.startsWith('[');
+}
+
+/** 精简 web_search 输出，去掉 ws_ id 与 {type:'url'} 包装 */
+function formatWebSearchOutput(output: unknown, fallbackStatus: string): unknown {
+  const obj = asPlainObject(output);
+  if (!obj || !obj.action || typeof obj.action !== 'object') return undefined;
+  const action = obj.action as Record<string, any>;
+
+  if (action.type === 'search') {
+    const rawSources = Array.isArray(action.sources)
+      ? action.sources
+      : (Array.isArray(obj.sources) ? obj.sources : []);
+    const urls = rawSources
+      .map((s: any) => (typeof s === 'string' ? s : s?.url))
+      .filter((u: any): u is string => typeof u === 'string' && u.length > 0);
+    const query = action.query ?? action.queries ?? obj.query;
+    return query !== undefined ? { query, sources: urls } : { sources: urls };
+  }
+
+  if (action.type === 'open_page') {
+    const url = action.url ?? obj.url ?? '';
+    const st = obj.status ?? action.status ?? fallbackStatus ?? '?';
+    return `open_page: ${url} [${st}]`;
+  }
+
+  return undefined;
+}
+
+/** 判断 x_keyword_search 原始 input 是否仅含 variant/backend 元字段 */
+function isMetaOnlySearchInput(input: unknown): boolean {
+  const obj = asPlainObject(input);
+  if (!obj) return false;
+  const entries = Object.entries(obj);
+  if (entries.length === 0) return false;
+  const hasMeta = entries.some(([k]) => k === 'variant' || k === 'backend');
+  if (!hasMeta) return false;
+  return entries.every(
+    ([k, v]) => k === 'variant' || k === 'backend' || v === undefined || v === null || v === '',
+  );
+}
+
+/** 解包 x_keyword_search output 中嵌套转义的 input JSON 字符串 */
+function formatXKeywordSearchOutput(output: unknown): unknown {
+  const obj = asPlainObject(output);
+  if (!obj) return undefined;
+
+  let unwrapped: Record<string, any> | null = null;
+  if (typeof obj.input === 'string') {
+    unwrapped = asPlainObject(obj.input);
+  } else if (obj.input && typeof obj.input === 'object' && !Array.isArray(obj.input)) {
+    const inp = obj.input as Record<string, any>;
+    if ('query' in inp || 'limit' in inp || 'mode' in inp) {
+      unwrapped = inp;
+    }
+  }
+  if (!unwrapped) return undefined;
+
+  const extracted: Record<string, unknown> = {};
+  if (unwrapped.query !== undefined) extracted.query = unwrapped.query;
+  if (unwrapped.limit !== undefined) extracted.limit = unwrapped.limit;
+  if (unwrapped.mode !== undefined) extracted.mode = unwrapped.mode;
+  const cleanInput = Object.keys(extracted).length > 0 ? extracted : unwrapped;
+  return { ...obj, input: cleanInput };
+}
+
+function formatToolOutputForDisplay(name: string, output: unknown, status: string): unknown {
+  if (name === 'web_search') {
+    const formatted = formatWebSearchOutput(output, status);
+    if (formatted !== undefined) return formatted;
+  } else if (name === 'x_keyword_search') {
+    const formatted = formatXKeywordSearchOutput(output);
+    if (formatted !== undefined) return formatted;
+  }
+
+  if (isSingleLineJsonString(output)) {
+    const parsed = tryParseJsonString(output);
+    if (parsed.ok) return parsed.value;
+  }
+  return output;
 }
 
 function isToolPart(p: any): boolean {
@@ -678,7 +796,11 @@ function extractMsgHeaderSummary(info: any): string {
     const cacheRead = tok.cacheRead ?? tok.cache?.read ?? 0;
     const total = tok.total ?? (input + output + cacheRead);
     if (total > 0 || input > 0 || output > 0) {
-      bits.push(`tok=${formatCompactNumber(total)} (in:${formatCompactNumber(input)} out:${formatCompactNumber(output)})`);
+      if (tok.prorated === true) {
+        bits.push(`tok≈${formatCompactNumber(total)} (in:${formatCompactNumber(input)} out:${formatCompactNumber(output)}, turn avg)`);
+      } else {
+        bits.push(`tok=${formatCompactNumber(total)} (in:${formatCompactNumber(input)} out:${formatCompactNumber(output)})`);
+      }
     }
   }
 
@@ -692,7 +814,7 @@ function extractMsgHeaderSummary(info: any): string {
   return bits.length ? ` (${bits.join(' · ')})` : '';
 }
 
-function renderToolPartMarkdown(p: any): string[] {
+function renderToolPartMarkdown(p: any, maxChars?: number): string[] {
   const name = p.tool || p.name || p.toolName || p.call?.name || '?';
   const status = p.state?.status ?? p.status ?? (typeof p.state === 'string' ? p.state : '?');
   const durMs =
@@ -710,16 +832,18 @@ function renderToolPartMarkdown(p: any): string[] {
   const output = p.state?.output ?? p.output ?? p.result;
   const error = p.state?.error ?? p.error;
 
-  if (input != null && input !== '') {
+  const omitInput = name === 'x_keyword_search' && isMetaOnlySearchInput(input);
+  if (input != null && input !== '' && !omitInput) {
     const lang = typeof input === 'string' ? '' : 'json';
-    lines.push('  Input:', fencedCodeBlock(serializeCompactBlock(input), lang));
+    lines.push('  Input:', fencedCodeBlock(serializeCompactBlock(input, maxChars), lang));
   }
   if (error != null && error !== '') {
-    lines.push('  Error:', fencedCodeBlock(serializeCompactBlock(error)));
+    lines.push('  Error:', fencedCodeBlock(serializeCompactBlock(error, maxChars)));
   }
   if (output != null && output !== '') {
-    const lang = typeof output === 'string' ? '' : 'json';
-    lines.push('  Output:', fencedCodeBlock(serializeCompactBlock(output), lang));
+    const displayOutput = formatToolOutputForDisplay(name, output, status);
+    const lang = typeof displayOutput === 'string' ? '' : 'json';
+    lines.push('  Output:', fencedCodeBlock(serializeCompactBlock(displayOutput, maxChars), lang));
   }
   return lines;
 }
@@ -798,7 +922,7 @@ export function formatDetailMarkdown(
       if (!p || typeof p !== 'object') continue;
       const pType = p.type || '';
       if (isToolPart(p)) {
-        bodyLines.push(...renderToolPartMarkdown(p));
+        bodyLines.push(...renderToolPartMarkdown(p, opts.maxOutputChars));
         continue;
       }
       if (pType === 'reasoning' || pType === 'thinking') {

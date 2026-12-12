@@ -355,6 +355,8 @@ describe('buildHandoff', () => {
     });
     const cmds = buildHandoffNextCommands(h!, { cliPrefix: 'bun src/store/cli.ts' });
     const all = cmds.map((c) => c.cmd).join('\n');
+    // L1 全会话骨架入口
+    expect(all).toContain('detail --source=kimi --id=s-next --view=l1 --format=md');
     // goal 被 500 截断 → 提示不截断重跑
     expect(all).toContain('handoff --source=kimi --id=s-next --text-preview=0');
     // 单条展开最后 user 请求
@@ -363,9 +365,47 @@ describe('buildHandoff', () => {
     expect(all).toContain('detail --source=kimi --id=s-next --from=0 --to=2');
     // hard 失败 → tool-errors
     expect(all).toContain('tool-errors --source=kimi --id=s-next --status=hard');
-    // md 带 Next commands 节
+    // md 带 L0 索引表、L1 最近轮次骨架与 Next commands 节
     const md = formatHandoffMarkdown(h!, cmds);
+    expect(md).toContain('## Turns (L0 index)');
+    expect(md).toContain('## Recent rounds (L1 skeleton)');
     expect(md).toContain('## Next commands');
     expect(md).toContain('--text-preview=0');
+  });
+
+  test('recent_rounds 默认内联最近 2 轮 condensed L1；recentTurns=0 关闭；多轮时给出更早轮次 L1 展开命令', () => {
+    const info = sess({ id: 's-l1', source: 'pi' as any, title: 'multi-turn', session_status: 'done' });
+    const messages = [
+      { info: { id: 'u0', role: 'user', time: { created: 1 } }, parts: [{ type: 'text', text: '第0轮需求' }] },
+      { info: { id: 'a0', role: 'assistant', parentID: 'u0', time: { created: 2 } }, parts: [{ type: 'text', text: '第0轮完成' }] },
+      { info: { id: 'u1', role: 'user', time: { created: 3 } }, parts: [{ type: 'text', text: '第1轮需求' }] },
+      {
+        info: { id: 'a1', role: 'assistant', parentID: 'u1', time: { created: 4 } },
+        parts: [
+          { type: 'tool', tool: 'read_file', callID: 'c1', state: { status: 'completed', input: { path: 'a.ts' }, output: 'big' } },
+          { type: 'text', text: '第1轮结论' },
+        ],
+      },
+      { info: { id: 'u2', role: 'user', time: { created: 5 } }, parts: [{ type: 'text', text: '第2轮需求' }] },
+      { info: { id: 'a2', role: 'assistant', parentID: 'u2', time: { created: 6 } }, parts: [{ type: 'text', text: '第2轮结论' }] },
+    ];
+
+    const h = buildHandoff({ info, messages });
+    expect(h!.turns).toHaveLength(3);
+    expect(h!.turns[1].assistant_preview).toBe('第1轮结论');
+    expect(h!.turns[1].hard_error_count).toBe(0);
+    expect(h!.recent_rounds.map((r) => r.turn)).toEqual([1, 2]);
+    expect(h!.recent_rounds[0].tool_display).toBe('condensed');
+
+    const cmds = buildHandoffNextCommands(h!, { cliPrefix: 'ai-coding-sessions' });
+    expect(cmds.map((c) => c.cmd).join('\n')).toContain('detail --source=pi --id=s-l1 --view=l1 --turns=0..0 --format=md');
+
+    const hOff = buildHandoff({ info, messages }, { recentTurns: 0 });
+    expect(hOff!.recent_rounds).toEqual([]);
+
+    const hVerbose = buildHandoff({ info, messages }, { recentTurns: 1, toolDisplay: 'verbose' });
+    expect(hVerbose!.recent_rounds).toHaveLength(1);
+    expect(hVerbose!.recent_rounds[0].turn).toBe(2);
+    expect(hVerbose!.recent_rounds[0].tool_display).toBe('verbose');
   });
 });

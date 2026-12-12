@@ -216,4 +216,49 @@ describe('cli-args', () => {
     expect(formatSubcommandHelp('timeline')).toContain('trace');
     expect(formatSubcommandHelp('resume-summary')).toContain('handoff');
   });
+
+  test('L1 detail / handoff 新参数解析与校验', () => {
+    expect(parseArgs(['detail', '--view=l1', '--turns=-2', '--tool-display=verbose'])).toMatchObject({
+      cmd: 'detail',
+      view: 'l1',
+      turns: '-2',
+      toolDisplay: 'verbose',
+    });
+    expect(parseArgs(['detail', '--l1', '--turns', '-2'])).toMatchObject({
+      cmd: 'detail',
+      view: 'l1',
+      turns: '-2',
+    });
+    expect(parseArgs(['detail', '--skeleton', '--turns', '2..5'])).toMatchObject({
+      cmd: 'detail',
+      view: 'l1',
+      turns: '2..5',
+    });
+    expect(parseArgs(['handoff', '--recent-turns=0', '--tool-display=condensed'])).toMatchObject({
+      cmd: 'handoff',
+      recentTurns: 0,
+      toolDisplay: 'condensed',
+    });
+    expect(parseArgs(['detail', '--after-msg=0'])).toMatchObject({
+      cmd: 'detail',
+      afterMsg: 0,
+    });
+    expect(parseArgs(['trace', '--after-msg', '14', '--turns=-1'])).toMatchObject({
+      cmd: 'trace',
+      afterMsg: 14,
+      turns: '-1',
+    });
+    expect(() => parseArgs(['detail', '--view=bad'])).toThrow('--view expects full|l1');
+    expect(() => parseArgs(['detail', '--tool-display=bad'])).toThrow('--tool-display expects condensed|verbose');
+    expect(() => parseArgs(['handoff', '--recent-turns=-1'])).toThrow('--recent-turns expects integer >= 0');
+    expect(() => parseArgs(['detail', '--after-msg=-1'])).toThrow('--after-msg expects integer >= 0');
+    expect(() => parseArgs(['detail', '--after-msg=1.5'])).toThrow('--after-msg expects integer >= 0');
+    expect(() => parseArgs(['trace', '--after-msg=abc'])).toThrow('--after-msg expects a number');
+
+    expect(formatSubcommandHelp('detail')).toContain('--after-msg=N');
+    expect(formatSubcommandHelp('detail')).toContain('detail ses_xxx --turns=-1 --format=md');
+    expect(formatSubcommandHelp('trace')).toContain('--turns=SPEC');
+    expect(formatSubcommandHelp('trace')).toContain('trace ses_xxx --turns=-1 --io --format=md');
+    expect(formatSubcommandHelp('stats')).toContain('source,model,day,fails');
+  });
 });

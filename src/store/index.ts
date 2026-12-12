@@ -11,6 +11,7 @@ export * from './upsert';
 export * from './list-refs';
 export * from './query';
 export * from './session-trace';
+export * from './session-l1';
 export * from './session-stats';
 export * from './session-resolve';
 export * from './session-handoff';

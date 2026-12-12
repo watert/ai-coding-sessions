@@ -8,6 +8,7 @@
 import dayjs from 'dayjs';
 import { ALL_SOURCES, isSourceId, type SourceId } from './schema';
 import { PROMPTS_TRUNCATE_DEFAULT } from './query';
+import type { L1ToolDisplay } from './session-l1';
 
 export const COMMANDS = [
   'list',
@@ -72,6 +73,16 @@ export interface CliArgs {
   maxOutputChars?: number;
   from?: number;
   to?: number;
+  /** detail/trace: 仅保留 msg index > N（续读增量，若未传 --from 则等效 from=N+1） */
+  afterMsg?: number;
+  /** detail: 视图档位 full | l1 */
+  view?: 'full' | 'l1';
+  /** detail: turn 选择器（-2 / 3 / 2..5 / 1,3,5） */
+  turns?: string;
+  /** detail/handoff L1 工具展示模式：condensed | verbose */
+  toolDisplay?: L1ToolDisplay;
+  /** handoff: 内联最近 N 轮 L1 骨架（默认 2，0 关闭） */
+  recentTurns?: number;
   /** handoff 截断覆盖 */
   textPreview?: number;
   /** handoff: files_touched 上限 (默认 30) */
@@ -178,6 +189,11 @@ export const VALUE_FLAGS = new Set([
   'max-output-chars',
   'from',
   'to',
+  'after-msg',
+  'view',
+  'turns',
+  'tool-display',
+  'recent-turns',
   'text-preview',
   'max-files',
   'max-work-items',
@@ -217,6 +233,8 @@ export const BOOL_FLAGS = new Set([
   'pretty',
   'tools-only',
   'no-reasoning',
+  'l1',
+  'skeleton',
   'io',
   'include-io',
   'reasoning',
@@ -347,6 +365,41 @@ function applyValueFlag(out: CliArgs, name: string, val: string): void {
     case 'to':
       out.to = parseNumberValue(val, flag);
       break;
+    case 'after-msg': {
+      const n = parseNumberValue(val, flag);
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error(`--after-msg expects integer >= 0, got ${val}`);
+      }
+      out.afterMsg = n;
+      break;
+    }
+    case 'view': {
+      const v = val.trim().toLowerCase();
+      if (v !== 'full' && v !== 'l1') {
+        throw new Error(`--view expects full|l1, got ${val}`);
+      }
+      out.view = v;
+      break;
+    }
+    case 'turns':
+      out.turns = val;
+      break;
+    case 'tool-display': {
+      const td = val.trim().toLowerCase();
+      if (td !== 'condensed' && td !== 'verbose') {
+        throw new Error(`--tool-display expects condensed|verbose, got ${val}`);
+      }
+      out.toolDisplay = td;
+      break;
+    }
+    case 'recent-turns': {
+      const n = parseNumberValue(val, flag);
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error(`--recent-turns expects integer >= 0, got ${val}`);
+      }
+      out.recentTurns = n;
+      break;
+    }
     case 'text-preview':
       out.textPreview = parseNumberValue(val, flag);
       break;
@@ -464,6 +517,10 @@ function applyBoolFlag(out: CliArgs, name: string, boolVal: boolean): void {
       break;
     case 'no-reasoning':
       out.noReasoning = boolVal;
+      break;
+    case 'l1':
+    case 'skeleton':
+      out.view = boolVal ? 'l1' : undefined;
       break;
     case 'io':
     case 'include-io':
@@ -734,22 +791,30 @@ Options:
 
   detail: `Usage: ai-coding-sessions detail [<ref>] [options]
 
-Inspect full live messages/parts of a session (supports URL, id, prefix, or --id/--ref).
+Inspect full live messages/parts or L1 round skeleton of a session (supports URL, id, prefix, or --id/--ref).
 
 Options:
   --id=SESSION        Session id
   --ref=REF           latest | id | path | URL | title substring
   --source=NAME       all|${ALL_SOURCES.join('|')}
   --cwd=PATH          Narrow ref lookup by cwd
+  --view=full|l1      l1 = full user/assistant text + condensed tools (alias: --l1 / --skeleton)
+  --turns=SPEC        Select turns (-2, 3, 2..5, 1,3,5)
+  --tool-display=MODE condensed (default verb-count) | verbose (tool inputs + error previews)
   --tools-only        Include tool(+step) parts only
   --no-reasoning      Drop reasoning/thinking parts
   --no-messages       Skip messages array (metadata only)
   --with-children     Attach child sessions from cache
   --msg=ID[,ID...]    Expand specific message id(s) (exact or prefix)
   --from=N --to=N     Message index range
-  --max-output-chars=N  Truncate tool I/O & long text
+  --after-msg=N       Only messages with index > N (incremental resume; ignored if --from set)
+  --max-output-chars=N  Truncate tool I/O & long text (0 = unlimited in md)
 
 Examples:
+  detail ses_xxx --turns=-1 --format=md
+  detail ses_xxx --after-msg=14 --format=md
+  detail ses_xxx --view=l1 --turns=-2 --format=md
+  detail ses_xxx --view=l1 --tool-display=verbose --turns=0..3
   detail ses_xxx --tools-only --max-output-chars=500
   detail --source=kimi --id=<id> --from=0 --to=5 --no-reasoning`,
 
@@ -760,6 +825,8 @@ Export compact execution trajectory skeleton for a session.
 Options:
   --id=SESSION | --ref=REF
   --source=NAME
+  --turns=SPEC        Select turns (-1, 3, 2..5, 1,3,5)
+  --after-msg=N       Only steps with message index > N
   --io                Include tool input/output previews
   --reasoning         Include reasoning_preview
   --tool=NAME         Filter steps by tool name
@@ -769,7 +836,10 @@ Options:
   --text-preview=N
   --with-children     Attach children from cache
   --format=json|jsonl|md|table  (or --jsonl / --md / --table)
-  --out=PATH          Write export to file`,
+  --out=PATH          Write export to file
+
+Examples:
+  trace ses_xxx --turns=-1 --io --format=md`,
 
   'tool-errors': `Usage: ai-coding-sessions tool-errors [<ref>] [options]
 
@@ -798,13 +868,15 @@ Options:
 
   handoff: `Usage: ai-coding-sessions handoff [<ref>] [options]   [alias: resume-summary]
 
-Generate inert cross-agent resume summary for a session.
+Generate inert cross-agent resume summary with L0 turns index + recent L1 skeleton.
 
 Options:
   --id=SESSION | --ref=REF  (default: latest under filters)
   --source=NAME
   --cwd=PATH
   --with-children
+  --recent-turns=N    Inline recent N turns as L1 skeleton (default 2; 0 = L0 only)
+  --tool-display=MODE condensed (default) | verbose for recent L1 rounds
   --text-preview=N    Override user/assistant caps (0 = untruncated)
   --max-files=N       Max files_touched (default 30)
   --max-work-items=N  Max work_done items (default 12)
@@ -884,7 +956,7 @@ Options:
   --days=N --start= --end=
   --cwd=PATH
   --model=PATTERN     Filter sessions/tokens by modelKey substring
-  --by=model,day      Include model x day breakdown
+  --by=SPEC           Comma-separated sections: source,model,day,fails (model,day adds Model x Day)
   --table | --json`,
 
   scan: `Usage: ai-coding-sessions scan [options]
@@ -988,7 +1060,7 @@ Usage:
 
 Commands:
   list          List sessions (cache default; --live; --grep=; --id=; --status=; --table)
-  detail        Session detail live (--msg=; --tools-only; --no-reasoning; --from/--to)
+  detail        Session detail live (--view=l1; --turns=; --msg=; --tools-only; --from/--to)
   trace         Trajectory skeleton (default no tool I/O)  [alias: timeline]
   tool-errors   Tool error/soft rows for one session
   failures      Cross-source API + tool failure summary

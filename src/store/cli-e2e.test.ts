@@ -34,7 +34,15 @@ function runCli(
 
 function makePiSessionFile(
   sessionsRoot: string,
-  opts: { id: string; cwd: string; promptText: string; assistantText: string; toolError?: boolean; tsMs: number },
+  opts: {
+    id: string;
+    cwd: string;
+    promptText: string;
+    assistantText: string;
+    toolError?: boolean;
+    tsMs: number;
+    secondTurn?: { promptText: string; assistantText: string; toolOutput: string };
+  },
 ) {
   const dir = path.join(sessionsRoot, '--tmp-e2e--');
   fs.mkdirSync(dir, { recursive: true });
@@ -101,6 +109,58 @@ function makePiSessionFile(
       },
     },
   ];
+  if (opts.secondTurn) {
+    rows.push(
+      {
+        type: 'message',
+        id: 'u2',
+        parentId: 'a2',
+        timestamp: new Date(t + 2100).toISOString(),
+        message: { role: 'user', content: [{ type: 'text', text: opts.secondTurn.promptText }] },
+      },
+      {
+        type: 'message',
+        id: 'a3',
+        parentId: 'u2',
+        timestamp: new Date(t + 2500).toISOString(),
+        message: {
+          role: 'assistant',
+          content: [{ type: 'toolCall', id: 'call_2', name: 'bash', arguments: { command: 'echo turn2' } }],
+          provider: 'opencode-go',
+          model: 'kimi-k2.6',
+          usage: { input: 80, output: 15, cacheRead: 0, cacheWrite: 0, totalTokens: 95 },
+          stopReason: 'toolUse',
+        },
+      },
+      {
+        type: 'message',
+        id: 'tr_2',
+        parentId: 'a3',
+        timestamp: new Date(t + 2700).toISOString(),
+        message: {
+          role: 'toolResult',
+          toolCallId: 'call_2',
+          toolName: 'bash',
+          content: [{ type: 'text', text: opts.secondTurn.toolOutput }],
+          isError: false,
+        },
+      },
+      {
+        type: 'message',
+        id: 'a4',
+        parentId: 'tr_2',
+        timestamp: new Date(t + 3200).toISOString(),
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: opts.secondTurn.assistantText }],
+          provider: 'opencode-go',
+          model: 'kimi-k2.6',
+          usage: { input: 90, output: 25, cacheRead: 0, cacheWrite: 0, totalTokens: 115 },
+          stopReason: 'stop',
+        },
+      },
+    );
+  }
   const filePath = path.join(dir, `2026-12-06T10-00-00-000Z_${opts.id}.jsonl`);
   fs.writeFileSync(filePath, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf8');
   return filePath;
@@ -122,8 +182,11 @@ describe('cli end-to-end', () => {
   };
 
   const PI_ID = 'e2e11111-2222-3333-4444-555566667777';
+  const MULTI_ID = 'mult4444-2222-3333-4444-555566667777';
   const OLD_ID = 'old99999-2222-3333-4444-555566667777';
   const WEAK_ID = 'weak8888-2222-3333-4444-555566667777';
+  const LONG_TAIL_MARKER = 'END_OF_LONG_TOOL_OUTPUT_MARKER';
+  const LONG_TOOL_OUTPUT = `${'x'.repeat(1500)}_${LONG_TAIL_MARKER}`;
   const now = Date.now();
 
   beforeAll(async () => {
@@ -137,6 +200,18 @@ describe('cli end-to-end', () => {
       assistantText: '已完成 CLI 超时排查与修复。',
       toolError: true,
       tsMs: now - 30_000,
+    });
+    makePiSessionFile(piRoot, {
+      id: MULTI_ID,
+      cwd: workDirB,
+      promptText: '第一轮初始化',
+      assistantText: '第一轮已完成。',
+      tsMs: now - 200_000,
+      secondTurn: {
+        promptText: '第二轮续读验证',
+        assistantText: '第二轮长输出验证完成。',
+        toolOutput: LONG_TOOL_OUTPUT,
+      },
     });
 
     await initStoreDb({ dbPath, metaPath });
@@ -345,5 +420,102 @@ describe('cli end-to-end', () => {
     const fj = JSON.parse(failRes.stdout);
     expect(fj.toolCount).toBeGreaterThanOrEqual(1);
     expect(fj.bySource[0].key).toBe('pi');
+  });
+
+  test('detail --view=l1 (condensed/verbose) 与 handoff 内联 L1 骨架', () => {
+    const l1JsonRes = runCli(
+      ['detail', PI_ID.slice(0, 8), '--view=l1', '--turns=-1', '--raw'],
+      env,
+    );
+    expect(l1JsonRes.code).toBe(0);
+    const l1Json = JSON.parse(l1JsonRes.stdout);
+    expect(l1Json.ok).toBe(true);
+    expect(l1Json.view).toBe('l1');
+    expect(l1Json.tool_display).toBe('condensed');
+    expect(l1Json.rounds).toHaveLength(1);
+    expect(l1Json.rounds[0].items.some((it: any) => it.kind === 'tool_burst' && it.label.includes('Ran 1 command'))).toBe(true);
+
+    const l1MdRes = runCli(
+      ['detail', PI_ID.slice(0, 8), '--l1', '--tool-display=verbose', '--format=md'],
+      env,
+    );
+    expect(l1MdRes.code).toBe(0);
+    expect(l1MdRes.stdout).toContain('# L1 Skeleton:');
+    expect(l1MdRes.stdout).toContain('`!bash`');
+    expect(l1MdRes.stdout).toContain('error: command exited with code 2');
+
+    const handoffRes = runCli(['handoff', '--cwd', workDirA, '--ref=latest', '--format=md'], env);
+    expect(handoffRes.code).toBe(0);
+    expect(handoffRes.stdout).toContain('## Turns (L0 index)');
+    expect(handoffRes.stdout).toContain('## Recent rounds (L1 skeleton)');
+    expect(handoffRes.stdout).toContain('Ran 1 command · 1 failed');
+  });
+
+  test('trace --turns=-1、detail --after-msg / --max-output-chars、stats --by=source', () => {
+    // 1. trace --turns=-1（只保留最后一轮但保持原始 i/turn；--max-steps 在 turns 过滤后截断）
+    const traceRes = runCli(
+      ['trace', `${MULTI_ID}?source=pi`, '--turns=-1', '--max-steps=2', '--raw'],
+      env,
+    );
+    expect(traceRes.code).toBe(0);
+    const traceJson = JSON.parse(traceRes.stdout);
+    expect(traceJson.options.turns).toBe('-1');
+    expect(traceJson.step_count).toBe(2);
+    expect(traceJson.steps[0].turn).toBe(1);
+    expect(traceJson.steps[0].i).toBeGreaterThanOrEqual(2);
+    expect(traceJson.turns).toHaveLength(1);
+    expect(traceJson.turns[0].turn).toBe(1);
+
+    // 2. detail --after-msg（先取全量消息数确认第二轮起点，再按 --after-msg 增量续读 full 与 l1）
+    const fullDetail = JSON.parse(runCli(['detail', `${MULTI_ID}?source=pi`, '--raw'], env).stdout);
+    const turn1StartIdx = fullDetail.messages.findIndex((m: any) =>
+      (m.parts || []).some((p: any) => p.type === 'text' && String(p.text).includes('第二轮续读验证')),
+    );
+    expect(turn1StartIdx).toBeGreaterThan(0);
+
+    const afterFullRes = runCli(
+      ['detail', `${MULTI_ID}?source=pi`, `--after-msg=${turn1StartIdx - 1}`, '--raw'],
+      env,
+    );
+    expect(afterFullRes.code).toBe(0);
+    const afterFull = JSON.parse(afterFullRes.stdout);
+    expect(afterFull.shape.after_msg).toBe(turn1StartIdx - 1);
+    expect(afterFull.messages_returned).toBe(fullDetail.message_count - turn1StartIdx);
+
+    const afterL1Res = runCli(
+      ['detail', `${MULTI_ID}?source=pi`, '--view=l1', `--after-msg=${turn1StartIdx - 1}`, '--raw'],
+      env,
+    );
+    expect(afterL1Res.code).toBe(0);
+    const afterL1 = JSON.parse(afterL1Res.stdout);
+    expect(afterL1.shape.after_msg).toBe(turn1StartIdx - 1);
+    expect(afterL1.rounds).toHaveLength(1);
+    expect(afterL1.rounds[0].turn).toBe(1);
+
+    // 3. detail --max-output-chars（0 为不截断 vs 默认/指定上限截断）
+    const unlimitedMd = runCli(
+      ['detail', `${MULTI_ID}?source=pi`, '--turns=-1', '--max-output-chars=0', '--format=md'],
+      env,
+    );
+    expect(unlimitedMd.code).toBe(0);
+    expect(unlimitedMd.stdout).toContain(LONG_TAIL_MARKER);
+
+    const cappedMd = runCli(
+      ['detail', `${MULTI_ID}?source=pi`, '--turns=-1', '--max-output-chars=120', '--format=md'],
+      env,
+    );
+    expect(cappedMd.code).toBe(0);
+    expect(cappedMd.stdout).not.toContain(LONG_TAIL_MARKER);
+
+    // 4. stats --by=source 板块裁剪与非法 --by 报错
+    const statsBySource = runCli(['stats', '--by=source', '--format=md'], env);
+    expect(statsBySource.code).toBe(0);
+    expect(statsBySource.stdout).toContain('## By Source');
+    expect(statsBySource.stdout).not.toContain('## Top Models');
+    expect(statsBySource.stdout).not.toContain('## Daily');
+
+    const statsBadBy = runCli(['stats', '--by=bad'], env);
+    expect(statsBadBy.code).toBe(1);
+    expect(statsBadBy.stderr).toContain('--by expects comma-separated subset of source,model,day,fails');
   });
 });
