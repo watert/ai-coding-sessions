@@ -326,6 +326,29 @@ describe('upsert + query', () => {
     expect(found?.insert_count).toBe(1);
   });
 
+  test('prompts.synthetic 落盘（harness 注入标记）', () => {
+    upsertSession(makeSession({
+      id: 'synthetic-sess',
+      source: 'antigravity',
+      userParts: [
+        { role: 'user', text: '真人输入', tool: '', duration: 0, startTime: 1, endTime: 1 },
+        {
+          role: 'user',
+          text: '父会话下发的任务指令',
+          tool: '',
+          duration: 0,
+          startTime: 2,
+          endTime: 2,
+          synthetic: true,
+          syntheticKind: 'parent-instruction',
+        },
+      ] as any,
+    }));
+    const rows = getSessionPrompts('antigravity', 'synthetic-sess');
+    expect(rows.map((r) => r.synthetic)).toEqual([null, 1]);
+    expect(rows.map((r) => r.synthetic_kind)).toEqual([null, 'parent-instruction']);
+  });
+
   test('usage_by_day has usage_by_model', () => {
     const days = queryUsageByDay({ source: 'claude' });
     const row = days.find((d) => d.session_id === 'sess-1');

@@ -166,9 +166,23 @@ function promptSketch(session: UnifiedSessionInfo): string {
 /** 从 userParts 提取完整 prompts */
 export function extractPrompts(
   session: UnifiedSessionInfo,
-): Array<{ idx: number; created_at: number | null; text: string; origin?: 'insert' | 'queued' | 'interrupt' }> {
+): Array<{
+  idx: number;
+  created_at: number | null;
+  text: string;
+  origin?: 'insert' | 'queued' | 'interrupt';
+  synthetic?: number;
+  synthetic_kind?: string;
+}> {
   const parts = session.userParts || [];
-  const out: Array<{ idx: number; created_at: number | null; text: string; origin?: 'insert' | 'queued' | 'interrupt' }> = [];
+  const out: Array<{
+    idx: number;
+    created_at: number | null;
+    text: string;
+    origin?: 'insert' | 'queued' | 'interrupt';
+    synthetic?: number;
+    synthetic_kind?: string;
+  }> = [];
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i] as any;
     const text = String(p?.text ?? '');
@@ -182,7 +196,16 @@ export function extractPrompts(
     const origin = p?.origin === 'insert' || p?.origin === 'queued' || p?.origin === 'interrupt'
       ? p.origin as 'insert' | 'queued' | 'interrupt'
       : undefined;
-    out.push({ idx: out.length, created_at: created, text, ...(origin ? { origin } : {}) });
+    // harness 注入标记（Antigravity 父指令等）：落盘供 UI / SQL 过滤
+    const synthetic = p?.synthetic ? 1 : undefined;
+    const synthetic_kind = p?.synthetic ? (p.syntheticKind ? String(p.syntheticKind) : 'synthetic') : undefined;
+    out.push({
+      idx: out.length,
+      created_at: created,
+      text,
+      ...(origin ? { origin } : {}),
+      ...(synthetic ? { synthetic, synthetic_kind } : {}),
+    });
   }
   return out;
 }

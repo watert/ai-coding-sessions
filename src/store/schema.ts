@@ -5,7 +5,7 @@
  *   （tool-calls --build / skill-reads --build / texts --build 按需构建）
  */
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 /** sessions / prompts / usage_by_day / schema_meta */
 export const SCHEMA_SQL = `
@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS prompts (
   created_at INTEGER,
   text TEXT NOT NULL,
   origin TEXT,
+  synthetic INTEGER,
+  synthetic_kind TEXT,
   PRIMARY KEY (source, session_id, idx)
 );
 
@@ -174,6 +176,10 @@ export interface SessionPromptRow {
   truncated?: boolean;
   /** 运行中插入：insert / queued / interrupt；普通输入缺省 */
   origin?: 'insert' | 'queued' | 'interrupt' | null;
+  /** harness 注入标记：1 = 非真人输入（subagent 父指令等）；真人输入为 NULL */
+  synthetic?: number | null;
+  /** 注入种类：parent-instruction / subagent-report / system … */
+  synthetic_kind?: string | null;
 }
 
 export interface CachedSessionRow {

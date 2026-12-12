@@ -115,6 +115,17 @@ function migrateIfNeeded(db: any): void {
     }
   }
 
+  // v10 → v11：prompts.synthetic / synthetic_kind（harness 注入标记，真人输入为 NULL）；以列存在性为准
+  {
+    const cols = tableColumns(db, 'prompts');
+    if (!cols.has('synthetic')) {
+      db.exec('ALTER TABLE prompts ADD COLUMN synthetic INTEGER');
+    }
+    if (!cols.has('synthetic_kind')) {
+      db.exec('ALTER TABLE prompts ADD COLUMN synthetic_kind TEXT');
+    }
+  }
+
   if (cur >= SCHEMA_VERSION) return;
 
   db.prepare(

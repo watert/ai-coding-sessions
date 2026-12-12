@@ -4,6 +4,7 @@
  */
 
 import path from 'path';
+import { diffLines } from 'diff';
 import {
   listAntigravitySessions,
   readAntigravityTranscript,
@@ -147,9 +148,14 @@ export function convertAntigravityStepsToMessages(
   sessionId: string,
   steps: AntigravityTranscriptStep[],
   directory = '',
+  parentId?: string,
 ): UnifiedMessage[] {
   const messages: UnifiedMessage[] = [];
   const pendingTools: any[] = [];
+  /** 本会话是否出现过真人 USER_INPUT（父会话 id 未知时用于判定 sender 方向） */
+  const hasHumanInput = steps.some(
+    (s) => s.type === 'USER_INPUT' && (!s.source || s.source === 'USER_EXPLICIT'),
+  );
   /** 后台任务 id → tool part，等 SYSTEM_MESSAGE 的 task result 回填（pendingTools 被清空也不丢） */
   const backgroundTasks = new Map<string, any>();
   let lastAssistant: UnifiedMessage | null = null;
@@ -202,11 +208,21 @@ export function convertAntigravityStepsToMessages(
         continue;
       }
       if (parsed.sender) {
-        // 父会话 / 其它 agent 经 send_message 发来的指令：subagent 会话没有 USER_INPUT，只能合成 user 消息
-        pushSynthetic(msgId, 'user', parsed.content, ts, {
-          systemSender: parsed.sender,
-          syntheticKind: 'parent-instruction',
-        });
+        // 方向判定：sender === 父会话 id → 父会话下发给 subagent 的任务指令（subagent 视角的 prompt）；
+        // 否则是 subagent 干完活经 send_message 回报给父会话的成果，不是用户输入。
+        // 父会话 id 未知（只有 brain 目录、无 DB 行）时退化为「本会话有无真人 USER_INPUT」判断。
+        const fromParent = parentId ? parsed.sender === parentId : !hasHumanInput;
+        if (fromParent) {
+          pushSynthetic(msgId, 'user', parsed.content, ts, {
+            systemSender: parsed.sender,
+            syntheticKind: 'parent-instruction',
+          });
+        } else {
+          pushSynthetic(msgId, 'assistant', parsed.content, ts, {
+            systemSender: parsed.sender,
+            syntheticKind: 'subagent-report',
+          });
+        }
         continue;
       }
       pushSynthetic(msgId, 'assistant', parsed.content, ts, { syntheticKind: 'system' });
@@ -216,6 +232,11 @@ export function convertAntigravityStepsToMessages(
     if (step.type === 'USER_INPUT') {
       pendingTools.length = 0;
       const text = extractAntigravityUserText(step.content);
+      // 硬门禁：只有 source=USER_EXPLICIT 是真人输入；缺 source 时按 type 兜底（兼容旧转录）
+      if (step.source && step.source !== 'USER_EXPLICIT') {
+        if (text) pushSynthetic(msgId, 'assistant', text, ts, { syntheticKind: 'non-explicit-input' });
+        continue;
+      }
       messages.push({
         info: {
           id: msgId,
@@ -237,17 +258,23 @@ export function convertAntigravityStepsToMessages(
       }
       if (Array.isArray(step.tool_calls)) {
         step.tool_calls.forEach((tc, idx) => {
+          const parsedInput = parseToolArgs(tc.args);
+          const filediff = computeAntigravityToolFileDiff(tc.name || '', parsedInput);
+          const state: any = {
+            status: step.status === 'DONE' ? 'completed' : 'running',
+            input: parsedInput,
+            time: { start: ts, end: ts },
+          };
+          if (filediff) {
+            state.metadata = { filediff };
+          }
           const toolPart = {
             id: `${msgId}_tool_${idx}`,
             sessionID: sessionId,
             messageID: msgId,
             type: 'tool',
             tool: tc.name || 'unknown',
-            state: {
-              status: step.status === 'DONE' ? 'completed' : 'running',
-              input: parseToolArgs(tc.args),
-              time: { start: ts, end: ts },
-            },
+            state,
           };
           parts.push(toolPart);
           pendingTools.push(toolPart);
@@ -317,6 +344,9 @@ export function convertAntigravityStepsToMessages(
       }
       const isErr = step.status === 'ERROR' || !!step.error;
       toolPart.state.status = isErr ? 'error' : 'completed';
+      if (isErr && toolPart.state.metadata?.filediff) {
+        delete toolPart.state.metadata.filediff;
+      }
       if (step.content) toolPart.state.output = step.content;
       if (step.error) toolPart.state.error = step.error;
       toolPart.state.time = { start: timing.start ?? toolPart.state.time.start, end: timing.end ?? ts };
@@ -334,23 +364,122 @@ export function convertAntigravityStepsToMessages(
   return messages;
 }
 
-function calculateEditDiffs(messages: UnifiedMessage[]) {
-  const files = new Set<string>();
+const ANTIGRAVITY_EDIT_TOOLS = new Set([
+  'edit_file',
+  'write_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+
+function countLines(text: string): number {
+  if (!text) return 0;
+  const lines = text.split('\n');
+  return text.endsWith('\n') ? lines.length - 1 : lines.length;
+}
+
+function calculateLineDiff(oldText: string, newText: string): { additions: number; deletions: number } {
+  const changes = diffLines(oldText, newText);
   let additions = 0;
-  for (const m of messages) {
-    for (const p of (m.parts || []) as any[]) {
-      if (p.type !== 'tool') continue;
-      const name = String(p.tool || '').toLowerCase();
-      if (!['edit_file', 'write_file', 'replace_file_content', 'multi_replace_file_content'].includes(name)) continue;
-      const input = p.state?.input || {};
-      const fp = input.Path || input.TargetFile || input.path || '';
-      if (fp) files.add(String(fp));
-      if (name === 'write_file' && input.Content) {
-        additions += String(input.Content).split('\n').length;
+  let deletions = 0;
+  for (const change of changes) {
+    if (change.added) additions += change.count || 0;
+    if (change.removed) deletions += change.count || 0;
+  }
+  return { additions, deletions };
+}
+
+/** 从 Antigravity 编辑类 tool 的入参计算单次调用的 filediff（不依赖本地文件） */
+export function computeAntigravityToolFileDiff(
+  toolName: string,
+  input: Record<string, any>,
+): { path: string; additions: number; deletions: number } | null {
+  const name = String(toolName || '').toLowerCase();
+  if (!ANTIGRAVITY_EDIT_TOOLS.has(name)) return null;
+
+  const fp = String(input.Path || input.TargetFile || input.path || input.filePath || input.file_path || '');
+  let additions = 0;
+  let deletions = 0;
+
+  if (name === 'write_file' || name === 'write_to_file') {
+    const content = input.Content ?? input.CodeContent ?? input.content;
+    if (content != null && String(content) !== '') {
+      additions = countLines(String(content));
+    }
+  } else if (name === 'edit_file') {
+    if (Array.isArray(input.Edits)) {
+      for (const e of input.Edits) {
+        const oldStr = String(e?.Target ?? e?.target ?? '');
+        const newStr = String(e?.Replacement ?? e?.replacement ?? '');
+        if (oldStr || newStr) {
+          const d = calculateLineDiff(oldStr, newStr);
+          additions += d.additions;
+          deletions += d.deletions;
+        }
+      }
+    } else if (
+      input.Target !== undefined
+      || input.Replacement !== undefined
+      || input.old_string !== undefined
+      || input.new_string !== undefined
+    ) {
+      const oldStr = String(input.Target ?? input.old_string ?? '');
+      const newStr = String(input.Replacement ?? input.new_string ?? '');
+      if (oldStr || newStr) {
+        const d = calculateLineDiff(oldStr, newStr);
+        additions = d.additions;
+        deletions = d.deletions;
+      }
+    } else if (input.Content !== undefined || input.content !== undefined) {
+      const content = input.Content ?? input.content ?? '';
+      additions = countLines(String(content));
+    }
+  } else if (name === 'replace_file_content') {
+    const oldStr = String(input.TargetContent ?? input.Target ?? '');
+    const newStr = String(input.ReplacementContent ?? input.Replacement ?? '');
+    if (oldStr || newStr) {
+      const d = calculateLineDiff(oldStr, newStr);
+      additions = d.additions;
+      deletions = d.deletions;
+    }
+  } else if (name === 'multi_replace_file_content') {
+    const chunks = Array.isArray(input.ReplacementChunks) ? input.ReplacementChunks : [];
+    for (const c of chunks) {
+      const oldStr = String(c?.TargetContent ?? c?.Target ?? '');
+      const newStr = String(c?.ReplacementContent ?? c?.Replacement ?? '');
+      if (oldStr || newStr) {
+        const d = calculateLineDiff(oldStr, newStr);
+        additions += d.additions;
+        deletions += d.deletions;
       }
     }
   }
-  return { additions, deletions: 0, filesChanged: files.size, files: Array.from(files) };
+
+  return { path: fp, additions, deletions };
+}
+
+/** 统计 Antigravity 会话消息中的文件修改行数（失败调用不计入） */
+export function calculateEditDiffsFromAntigravityMessages(messages: UnifiedMessage[]): {
+  additions: number;
+  deletions: number;
+  filesChanged: number;
+  files: string[];
+} {
+  const files = new Set<string>();
+  let additions = 0;
+  let deletions = 0;
+  for (const m of messages) {
+    for (const p of (m.parts || []) as any[]) {
+      if (p.type !== 'tool') continue;
+      if (p.state?.status === 'error') continue;
+      const diff = computeAntigravityToolFileDiff(p.tool, p.state?.input || {});
+      if (!diff) continue;
+      if (diff.path) files.add(diff.path);
+      additions += diff.additions;
+      deletions += diff.deletions;
+    }
+  }
+  return { additions, deletions, filesChanged: files.size, files: Array.from(files) };
 }
 
 export async function convertAntigravitySession(
@@ -358,7 +487,12 @@ export async function convertAntigravitySession(
   preloadedSteps?: AntigravityTranscriptStep[],
 ): Promise<UnifiedSessionInfo> {
   const steps = preloadedSteps ?? readAntigravityTranscript(item.transcriptPath);
-  const unifiedMessages = convertAntigravityStepsToMessages(item.sessionId, steps, item.directory);
+  const unifiedMessages = convertAntigravityStepsToMessages(
+    item.sessionId,
+    steps,
+    item.directory,
+    item.parentId,
+  );
 
   let totalInput = 0;
   let totalOutput = 0;
@@ -399,7 +533,7 @@ export async function convertAntigravitySession(
   }
 
   const userParts = sanitizeUserTextParts(textParts.filter((p) => p.role === 'user'));
-  const editDiffs = calculateEditDiffs(unifiedMessages);
+  const editDiffs = calculateEditDiffsFromAntigravityMessages(unifiedMessages);
   const bashSignals = classifyBashCommands(extractBashCommands(unifiedMessages));
   const pricing = calculateSessionPricingFromUnifiedMessages(unifiedMessages);
   const activity = buildActivitySpanFromUnifiedMessages(unifiedMessages, item.updatedAt, item.createdAt);
@@ -472,8 +606,13 @@ export async function getAntigravitySessionDetail(
   if (!item) return null;
 
   const steps = readAntigravityTranscript(item.transcriptPath);
-  const messages = convertAntigravityStepsToMessages(item.sessionId, steps, item.directory);
-  const editDiffs = calculateEditDiffs(messages);
+  const messages = convertAntigravityStepsToMessages(
+    item.sessionId,
+    steps,
+    item.directory,
+    item.parentId,
+  );
+  const editDiffs = calculateEditDiffsFromAntigravityMessages(messages);
   const pricing = calculateSessionPricingFromUnifiedMessages(messages);
   const info = await convertAntigravitySession(item, steps);
 

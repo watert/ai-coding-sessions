@@ -13,6 +13,7 @@ import {
   type AntigravityTranscriptStep,
 } from './antigravity-code';
 import {
+  calculateEditDiffsFromAntigravityMessages,
   convertAntigravitySession,
   convertAntigravityStepsToMessages,
   extractAntigravityUserText,
@@ -172,7 +173,7 @@ describe('antigravity source', () => {
       },
     ];
 
-    const msgs = convertAntigravityStepsToMessages('conv-1', steps, '/tmp');
+    const msgs = convertAntigravityStepsToMessages('conv-1', steps, '/tmp', 'parent-1');
     expect(msgs.map((m) => m.info.role)).toEqual(['user', 'assistant', 'assistant']);
 
     const userMsg = msgs[0] as any;
@@ -189,6 +190,67 @@ describe('antigravity source', () => {
     const orphan = msgs[2] as any;
     expect(orphan.info.syntheticKind).toBe('orphan-tool-result');
     expect(orphan.parts[0].text).toContain('孤儿输出');
+  });
+
+  test('父会话收到 subagent 回报：不算 user prompt', () => {
+    const steps: AntigravityTranscriptStep[] = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-07T03:48:40Z',
+        content: '<USER_REQUEST>\n拆 5 路 subagent\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-07T03:58:11Z',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T03:58:11Z sender=child-1 priority=MESSAGE_PRIORITY_HIGH content=已完成全部 6 个文件\n</SYSTEM_MESSAGE>',
+      },
+    ];
+
+    // 父会话（parentId 为空）：child-1 是 subagent 回报 → assistant 合成消息
+    const parentMsgs = convertAntigravityStepsToMessages('parent-1', steps, '/tmp', undefined);
+    expect(parentMsgs.map((m) => m.info.role)).toEqual(['user', 'assistant']);
+    expect((parentMsgs[1].info as any).syntheticKind).toBe('subagent-report');
+    expect((parentMsgs[1].info as any).systemSender).toBe('child-1');
+
+    // 反向：subagent 会话收到 sender=父会话 id 的指令 → 仍是 user prompt（任务 prompt）
+    const subMsgs = convertAntigravityStepsToMessages('child-1', [
+      { ...steps[1], content: steps[1].content!.replace('sender=child-1', 'sender=parent-1') },
+    ], '/tmp', 'parent-1');
+    expect(subMsgs.map((m) => m.info.role)).toEqual(['user']);
+    expect((subMsgs[0].info as any).syntheticKind).toBe('parent-instruction');
+  });
+
+  test('source 硬门禁：非 USER_EXPLICIT 的 USER_INPUT 不产 user 消息', () => {
+    const steps: AntigravityTranscriptStep[] = [
+      {
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-07T03:48:40Z',
+        content: '<USER_REQUEST>\n注入的假输入\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-07T03:49:00Z',
+        content: '<USER_REQUEST>\n真人输入\n</USER_REQUEST>',
+      },
+    ];
+
+    const msgs = convertAntigravityStepsToMessages('s1', steps, '/tmp');
+    expect(msgs.map((m) => m.info.role)).toEqual(['assistant', 'user']);
+    expect((msgs[0].info as any).syntheticKind).toBe('non-explicit-input');
+    expect((msgs[1].parts as any[])[0].text).toBe('真人输入');
   });
 
   test('subagent 会话 title 兜底：DB 无 title 时用父会话指令', async () => {
@@ -433,5 +495,124 @@ describe('antigravity source', () => {
       fs.rmSync(rootDesktop, { recursive: true, force: true });
       fs.rmSync(rootCli, { recursive: true, force: true });
     }
+  });
+
+  test('calculateEditDiffsFromAntigravityMessages: 支持 edit_file(单改/Edits)、write_file 及 replace 系列', () => {
+    const toolMsg = (tool: string, input: Record<string, unknown>, status = 'completed') => ({
+      info: { id: 'a1', role: 'assistant' },
+      parts: [{ type: 'tool', tool, state: { status, input } }],
+    } as any);
+
+    const single = calculateEditDiffsFromAntigravityMessages([
+      toolMsg('edit_file', {
+        Path: '/repo/a.ts',
+        Target: 'const a = 1;\nconst b = 2;\n',
+        Replacement: 'const a = 1;\nconst b = 3;\nconst c = 4;\n',
+      }),
+    ]);
+    expect(single.filesChanged).toBe(1);
+    expect(single.files).toEqual(['/repo/a.ts']);
+    expect(single.additions).toBe(2);
+    expect(single.deletions).toBe(1);
+
+    const multi = calculateEditDiffsFromAntigravityMessages([
+      toolMsg('edit_file', {
+        Path: '/repo/b.ts',
+        Edits: [
+          { Target: 'old1\n', Replacement: 'new1\nnew2\n' },
+          { Target: 'keep\ndrop\n', Replacement: 'keep\n' },
+        ],
+      }),
+      toolMsg('write_file', {
+        Path: '/repo/c.ts',
+        Content: 'line1\nline2\n',
+      }),
+      toolMsg('replace_file_content', {
+        TargetFile: '/repo/d.ts',
+        TargetContent: 'x\ny\n',
+        ReplacementContent: 'x\nz\n',
+      }),
+      toolMsg('multi_replace_file_content', {
+        TargetFile: '/repo/e.ts',
+        ReplacementChunks: [
+          { TargetContent: 'p\n', ReplacementContent: 'p\nq\n' },
+          { TargetContent: 'r\ns\n', ReplacementContent: 'r\n' },
+        ],
+      }),
+    ]);
+    expect(multi.filesChanged).toBe(4);
+    expect(multi.files).toEqual(['/repo/b.ts', '/repo/c.ts', '/repo/d.ts', '/repo/e.ts']);
+    expect(multi.additions).toBe(2 + 2 + 1 + 1);
+    expect(multi.deletions).toBe(1 + 1 + 1 + 1);
+  });
+
+  test('convertAntigravityStepsToMessages: 成功编辑回填 metadata.filediff，失败编辑剔除且不计入总 diff', () => {
+    const steps: AntigravityTranscriptStep[] = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-12T04:00:00Z',
+        content: '<USER_REQUEST>\n改两处文件\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-12T04:00:02Z',
+        model: 'gemini-4-hydrogen-high',
+        tool_calls: [
+          {
+            name: 'edit_file',
+            args: {
+              Path: '/repo/ok.ts',
+              Target: 'a\nb\n',
+              Replacement: 'a\nb2\nc\n',
+            },
+          },
+          {
+            name: 'edit_file',
+            args: {
+              Path: '/repo/fail.ts',
+              Target: 'x\n',
+              Replacement: 'y\nz\n',
+            },
+          },
+        ],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-12T04:00:03Z',
+        content: 'OK',
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'ERROR',
+        created_at: '2026-12-12T04:00:04Z',
+        error: 'Target not found',
+      },
+    ];
+
+    const msgs = convertAntigravityStepsToMessages('s-diff', steps, '/repo');
+    const toolParts = (msgs[1].parts as any[]).filter((p) => p.type === 'tool');
+    expect(toolParts[0].state.status).toBe('completed');
+    expect(toolParts[0].state.metadata?.filediff).toEqual({
+      path: '/repo/ok.ts',
+      additions: 2,
+      deletions: 1,
+    });
+    expect(toolParts[1].state.status).toBe('error');
+    expect(toolParts[1].state.metadata?.filediff).toBeUndefined();
+
+    const diffs = calculateEditDiffsFromAntigravityMessages(msgs);
+    expect(diffs).toEqual({
+      additions: 2,
+      deletions: 1,
+      filesChanged: 1,
+      files: ['/repo/ok.ts'],
+    });
   });
 });
