@@ -451,4 +451,99 @@ describe('P2: timing · tool-errors · export', () => {
     const md = formatTraceMarkdown(steps, { source: 'mmx', id: 's-adv' });
     expect(md).toContain('advisor:completed(minimax/MiniMax-M4/advice/27991ms)');
   });
+
+  test('extractStepTiming: synthetic 时间戳返回全 null，prorated 无显式 rawTps 不算 decode_tps', () => {
+    expect(extractStepTiming({
+      timeSource: 'synthetic',
+      time: { created: 1000, decodeStart: 1100, completed: 2000 },
+      tokens: { input: 50, output: 100 },
+      tps: 30,
+    })).toEqual({
+      lag_ms: null,
+      decode_ms: null,
+      prefill_tps: null,
+      decode_tps: null,
+      tps: null,
+    });
+
+    // 均分 token 且带真实墙钟、无显式 rawTps：不计算 decode_tps，保留 decode_ms/lag_ms/prefill_tps
+    const prorated = extractStepTiming({
+      timeSource: 'wall',
+      time: { created: 1000, decodeStart: 1200, completed: 2200 },
+      tokens: { input: 20, output: 50, prorated: true },
+    });
+    expect(prorated.lag_ms).toBe(200);
+    expect(prorated.decode_ms).toBe(1000);
+    expect(prorated.prefill_tps).toBe(100);
+    expect(prorated.decode_tps).toBeNull();
+    expect(prorated.tps).toBeNull();
+
+    // 有显式 rawTps 时保留 decode_tps
+    const explicit = extractStepTiming({
+      timeSource: 'wall',
+      time: { created: 1000, completed: 2000 },
+      tokens: { input: 20, output: 50, prorated: true },
+      tps: 42,
+    });
+    expect(explicit.decode_tps).toBe(42);
+    expect(explicit.tps).toBe(42);
+  });
+
+  test('summarizeTraceTurns: 全 synthetic assistant turn 不算出 +1ms 假时长，混合 turn 优先非 synthetic', () => {
+    const msgs = [
+      { info: { id: 'u0', role: 'user', timeSource: 'wall', time: { created: 1000, completed: 1000 } }, parts: [{ type: 'text', text: 'q0' }] },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        info: {
+          id: `a0-${i}`,
+          role: 'assistant',
+          parentID: 'u0',
+          timeSource: 'synthetic',
+          time: { created: 1001 + i, completed: 1001 + i },
+          tokens: { input: 10, output: 20 },
+        },
+        parts: [{ type: 'text', text: `s${i}` }],
+      })),
+      { info: { id: 'u1', role: 'user', timeSource: 'wall', time: { created: 5000, completed: 5000 } }, parts: [{ type: 'text', text: 'q1' }] },
+      {
+        info: {
+          id: 'a1-wall',
+          role: 'assistant',
+          parentID: 'u1',
+          timeSource: 'wall',
+          time: { created: 5100, completed: 5600 },
+          tokens: { input: 10, output: 20 },
+        },
+        parts: [{ type: 'text', text: 'real' }],
+      },
+      {
+        info: {
+          id: 'a1-syn',
+          role: 'assistant',
+          parentID: 'u1',
+          timeSource: 'synthetic',
+          time: { created: 5601, completed: 5601 },
+          tokens: { input: 10, output: 20 },
+        },
+        parts: [{ type: 'text', text: 'overflow' }],
+      },
+    ];
+
+    const steps = buildTraceSteps(msgs);
+    expect(steps[1].time_source).toBe('synthetic');
+    expect(steps[1].duration_ms).toBeNull();
+    expect(steps[1].decode_tps).toBeNull();
+    expect(steps[9].time_source).toBe('wall');
+    expect(steps[9].duration_ms).toBe(500);
+
+    const turns = summarizeTraceTurns(steps);
+    expect(turns).toHaveLength(2);
+    // Turn 0 除 user 外全为 synthetic：不拿 +1ms 算出 7ms 假时长
+    expect(turns[0].t_start).toBe(1000);
+    expect(turns[0].t_end).toBe(1000);
+    expect(turns[0].duration_ms).toBeNull();
+    // Turn 1 只看非 synthetic 步的时间（忽略 5601）
+    expect(turns[1].t_start).toBe(5000);
+    expect(turns[1].t_end).toBe(5600);
+    expect(turns[1].duration_ms).toBe(600);
+  });
 });

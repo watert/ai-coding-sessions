@@ -96,6 +96,8 @@ export interface TraceStep {
   t: number | null;
   done: number | null;
   duration_ms: number | null;
+  /** 时间戳来源（仅来源显式携带时透传，用于剔除 synthetic 假耗时） */
+  time_source?: 'wall' | 'synthetic';
   /** 稳定字段：TTFT / prefill / decode（跨 source 统一口径） */
   lag_ms: number | null;
   prefill_tps: number | null;
@@ -220,6 +222,17 @@ function msgTokens(info: any): TraceStep['tokens'] {
  * - prefill/decode tps：优先 info.tps 对象/数字，否则 tokens/时长推算
  */
 export function extractStepTiming(info: any): StepTiming & { tps: number | null } {
+  // 合成时间戳无真实耗时，禁止计算 lag/decode/tps 产出假指标
+  if (info?.timeSource === 'synthetic') {
+    return {
+      lag_ms: null,
+      decode_ms: null,
+      prefill_tps: null,
+      decode_tps: null,
+      tps: null,
+    };
+  }
+
   const { t, done, decodeStart, decodeEnd } = msgTime(info);
   const tokens = msgTokens(info);
   const input = tokens?.input ?? 0;
@@ -258,7 +271,9 @@ export function extractStepTiming(info: any): StepTiming & { tps: number | null 
   if (prefill_tps == null && lag_ms != null && lag_ms > 0 && input > 0) {
     prefill_tps = Number((input / (lag_ms / 1000)).toFixed(2));
   }
-  if (decode_tps == null && decode_ms != null && decode_ms > 0 && outputTotal > 0) {
+  // 整轮均分 token 不能在无显式 rawTps 时反算 decode_tps
+  const isProrated = info?.tokens?.prorated === true;
+  if (decode_tps == null && !isProrated && decode_ms != null && decode_ms > 0 && outputTotal > 0) {
     decode_tps = Number((outputTotal / (decode_ms / 1000)).toFixed(2));
   }
 
@@ -297,12 +312,12 @@ export function summarizeSessionTimingFromMessages(
   return summarizeTimingLists(lists);
 }
 
-function toolStatus(p: any): string {
+export function toolStatus(p: any): string {
   const st = p.state?.status ?? p.status ?? (typeof p.state === 'string' ? p.state : null);
   return st != null ? String(st) : '?';
 }
 
-function toolName(p: any): string {
+export function toolName(p: any): string {
   return p.tool || p.name || p.toolName || p.call?.name || '?';
 }
 
@@ -346,7 +361,7 @@ export function classifyToolPartSoft(p: any): { soft: boolean; kind?: string } {
   return { soft: false };
 }
 
-function matchToolFilter(
+export function matchToolFilter(
   name: string,
   status: string,
   soft: boolean,
@@ -410,7 +425,7 @@ function extractTools(parts: any[], opts: TraceBuildOptions): TraceToolRow[] {
  * 2. assistant 带 parentID → 挂到对应用户 turn（否则当前 turn）
  * 3. 无 user 时 turn=0
  */
-function buildTurnIndex(messages: any[]): {
+export function buildTurnIndex(messages: any[]): {
   turnOf: number[];
   stepInTurnOf: number[];
   parentOf: Array<string | null>;
@@ -508,7 +523,12 @@ export function buildTraceSteps(messages: any[] | undefined | null, opts: TraceB
       parent_id: parentOf[absIdx] ?? null,
       t,
       done,
-      duration_ms: t != null && done != null && done >= t ? done - t : null,
+      duration_ms: info.timeSource === 'synthetic'
+        ? null
+        : (t != null && done != null && done >= t ? done - t : null),
+      ...(info.timeSource === 'synthetic' || info.timeSource === 'wall'
+        ? { time_source: info.timeSource }
+        : {}),
       lag_ms: timing.lag_ms,
       prefill_tps: timing.prefill_tps,
       decode_tps: timing.decode_tps,
@@ -559,16 +579,31 @@ export function summarizeTraceTurns(steps: TraceStep[]): TraceTurn[] {
     let soft_tool_count = 0;
     let t_start: number | null = null;
     let t_end: number | null = null;
+    const assistants = list.filter((s) => s.role !== 'user');
+    const realAssistants = assistants.filter((s) => s.time_source !== 'synthetic');
+    // 除 user 外存在真实时间步时，优先只用非 synthetic 步的时间戳；否则不拿 +1ms 合成出假时长
+    if (realAssistants.length > 0) {
+      for (const s of list) {
+        if (s.time_source === 'synthetic') continue;
+        if (s.t != null) t_start = t_start == null ? s.t : Math.min(t_start, s.t);
+        const endCand = s.done ?? s.t;
+        if (endCand != null) t_end = t_end == null ? endCand : Math.max(t_end, endCand);
+      }
+    } else if (user) {
+      t_start = user.t;
+      t_end = user.done ?? user.t;
+    }
+
     for (const s of list) {
-      if (s.t != null) t_start = t_start == null ? s.t : Math.min(t_start, s.t);
-      const endCand = s.done ?? s.t;
-      if (endCand != null) t_end = t_end == null ? endCand : Math.max(t_end, endCand);
       for (const t of s.tools) {
         tools[t.name] = (tools[t.name] || 0) + 1;
         tool_count += 1;
         if (t.soft) soft_tool_count += 1;
       }
     }
+    const allSyntheticTurn =
+      (assistants.length > 0 && realAssistants.length === 0)
+      || (assistants.length === 0 && user?.time_source === 'synthetic');
     turns.push({
       turn,
       user_i: user?.i ?? null,
@@ -580,7 +615,9 @@ export function summarizeTraceTurns(steps: TraceStep[]): TraceTurn[] {
       soft_tool_count,
       t_start,
       t_end,
-      duration_ms: t_start != null && t_end != null && t_end >= t_start ? t_end - t_start : null,
+      duration_ms: !allSyntheticTurn && t_start != null && t_end != null && t_end >= t_start
+        ? t_end - t_start
+        : null,
       text_preview: user?.text_preview ?? list[0]?.text_preview ?? null,
       tools,
     });

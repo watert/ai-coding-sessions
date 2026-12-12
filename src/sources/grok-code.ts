@@ -254,6 +254,8 @@ export type GrokMessageItem = {
     cached: number;
     reasoning: number;
     costUsdTicks?: number;
+    /** 多步均分整轮 usage 时置 true（单步精确归因不写） */
+    prorated?: boolean;
   };
 };
 
@@ -1144,10 +1146,33 @@ export function readGrokWallClockEvents(sessionDir: string): GrokWallClockEvents
   return { userStarts, turnEnds, assistantStarts, toolTimes, toolSpans };
 }
 
+/** 按 userAnchors 的半开区间 [anchors[k], anchors[k+1]) 定位桶下标；早于首锚点归 0 */
+function locateTurnBucket(ts: number, anchors: number[]): number {
+  if (ts < anchors[0]) return 0;
+  for (let k = anchors.length - 1; k >= 0; k--) {
+    if (ts >= anchors[k]) return k;
+  }
+  return 0;
+}
+
+/** 将时间戳钳制到本轮窗口 [turnStart, nextTurnStart - 1] 内 */
+function clampToTurnWindow(
+  ts: number,
+  turnStart: number | undefined,
+  nextTurnStart: number | undefined,
+): number {
+  let out = turnStart != null && ts < turnStart ? turnStart : ts;
+  if (nextTurnStart != null && out >= nextTurnStart) {
+    const ceil = turnStart != null && nextTurnStart > turnStart ? nextTurnStart - 1 : nextTurnStart;
+    out = turnStart != null ? Math.max(turnStart, ceil) : ceil;
+  }
+  return out;
+}
+
 /**
  * chat_history 无真实墙钟；合成 timestamp 从 last_active 起 +1ms 会导致 duration≈0。
- * 优先 updates 墙钟（user / assistant step / tool / turn_completed）；
- * 次回 turnStartMs 锚点 + 步内插值；最后 created→lastActive 线性插值。
+ * 优先 updates 墙钟（按 turn 窗口分桶消费 user / assistant step / tool / turn_completed）；
+ * 桶耗尽时优先用 toolTimes 兜底墙钟，最后才回落同 turn 内 +1ms synthetic 或 created→lastActive 线性插值。
  */
 export function attachGrokWallClockTimestamps(
   messages: GrokMessageItem[],
@@ -1192,64 +1217,156 @@ export function attachGrokWallClockTimestamps(
   const turnEnds = (wall?.turnEnds || []).filter((t) => t > 1e11);
 
   if (userAnchors.length > 0 || assistantStarts.length > 0) {
+    const hasAnchors = userAnchors.length > 0;
+    const assistantBuckets: number[][] = hasAnchors ? userAnchors.map(() => []) : [assistantStarts];
+    const turnEndBuckets: number[][] = hasAnchors ? userAnchors.map(() => []) : [turnEnds];
+
+    if (hasAnchors) {
+      for (const t of assistantStarts) {
+        assistantBuckets[locateTurnBucket(t, userAnchors)].push(t);
+      }
+      for (const e of turnEnds) {
+        // turnEnd 必须落在 [userAnchors[k], userAnchors[k+1]) 内，早于首轮的丢弃
+        if (e < userAnchors[0]) continue;
+        turnEndBuckets[locateTurnBucket(e, userAnchors)].push(e);
+      }
+    }
+
+    const bucketCursors = assistantBuckets.map(() => 0);
+    const lastTurnTs: Array<number | undefined> = hasAnchors ? userAnchors.map((t) => t) : [undefined];
+    const hasExplicitUserQuery = messages.some((m) => m.role === 'user' && m.text.includes('<user_query>'));
+
     let turnIdx = -1;
-    let aIdx = 0;
-    let syntheticOffset = 0;
+    let fallbackLastTs: number | undefined;
 
     for (let mi = 0; mi < messages.length; mi++) {
       const m = messages[mi];
       const isUserQuery = m.role === 'user' && m.text.includes('<user_query>');
       if (isUserQuery) {
         turnIdx++;
-        syntheticOffset = 0;
-        if (turnIdx < userAnchors.length) {
+        if (hasAnchors && turnIdx < userAnchors.length) {
           m.timestamp = userAnchors[turnIdx];
           m.completedAt = m.timestamp;
           m.timeSource = 'wall';
+          lastTurnTs[turnIdx] = m.timestamp;
+          fallbackLastTs = m.timestamp;
+        } else if (fallbackLastTs != null) {
+          m.timestamp = fallbackLastTs + 1;
+          m.completedAt = m.timestamp;
+          m.timeSource = 'synthetic';
+          fallbackLastTs = m.timestamp;
         }
         continue;
       }
 
+      // 确定当前消息归属桶与本轮窗口上下界
+      let bucketIdx = -1;
+      let turnStart: number | undefined;
+      let nextTurnStart: number | undefined;
+      let turnEndList: number[] = turnEnds;
+
+      if (!hasAnchors) {
+        bucketIdx = 0;
+      } else if (turnIdx >= 0 && turnIdx < userAnchors.length) {
+        bucketIdx = turnIdx;
+        turnStart = userAnchors[turnIdx];
+        nextTurnStart = turnIdx + 1 < userAnchors.length ? userAnchors[turnIdx + 1] : undefined;
+        turnEndList = turnEndBuckets[turnIdx];
+      } else if (turnIdx < 0) {
+        if (!hasExplicitUserQuery) {
+          bucketIdx = 0;
+          turnStart = userAnchors[0];
+          nextTurnStart = userAnchors.length > 1 ? userAnchors[1] : undefined;
+          turnEndList = turnEndBuckets[0];
+        } else {
+          // 首条 <user_query> 之前的孤儿消息不抢占 Turn 0 桶，仅钳制到首轮之前
+          nextTurnStart = userAnchors[0];
+          turnEndList = [];
+        }
+      } else {
+        // chat_history turn 超出 userAnchors 长度时，不跨桶消费其它轮墙钟
+        turnEndList = [];
+      }
+
       if (m.role === 'assistant') {
-        if (aIdx < assistantStarts.length) {
-          m.timestamp = assistantStarts[aIdx];
+        const turnStarts = bucketIdx >= 0 ? assistantBuckets[bucketIdx] : [];
+        const aIdx = bucketIdx >= 0 ? bucketCursors[bucketIdx] : 0;
+
+        if (bucketIdx >= 0 && aIdx < turnStarts.length) {
+          bucketCursors[bucketIdx] = aIdx + 1;
+          m.timestamp = turnStarts[aIdx];
           m.timeSource = 'wall';
           const toolEnds = (m.toolCalls || [])
             .map((tc) => tc.endMs)
             .filter((x): x is number => typeof x === 'number' && x > 0);
           let done: number | undefined = toolEnds.length ? Math.max(...toolEnds) : undefined;
-          if (done == null && aIdx + 1 < assistantStarts.length) {
-            done = Math.max(m.timestamp, assistantStarts[aIdx + 1] - 1);
+          if (done == null && aIdx + 1 < turnStarts.length) {
+            done = Math.max(m.timestamp, turnStarts[aIdx + 1] - 1);
           }
-          if (done == null && turnIdx >= 0 && turnIdx < turnEnds.length) {
-            done = turnEnds[turnIdx];
-          }
-          if (done == null && turnEnds.length) {
-            const nextEnd = turnEnds.find((e) => e >= m.timestamp);
+          if (done == null) {
+            const nextEnd = turnEndList.find((e) => e >= m.timestamp);
             if (nextEnd != null) done = nextEnd;
           }
+          if (done != null && nextTurnStart != null && done >= nextTurnStart) {
+            done = Math.max(m.timestamp, nextTurnStart - 1);
+          }
           m.completedAt = done != null && done >= m.timestamp ? done : m.timestamp;
-          aIdx++;
+          lastTurnTs[bucketIdx] = Math.max(lastTurnTs[bucketIdx] ?? 0, m.completedAt);
+          fallbackLastTs = Math.max(fallbackLastTs ?? 0, m.completedAt);
           continue;
         }
 
-        // 回落：user 锚点 + 保序 offset（仍优于全局 +1 from last_active）
-        if (turnIdx >= 0 && turnIdx < userAnchors.length) {
-          syntheticOffset += 1;
-          m.timestamp = userAnchors[turnIdx] + syntheticOffset;
-          m.completedAt = m.timestamp;
+        // 本轮 assistantStarts 耗尽：优先用 wall.toolTimes 兜底真实墙钟
+        const toolStarts = (m.toolCalls || [])
+          .map((tc) => tc.startMs)
+          .filter((x): x is number => typeof x === 'number' && x > 1e11);
+        const toolEnds = (m.toolCalls || [])
+          .map((tc) => tc.endMs)
+          .filter((x): x is number => typeof x === 'number' && x > 1e11);
+        if (toolStarts.length > 0 || toolEnds.length > 0) {
+          const rawStart = toolStarts.length > 0 ? Math.min(...toolStarts) : Math.min(...toolEnds);
+          const ts = clampToTurnWindow(rawStart, turnStart, nextTurnStart);
+          let done = toolEnds.length > 0 ? Math.max(...toolEnds) : ts;
+          if (nextTurnStart != null && done >= nextTurnStart) {
+            done = Math.max(ts, nextTurnStart - 1);
+          }
+          if (done < ts) done = ts;
+          m.timestamp = ts;
+          m.completedAt = done;
+          m.timeSource = 'wall';
+          if (bucketIdx >= 0) {
+            lastTurnTs[bucketIdx] = Math.max(lastTurnTs[bucketIdx] ?? 0, done);
+          }
+          fallbackLastTs = Math.max(fallbackLastTs ?? 0, done);
+          continue;
+        }
+
+        // 仍无真实时间：回落同 turn 内前一条消息之后 +1ms synthetic（锚底 userAnchors[turnIdx]）
+        const anchorBase = (bucketIdx >= 0 ? lastTurnTs[bucketIdx] : undefined) ?? turnStart ?? fallbackLastTs;
+        if (anchorBase != null) {
+          const ts = clampToTurnWindow(anchorBase + 1, turnStart, nextTurnStart);
+          m.timestamp = ts;
+          m.completedAt = ts;
           m.timeSource = 'synthetic';
+          if (bucketIdx >= 0) lastTurnTs[bucketIdx] = Math.max(lastTurnTs[bucketIdx] ?? 0, ts);
+          fallbackLastTs = Math.max(fallbackLastTs ?? 0, ts);
           continue;
         }
       }
 
-      // 其它 user（continuation 等）：保序贴在前一条后
+      // 其它 user（continuation 等）：保序贴在前一条后，且受本轮上界约束
       if (mi > 0) {
-        const prev = messages[mi - 1];
-        if (prev?.timestamp) {
-          m.timestamp = Math.max(m.timestamp || 0, prev.timestamp + 1);
-          m.completedAt = m.timestamp;
+        const prevTs = (bucketIdx >= 0 ? lastTurnTs[bucketIdx] : undefined)
+          ?? fallbackLastTs
+          ?? (messages[mi - 1]?.timeSource === 'wall' ? messages[mi - 1]?.timestamp : undefined);
+        if (prevTs) {
+          const rawTs = Math.max(m.timestamp || 0, prevTs + 1);
+          const ts = clampToTurnWindow(rawTs, turnStart, nextTurnStart);
+          m.timestamp = ts;
+          m.completedAt = ts;
           m.timeSource = m.timeSource || 'synthetic';
+          if (bucketIdx >= 0) lastTurnTs[bucketIdx] = Math.max(lastTurnTs[bucketIdx] ?? 0, ts);
+          fallbackLastTs = Math.max(fallbackLastTs ?? 0, ts);
         }
       }
     }
@@ -1637,6 +1754,8 @@ function distributeTurnUsageToAssistants(
           ? baseTicks - Math.floor(baseTicks / n) * (n - 1)
           : Math.floor(baseTicks / n))
         : undefined,
+      // 多步均分整轮 usage 时标 prorated，避免下游拿均分 token/真耗时算出假 TPS
+      ...(n > 1 ? { prorated: true } : {}),
     };
   }
 }

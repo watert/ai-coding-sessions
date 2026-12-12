@@ -212,7 +212,7 @@ export function convertGrokMessage(msg: GrokMessageItem, sessionId: string): Uni
     tokens: (() => {
       const ctx = msg.contextTokens ?? 0;
       if (msg.realUsage) {
-        const { input, output, cached, reasoning } = msg.realUsage;
+        const { input, output, cached, reasoning, prorated } = msg.realUsage;
         const total = input + output + cached;
         return {
           total,
@@ -220,6 +220,7 @@ export function convertGrokMessage(msg: GrokMessageItem, sessionId: string): Uni
           output,
           reasoning,
           cache: { read: cached, write: 0 },
+          ...(prorated === true ? { prorated: true } : {}),
           // context.total 优先窗口快照；分项用本步计费（窗口 cache 占比未知）
           context: {
             total: ctx || (input + cached),
