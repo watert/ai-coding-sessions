@@ -1011,6 +1011,21 @@ function extractTextFromContent(content: unknown[]): string {
 }
 
 /**
+ * 剥掉 kimi harness 注入到 user prompt 头部的 <git-context> 块。
+ * subagent 首条 prompt(system_trigger) = git 快照 + 父 agent 下发的任务正文，
+ * 不剥的话列表预览/标题只剩「Working directory: …」这类噪音，看不出在干嘛。
+ */
+const GIT_CONTEXT_BLOCK = /<\s*git-context\s*>[\s\S]*?<\s*\/\s*git-context\s*>/gi;
+const GIT_CONTEXT_TAIL = /<\s*git-context\s*>[\s\S]*$/i;
+
+export function stripKimiPromptInjection(text: string): string {
+  if (!text) return '';
+  let out = text.replace(GIT_CONTEXT_BLOCK, '');
+  out = out.replace(GIT_CONTEXT_TAIL, '');
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
  * wire 里 content.part 是流式 delta (常见 1~20 字), 不是完整段落.
  * 连续同类型必须拼接; 各成一块再用 \n join 会在 web markdown 里炸出假换行.
  */
@@ -1167,18 +1182,22 @@ export async function listKimiCodeMessages(params: {
       );
       if (okUser) {
         const origin = msg?.origin?.kind === 'user' ? classifyKimiUserQueueOrigin(events, i) : undefined;
-        messages.push({
-          // 稳定 uuid：轮询重拉 detail 时保持一致，避免前端消息 id 漂移
-          uuid: `kimi-user-${(event as any).time || 'append'}`,
-          sessionId: messageSessionId,
-          role: 'user',
-          timestamp: (event as any).time || Date.now(),
-          text: extractTextFromContent(msg.content),
-          thinking: undefined,
-          toolCalls: [],
-          cwd: undefined,
-          ...(origin ? { origin } : {}),
-        });
+        const text = stripKimiPromptInjection(extractTextFromContent(msg.content));
+        // 纯 harness 注入（剥完只剩空）不算一轮用户输入，丢掉避免污染 prompts 与计数
+        if (text) {
+          messages.push({
+            // 稳定 uuid：轮询重拉 detail 时保持一致，避免前端消息 id 漂移
+            uuid: `kimi-user-${(event as any).time || 'append'}`,
+            sessionId: messageSessionId,
+            role: 'user',
+            timestamp: (event as any).time || Date.now(),
+            text,
+            thinking: undefined,
+            toolCalls: [],
+            cwd: undefined,
+            ...(origin ? { origin } : {}),
+          });
+        }
       }
     }
   }
@@ -1191,16 +1210,19 @@ export async function listKimiCodeMessages(params: {
         const okPrompt = e.origin?.kind === 'user' || !e.origin?.kind
           || (isSubagentWire && (e.origin?.kind === 'system_trigger' || e.origin?.name === 'subagent'));
         if (okPrompt) {
-          messages.push({
-            // 稳定 uuid：轮询重拉 detail 时保持一致
-            uuid: `kimi-user-${e.time || 'prompt'}`,
-            sessionId: messageSessionId,
-            role: 'user',
-            timestamp: e.time || Date.now(),
-            text: extractTextFromContent(e.input),
-            thinking: undefined,
-            toolCalls: [],
-          });
+          const text = stripKimiPromptInjection(extractTextFromContent(e.input));
+          if (text) {
+            messages.push({
+              // 稳定 uuid：轮询重拉 detail 时保持一致，避免前端消息 id 漂移
+              uuid: `kimi-user-${e.time || 'prompt'}`,
+              sessionId: messageSessionId,
+              role: 'user',
+              timestamp: e.time || Date.now(),
+              text,
+              thinking: undefined,
+              toolCalls: [],
+            });
+          }
         }
       }
     }
