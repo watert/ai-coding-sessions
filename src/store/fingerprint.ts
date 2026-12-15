@@ -143,6 +143,10 @@ export function contentFingerprint(session: UnifiedSessionInfo): string {
     session.total_credits || 0,
     JSON.stringify(session.meta || {}),
     JSON.stringify(usage),
+    // diff 统计也是 convert 产物：解析口径变化（如 opencode metadata.files）必须触发重写
+    session.editDiffs
+      ? `${session.editDiffs.filesChanged}/${session.editDiffs.additions}/${session.editDiffs.deletions}`
+      : '',
     // prompts 长度指纹（全文太大，取条数+总长+首尾 hash）
     promptSketch(session),
   ].join('|');

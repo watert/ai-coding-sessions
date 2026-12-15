@@ -112,6 +112,8 @@ export interface V2MessageRow {
   time_created: number;
   time_updated: number;
   data: string;
+  /** 新版 opencode (v2.3+) 把 content[] 拆进 session_part 表，加载时回填到这里 */
+  raw_parts?: V2Content[];
 }
 
 /** 不进入消息时间线的 v2 类型（shell 会话记录 / 元事件），v1 里本就不存在 */
@@ -244,6 +246,40 @@ function lookupV1ToolTimes(sessionId: string): V1ToolTimes {
   return out;
 }
 
+/**
+ * v2 edit/write 的 diff 载荷有三种形态（按 opencode 版本先后）：
+ *   1. metadata.filediff 结构化（v1 迁移进 v2 的数据）
+ *   2. metadata.diff unified diff 文本（2026-09 之前）
+ *   3. metadata.files[].patch unified diff 文本（2026-09-22 起，opencode 不再写 diff）
+ * 统一成 filediff，供 calculateEditDiffs 计数；都没有时返回 null（write 走 input.content 兜底）。
+ */
+function resolveV2Filediff(
+  st: V2Content['state'],
+  filePath: string,
+): { path: string; additions: number; deletions: number } | null {
+  const meta = st?.metadata;
+  const structured = meta?.filediff as { path?: string; additions?: number; deletions?: number } | undefined;
+  if (structured && (typeof structured.additions === 'number' || typeof structured.deletions === 'number')) {
+    return { path: String(structured.path || filePath), additions: structured.additions || 0, deletions: structured.deletions || 0 };
+  }
+  const diff = meta?.diff as string | undefined;
+  if (diff) return { path: filePath, ...parseUnifiedDiff(diff) };
+  const files = meta?.files as Array<{ file?: string; patch?: string }> | undefined;
+  if (Array.isArray(files) && files.length) {
+    let additions = 0;
+    let deletions = 0;
+    for (const f of files) {
+      const p = parseUnifiedDiff(f?.patch);
+      additions += p.additions;
+      deletions += p.deletions;
+    }
+    // 路径以 patch 自报的文件为准（input 偶尔只带 path 别名）
+    const path = String(files[0]?.file || filePath);
+    if (path || additions || deletions) return { path, additions, deletions };
+  }
+  return null;
+}
+
 function normalizeContent(content: V2Content[] | undefined, base: { sessionID: string; messageID: string }, v1Times?: V1ToolTimes): OpenCodePart[] {
   if (!Array.isArray(content)) return [];
   const parts: OpenCodePart[] = [];
@@ -270,8 +306,7 @@ function normalizeContent(content: V2Content[] | undefined, base: { sessionID: s
       const st = c.state || {};
       const t = c.time;
       const filePath = String((st.input as any)?.filePath || (st.input as any)?.path || '');
-      const diff = st.metadata?.diff as string | undefined;
-      const parsed = parseUnifiedDiff(diff);
+      const filediff = resolveV2Filediff(st, filePath);
       parts.push({
         ...common,
         type: 'tool',
@@ -286,11 +321,9 @@ function normalizeContent(content: V2Content[] | undefined, base: { sessionID: s
           ...(st.status === 'error' && st.error != null ? { error: errorText(st.error) } : {}),
           metadata: {
             ...st.metadata,
-            // calculateEditDiffs / deliverable 读结构化 filediff；v2 只有 unified diff 文本
+            // calculateEditDiffs / deliverable 读结构化 filediff
             // （write 无 diff 时只给 path，行数由 calculateEditDiffs 用 input.content 兜底）
-            ...(filePath || diff
-              ? { filediff: { path: filePath, additions: parsed.additions, deletions: parsed.deletions } }
-              : {}),
+            ...(filediff ? { filediff } : {}),
           },
           // v1 ToolState time 在 state.time（start/end），非 part.time。
           // start 只认 ran（真正开跑时刻）：v2 原生的中断/未执行 tool 只有 created + completed、无 ran，
@@ -432,7 +465,9 @@ export function normalizeV2Message(
 
   // ---- assistant ----
   if (row.type !== 'assistant') return null;
-  const content = data.content;
+  // 新版 opencode 行内 content 恒为 []，内容在 session_part 表（已由 loadV2PartsByMessage 回填）
+  const inlineContent = Array.isArray(data.content) ? data.content : [];
+  const content = inlineContent.length > 0 ? inlineContent : (row.raw_parts || []);
   const parts = normalizeContent(content, base, v1Times);
 
   // 解码窗口：v2 text 无 time、tool 有 time（但 tool 不算解码）；reasoning.time + time.streamed 是可靠来源
@@ -551,6 +586,38 @@ function* chunked<T>(items: T[], size: number): Generator<T[]> {
   for (let i = 0; i < items.length; i += size) yield items.slice(i, i + size);
 }
 
+/**
+ * 新版 opencode (v2.3+) 把 assistant content[] 拆成 session_part 行（message_id + ordinal），
+ * session_message.data.content 恒为空数组。老库没有该表 → 返回空 map。
+ */
+function loadV2PartsByMessage(sessionIds: string[]): Map<string, V2Content[]> {
+  const out = new Map<string, V2Content[]>();
+  const db = getOpencodeDb();
+  if (!tableExists(db, 'session_part') || sessionIds.length === 0) return out;
+  for (const chunk of chunked(sessionIds, 400)) {
+    const ph = chunk.map(() => '?').join(',');
+    const rows = db.prepare(`
+      SELECT message_id, data
+      FROM session_part
+      WHERE session_id IN (${ph})
+      ORDER BY message_id ASC, ordinal ASC
+    `).all(...chunk) as Array<{ message_id: string; data: string }>;
+    for (const r of rows) {
+      let part: V2Content;
+      try {
+        part = JSON.parse(r.data) as V2Content;
+      } catch {
+        continue;
+      }
+      if (!part || typeof part !== 'object') continue;
+      const list = out.get(r.message_id);
+      if (list) list.push(part);
+      else out.set(r.message_id, [part]);
+    }
+  }
+  return out;
+}
+
 /** 批量加载 session_message 并按 session 归一化（一次查库，避免 N+1）
  *  @param withV1ToolTimes 补 v1 part 兜底的 tool 耗时（只给 detail / tool-calls 用；list 不需要，省一次全表扫） */
 function loadV2Bundles(sessionIds: string[], withV1ToolTimes = false): Map<string, V2Bundle> {
@@ -558,6 +625,7 @@ function loadV2Bundles(sessionIds: string[], withV1ToolTimes = false): Map<strin
   if (sessionIds.length === 0) return out;
   const db = getOpencodeDb();
   const bySession = new Map<string, V2MessageRow[]>();
+  const partsByMsg = loadV2PartsByMessage(sessionIds);
   for (const chunk of chunked(sessionIds, 400)) {
     const ph = chunk.map(() => '?').join(',');
     const rows = db.prepare(`
@@ -567,6 +635,8 @@ function loadV2Bundles(sessionIds: string[], withV1ToolTimes = false): Map<strin
       ORDER BY session_id ASC, seq ASC
     `).all(...chunk) as V2MessageRow[];
     for (const r of rows) {
+      const rawParts = partsByMsg.get(r.id);
+      if (rawParts?.length) r.raw_parts = rawParts;
       const list = bySession.get(r.session_id);
       if (list) list.push(r);
       else bySession.set(r.session_id, [r]);
@@ -1214,7 +1284,7 @@ interface OcWaitHole extends WaitHole {
 
 function readOcWaitHoles(
   db: ReturnType<typeof getOpencodeDb>,
-  table: 'session_message' | 'part',
+  table: 'session_message' | 'session_part' | 'part',
   ids: string[],
 ): OcWaitHole[] {
   const out: OcWaitHole[] = [];
@@ -1234,7 +1304,19 @@ function readOcWaitHoles(
              json_extract(j.value, '$.time.completed') > json_extract(j.value, '$.time.created')
              OR json_extract(j.value, '$.time.completed') IS NULL
            )`
-      : `SELECT session_id,
+      : table === 'session_part'
+        ? `SELECT session_id,
+             json_extract(data, '$.time.created') AS start,
+             COALESCE(json_extract(data, '$.time.completed'), 0) AS end
+           FROM session_part
+           WHERE session_id IN (${ph}) AND type = 'tool'
+             AND COALESCE(json_extract(data, '$.name'), json_extract(data, '$.tool')) IN ${OC_WAIT_TOOL_SQL}
+             AND json_extract(data, '$.time.created') > 0
+             AND (
+               json_extract(data, '$.time.completed') > json_extract(data, '$.time.created')
+               OR json_extract(data, '$.time.completed') IS NULL
+             )`
+        : `SELECT session_id,
            json_extract(data, '$.state.time.start') AS start,
            COALESCE(json_extract(data, '$.state.time.end'), 0) AS end
          FROM part
@@ -1312,6 +1394,9 @@ export function lookupOpencodeActiveDurations(
       byId.set(row.session_id, list);
     }
     for (const hole of readOcWaitHoles(db, 'session_message', ids)) addHole(hole);
+    if (tableExists(db, 'session_part')) {
+      for (const hole of readOcWaitHoles(db, 'session_part', ids)) addHole(hole);
+    }
   }
   if (tableExists(db, 'message')) {
     const v1Ids = ids.filter((id) => !v2Ids.has(id));

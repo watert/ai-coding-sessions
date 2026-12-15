@@ -23,6 +23,7 @@ import {
   createOpencodeV1LogicalFixture,
   createOpencodeV2SharedFixture,
   createOpencodeV2Fixture,
+  createOpencodeV2PartsFixture,
   SHARED_SESSION_IDS,
   V2_ONLY_SESSIONS,
   BASIC_SESSION_ID,
@@ -32,6 +33,7 @@ import {
   SPAWN_CHILD_ID,
   COMPACT_SESSION_ID,
   ABORT_SESSION_ID,
+  V2_FILES_SESSION_ID,
   MULTI_EXPECT,
   type OcFixture,
 } from './__fixtures__/opencode-v2';
@@ -74,6 +76,7 @@ describe('OpenCode v2 (session_v2 / session_message)', () => {
   let v1: OcFixture;
   let v2: OcFixture;
   let v2WithIdle: OcFixture;
+  let v2Parts: OcFixture;
   let prevDb: string | undefined;
 
   /** 切库：schema 版本缓存在连接上，必须先 close 再 init（用 OPENCODE_DB_PATH 固定路径） */
@@ -90,6 +93,7 @@ describe('OpenCode v2 (session_v2 / session_message)', () => {
     v1 = createOpencodeV1LogicalFixture();
     v2 = createOpencodeV2SharedFixture();
     v2WithIdle = createOpencodeV2Fixture();
+    v2Parts = createOpencodeV2PartsFixture();
   });
 
   afterAll(() => {
@@ -214,6 +218,25 @@ describe('OpenCode v2 (session_v2 / session_message)', () => {
     expect(item.editDiffs.filesChanged).toBe(2);
     // edit 的 +3 行 + write 整文件（input.content 4 行，v1 同口径兜底）
     expect(item.editDiffs.additions).toBe(7);
+  });
+
+  it('v2 metadata.files[].patch（2026-09-22 后新 schema）能算出 diff 行数', async () => {
+    await useDb(v2WithIdle.dbPath);
+    const item = pick(getSessionList().list, V2_FILES_SESSION_ID) as any;
+    // edit1 +3/-1、edit2 +1/-1、write 走 input.content 兜底 +3（a/b/尾换行）
+    expect(item.editDiffs).toEqual({
+      additions: 7,
+      deletions: 2,
+      filesChanged: 3,
+      files: [
+        '/tmp/acs-ocfixture/src/files1.ts',
+        '/tmp/acs-ocfixture/src/files2.ts',
+        '/tmp/acs-ocfixture/docs/files-note.md',
+      ],
+    });
+    const detail = getSessionDetail(V2_FILES_SESSION_ID)!;
+    expect(detail.editDiffs.additions).toBe(7);
+    expect(detail.editDiffs.deletions).toBe(2);
   });
 
   it('aborted 会话：error 归一化后判 aborted（与 v1 一致）', async () => {
@@ -407,5 +430,46 @@ describe('OpenCode v2 (session_v2 / session_message)', () => {
     // 有 v1 盾牌 → 用 v1 的执行窗口；无盾牌 → 不臆测
     expect(partsOf(new Map([['call_x', { start: 1100, end: 1600 }]])).state.time).toEqual({ start: 1100, end: 1600 });
     expect(partsOf().state.time).toBeUndefined();
+  });
+
+  it('新版 opencode（content[] 拆进 session_part 表）：tool 计数 / detail / diff 与旧形态一致', async () => {
+    // 2026-12 起 opencode v2.3+ 的 session_message.data.content 恒为 []，内容在 session_part
+    await useDb(v2.dbPath);
+    const oldList = getSessionList();
+    const oldEdit = getSessionDetail(EDIT_SESSION_ID)!;
+    await useDb(v2Parts.dbPath);
+    const newList = getSessionList();
+    const newEdit = getSessionDetail(EDIT_SESSION_ID)!;
+
+    for (const id of SHARED_SESSION_IDS) {
+      const x = pick(oldList.list, id) as any;
+      const y = pick(newList.list, id) as any;
+      for (const f of ['total_tool_calls', 'total_tool_calls_success', 'total_tool_calls_failed']) {
+        expect(y[f], `${id}.${f}`).toEqual(x[f]);
+      }
+    }
+    const basic = pick(newList.list, BASIC_SESSION_ID) as any;
+    expect(basic.total_tool_calls).toBe(1);
+    expect(newEdit.messages.map((m) => m.parts.length)).toEqual(oldEdit.messages.map((m) => m.parts.length));
+    expect(newEdit.editDiffs).toEqual(oldEdit.editDiffs);
+  });
+
+  it('normalizeV2Messages：行内 content 为空时回退 raw_parts（session_part 回填）', () => {
+    const row: V2MessageRow = {
+      id: 'm1', session_id: 'ses_p', type: 'assistant', seq: 1, time_created: 1000, time_updated: 9000,
+      data: JSON.stringify({
+        time: { created: 1000, completed: 9000 }, finish: 'tool-calls',
+        model: { providerID: 'p', modelID: 'm' }, tokens: { input: 1, output: 1 }, content: [],
+      }),
+      raw_parts: [
+        { type: 'reasoning', text: 'think', time: { created: 1100, completed: 1300 } },
+        { type: 'tool', id: 'c1', name: 'shell', state: { status: 'completed', input: { command: 'ls' } }, time: { created: 1200, ran: 1250, completed: 1700 } },
+      ],
+    };
+    const { messages } = normalizeV2Messages([row]);
+    const parts = messages[0].parts as any[];
+    expect(parts.map((p) => p.type)).toEqual(['reasoning', 'tool']);
+    expect(parts[1].tool).toBe('shell');
+    expect(parts[1].state.time).toEqual({ start: 1250, end: 1700 });
   });
 });

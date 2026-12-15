@@ -47,6 +47,8 @@ type LPart =
     /** v1 结构化 diff；v2 侧改由 diff 文本解析，两者数值必须一致 */
     filediff?: { path: string; additions: number; deletions: number };
     diff?: string;
+    /** v2 新 schema（2026-09-22 起）：metadata.files[].patch，无 metadata.diff */
+    filesPatch?: Array<{ file: string; patch: string }>;
     start?: number;
     end?: number;
     /** task 工具：spawn 出的 child session id（v1 在 state.output 文本里） */
@@ -328,6 +330,53 @@ export const V2_ONLY_SESSIONS: LSession[] = [
       },
     ],
   },
+  {
+    // 2026-09-22 起 opencode 只写 metadata.files[].patch（不再有 metadata.diff）：
+    // 守护「edit 全是 +0/-0」回归
+    id: 'ses_ocfix_v2_files',
+    title: 'Fixture V2 Files Metadata Session',
+    created: T.comp + 3 * H,
+    updated: T.comp + 3 * H + 2000,
+    messages: [
+      { role: 'user', created: T.comp + 3 * H, text: 'rename models' },
+      {
+        role: 'assistant', created: T.comp + 3 * H + 500, completed: T.comp + 3 * H + 2000, model: MODEL, finish: 'stop', cost: 0,
+        tokens: { input: 200, output: 20, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        parts: [
+          {
+            kind: 'tool', tool: 'edit', callID: 'call_files_1', status: 'completed',
+            input: { path: '/tmp/acs-ocfixture/src/files1.ts' },
+            output: 'Edit applied successfully.',
+            filesPatch: [{ file: '/tmp/acs-ocfixture/src/files1.ts', patch: EDIT_DIFF }],
+            start: T.comp + 3 * H + 600, end: T.comp + 3 * H + 900,
+          },
+          {
+            kind: 'tool', tool: 'edit', callID: 'call_files_2', status: 'completed',
+            input: { path: '/tmp/acs-ocfixture/src/files2.ts' },
+            output: 'Edit applied successfully.',
+            filesPatch: [{
+              file: '/tmp/acs-ocfixture/src/files2.ts',
+              patch: [
+                'Index: /tmp/acs-ocfixture/src/files2.ts',
+                '--- /tmp/acs-ocfixture/src/files2.ts',
+                '+++ /tmp/acs-ocfixture/src/files2.ts',
+                '@@ -1,2 +1,2 @@',
+                '-const name = "old";',
+                '+const name = "new";',
+              ].join('\n'),
+            }],
+            start: T.comp + 3 * H + 1000, end: T.comp + 3 * H + 1300,
+          },
+          {
+            kind: 'tool', tool: 'write', callID: 'call_files_write', status: 'completed',
+            input: { filePath: '/tmp/acs-ocfixture/docs/files-note.md', content: 'a\nb\n' },
+            output: 'Wrote file successfully.',
+            start: T.comp + 3 * H + 1400, end: T.comp + 3 * H + 1600,
+          },
+        ],
+      },
+    ],
+  },
 ];
 
 // ==================== 建库：v1 三表 ====================
@@ -471,6 +520,7 @@ function v2AssistantData(msg: LMessage, sessionId: string) {
       };
       if (p.error) st.error = { type: 'tool.error', message: p.error };
       if (p.diff) st.metadata = { diagnostics: {}, diff: p.diff };
+      if (p.filesPatch) st.metadata = { files: p.filesPatch, truncated: false };
       return {
         type: 'tool', name: p.tool, id: p.callID, state: st,
         time: { created: p.start ?? msg.created, completed: p.end ?? (msg.completed ?? msg.created) },
@@ -510,7 +560,7 @@ function v2AssistantData(msg: LMessage, sessionId: string) {
   };
 }
 
-function createV2Db(root: string, sessions: LSession[]): string {
+function createV2Db(root: string, sessions: LSession[], splitParts = false): string {
   const dbPath = path.join(root, 'opencode.db');
   const db = new Database(dbPath, { create: true });
   db.exec(`
@@ -531,6 +581,11 @@ function createV2Db(root: string, sessions: LSession[]): string {
       time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
     );
     CREATE INDEX sm_session_type_seq ON session_message (session_id, type, seq);
+    ${splitParts ? `CREATE TABLE session_part (
+      message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL,
+      call_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+      PRIMARY KEY (message_id, ordinal)
+    );` : ''}
   `);
   createProjectV1Like(db);
 
@@ -543,6 +598,11 @@ function createV2Db(root: string, sessions: LSession[]): string {
   const insertMsg = db.prepare(
     'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
   );
+  const insertPart = splitParts
+    ? db.prepare(
+      'INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    : null;
 
   sessions.forEach((session, i) => {
     // v2 预聚合列：与逐消息求和同源（真实库存在 <5% 历史偏差，见测试报告注释）
@@ -586,8 +646,22 @@ function createV2Db(root: string, sessions: LSession[]): string {
         continue;
       }
       if (msg.compactionSummary) continue; // 已并入 compaction 行
+      const asstData = v2AssistantData(msg, session.id) as { content?: any[] };
+      if (insertPart) {
+        // 新版 opencode 形态：行内 content 留空，part 拆进 session_part
+        const content = asstData.content || [];
+        asstData.content = [];
+        content.forEach((c, k) => {
+          insertPart.run(
+            mid, session.id, k, String(c.type || 'text'), c.id != null ? String(c.id) : null,
+            Number(c.time?.created) || msg.created,
+            Number(c.time?.completed) || msg.completed || msg.created,
+            JSON.stringify(c),
+          );
+        });
+      }
       insertMsg.run(mid, session.id, 'assistant', seq++, msg.created, msg.completed ?? msg.created,
-        JSON.stringify(v2AssistantData(msg, session.id)));
+        JSON.stringify(asstData));
     }
     if (session.idleOutcome) {
       const idleAt = session.idleAt ?? session.updated;
@@ -626,6 +700,12 @@ export function createOpencodeV2SharedFixture(dir?: string): OcFixture {
   return { dir: root, dbPath: createV2Db(root, SHARED_SESSIONS) };
 }
 
+/** v2.3+ 新存储形态（content[] 拆进 session_part 表，行内 content 为空） */
+export function createOpencodeV2PartsFixture(dir?: string): OcFixture {
+  const root = dir || mkFixtureDir('acs-ocfix-v2p-');
+  return { dir: root, dbPath: createV2Db(root, SHARED_SESSIONS, true) };
+}
+
 export const SHARED_SESSION_IDS = SHARED_SESSIONS.map((s) => s.id);
 export const SPAWN_PARENT_ID = 'ses_ocfix_spawn_parent';
 export const SPAWN_CHILD_ID = 'ses_ocfix_spawn_child';
@@ -635,3 +715,4 @@ export const BASIC_SESSION_ID = 'ses_ocfix_basic';
 export const EDIT_SESSION_ID = 'ses_ocfix_edit';
 export const ABORT_SESSION_ID = 'ses_ocfix_abort';
 export const V2_IDLE_SESSION_ID = 'ses_ocfix_v2_idle';
+export const V2_FILES_SESSION_ID = 'ses_ocfix_v2_files';
