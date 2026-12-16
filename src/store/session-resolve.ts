@@ -59,16 +59,34 @@ export function normalizeCwd(input: string, baseCwd: string = process.cwd()): st
   return s;
 }
 
+/**
+ * 会话元数据里存的是「项目路径」而非 CLI 入参：只认绝对路径 / ~/ / 盘符，
+ * 不能把相对项目名（如 housipaya、user-docs）按 process.cwd() 补全，
+ * 否则 --cwd 结果会随调用方所在目录漂移。
+ */
+function normalizeStoredPath(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  const s = input.trim();
+  if (!s) return '';
+  const pathLike =
+    s.startsWith('/') ||
+    s.startsWith('~/') ||
+    s.startsWith('~\\') ||
+    /^[A-Za-z]:[\\/]/.test(s) ||
+    s.startsWith('\\\\');
+  if (!pathLike) return '';
+  // base 用 '/'：绝对路径/展开后的 home 路径不应受 process.cwd() 影响
+  return normalizeCwd(s, '/');
+}
+
 /** session 上可能代表「项目/工作目录」的路径候选 */
 export function sessionPathCandidates(s: UnifiedSessionInfo): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of [s.project_worktree, s.project_name, s.project_id, s.directory]) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
-    const t = raw.trim();
-    // 仅保留像路径的（含 / 或盘符）
-    if (!t.includes('/') && !t.includes('\\') && !/^[A-Za-z]:/.test(t)) continue;
-    const n = normalizeCwd(t);
+    // 仅保留像路径的（绝对路径 / ~/ / 盘符 / UNC）
+    const n = normalizeStoredPath(raw);
     if (!n || seen.has(n)) continue;
     seen.add(n);
     out.push(n);
@@ -90,8 +108,7 @@ export function matchesCwd(
   if (!target) return true;
 
   const projectish = [session.project_worktree, session.project_name, session.project_id]
-    .filter((v): v is string => typeof v === 'string' && !!v.trim())
-    .map((v) => normalizeCwd(v, opts?.baseCwd))
+    .map((v) => normalizeStoredPath(v))
     .filter(Boolean);
 
   for (const n of projectish) {
@@ -99,8 +116,8 @@ export function matchesCwd(
     if (n.startsWith(`${target}/`) || target.startsWith(`${n}/`)) return true;
   }
 
-  if (typeof session.directory === 'string' && session.directory.trim()) {
-    const d = normalizeCwd(session.directory, opts?.baseCwd);
+  const d = normalizeStoredPath(session.directory);
+  if (d) {
     if (d === target) return true;
     if (opts?.includeDirectoryPrefix && (d.startsWith(`${target}/`) || target.startsWith(`${d}/`))) {
       return true;

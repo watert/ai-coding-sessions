@@ -3,8 +3,17 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { UnifiedSessionInfo } from '../sources/types';
-import { parseSessionRefInput, resolveSessionRef } from './session-resolve';
+import {
+  matchesCwd,
+  normalizeCwd,
+  parseSessionRefInput,
+  resolveSessionRef,
+  sessionPathCandidates,
+} from './session-resolve';
 
 function makeSession(
   partial: Partial<UnifiedSessionInfo> & { id: string },
@@ -180,5 +189,119 @@ describe('resolveSessionRef', () => {
       expect(r.session.id).toBe('019f0001-1111-2222-3333-444455556666');
       expect(r.match).toBe('path');
     }
+  });
+});
+
+describe('matchesCwd', () => {
+  test('绝对路径 project_worktree / project_id 与子目录 / worktree 仍匹配', () => {
+    const target = '/Users/waterwu/www/github/housipaya';
+    const s = makeSession({
+      id: 'abs',
+      project_id: target,
+      project_name: 'housipaya',
+      project_worktree: target,
+      directory: '/Users/me/.kimi/sessions/x',
+    });
+    expect(matchesCwd(s, target)).toBe(true);
+    expect(matchesCwd(s, `${target}/moneyspark-server`)).toBe(true);
+    expect(matchesCwd(s, '/Users/waterwu/www/github/other')).toBe(false);
+
+    const sub = makeSession({
+      id: 'sub',
+      project_id: 'opaque-id',
+      project_name: null,
+      project_worktree: `${target}/moneyspark-server`,
+      directory: '/tmp/sessions/sub',
+    });
+    expect(matchesCwd(sub, target)).toBe(true);
+
+    const worktree = makeSession({
+      id: 'wt',
+      project_id: 'opaque-id',
+      project_name: null,
+      project_worktree: '/Users/me/.worktrees/housipaya-fix',
+      directory: '/tmp/sessions/wt',
+    });
+    expect(matchesCwd(worktree, '/Users/me/.worktrees/housipaya-fix')).toBe(true);
+  });
+
+  test('process.cwd() 在 target 内时，相对 project_name 不被解析为他人的项目路径', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-cwd-'));
+    const fakeTarget = path.join(root, 'housipaya');
+    fs.mkdirSync(fakeTarget);
+    const orig = process.cwd();
+    process.chdir(fakeTarget);
+    try {
+      const other = makeSession({
+        id: 'other',
+        project_id: 'user-docs',
+        project_name: 'user-docs',
+        project_worktree: null,
+        directory: '/Users/me/.kimi/sessions/other',
+      });
+      expect(matchesCwd(other, fakeTarget)).toBe(false);
+      expect(matchesCwd(other, fakeTarget, { baseCwd: fakeTarget })).toBe(false);
+
+      const relWithSlash = makeSession({
+        id: 'rel',
+        project_id: 'foo/bar',
+        project_name: 'foo/bar',
+        project_worktree: null,
+        directory: '',
+      });
+      expect(matchesCwd(relWithSlash, fakeTarget)).toBe(false);
+      expect(sessionPathCandidates(other).includes(normalizeCwd('user-docs'))).toBe(false);
+
+      const abs = makeSession({
+        id: 'abs',
+        project_id: fakeTarget,
+        project_name: null,
+        project_worktree: fakeTarget,
+        directory: fakeTarget,
+      });
+      expect(matchesCwd(abs, fakeTarget)).toBe(true);
+    } finally {
+      process.chdir(orig);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('~/ 项目路径与 directory exact / 可选前缀匹配保留', () => {
+    const homeProject = normalizeCwd('~/www/github/housipaya');
+    const s = makeSession({
+      id: 'home',
+      project_id: '~/www/github/housipaya',
+      project_name: null,
+      project_worktree: null,
+      directory: '~/sessions/x',
+    });
+    expect(matchesCwd(s, homeProject)).toBe(true);
+    expect(matchesCwd(s, normalizeCwd('~/www/github'))).toBe(true);
+    expect(matchesCwd(s, normalizeCwd('~/sessions/x'))).toBe(true);
+    expect(matchesCwd(s, normalizeCwd('~/sessions'))).toBe(false);
+    expect(matchesCwd(s, normalizeCwd('~/sessions'), { includeDirectoryPrefix: true })).toBe(true);
+  });
+
+  test('sessionPathCandidates 只保留绝对路径 / ~/ / 盘符', () => {
+    const relOnly = makeSession({
+      id: 'rel-only',
+      project_id: 'user-docs',
+      project_name: 'housipaya',
+      project_worktree: null,
+      directory: '',
+    });
+    expect(sessionPathCandidates(relOnly)).toEqual([]);
+
+    const mixed = makeSession({
+      id: 'mixed',
+      project_id: 'opaque-id',
+      project_name: 'housipaya',
+      project_worktree: '/Users/waterwu/www/github/housipaya',
+      directory: '~/sessions/x',
+    });
+    expect(sessionPathCandidates(mixed)).toEqual([
+      '/Users/waterwu/www/github/housipaya',
+      normalizeCwd('~/sessions/x'),
+    ]);
   });
 });
