@@ -145,6 +145,12 @@ export const AI_MODEL_PRICING_TABLE: ModelPricing[] = [
     priceCurrency: 'CNY', inputPrice: 2, outputPrice: 8, cacheReadPrice: 0.04,
   },
   {
+    // OpenCode Go fast 档 list 价是官方原价 2 倍（$0.60/$2.40/$0.012），
+    // 再乘 Go 该模型 payRatio 0.5 后 ≈ 官方原价；勿套 deepseek-v4-flash，否则折后只剩官方 5 折。
+    id: "deepseek-v4.1-flash-fast-go", name: "DeepSeek V4.1 Flash Fast (Go)", totalContext: "1M", maxOutput: "384K",
+    priceCurrency: 'USD', inputPrice: 0.60, outputPrice: 2.40, cacheReadPrice: 0.012,
+  },
+  {
     id: "deepseek-v4-pro", name: "DeepSeek V4 Pro（原价）", totalContext: "1M", maxOutput: "384K",
     // 高峰时段价（输入未命中 9.0 / 输出 27.0 / 缓存命中 0.30）
     priceCurrency: 'CNY', inputPrice: 9, outputPrice: 27, cacheReadPrice: 0.30,
