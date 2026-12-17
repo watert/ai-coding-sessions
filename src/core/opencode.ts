@@ -893,11 +893,13 @@ export function enrichTokenTrendsWithCost(
         const modelOnly = (modelID.split('/').pop() || modelID).toLowerCase();
         const ctx = tok.input + tok.cacheRead;
 
+        const msgTs = msg.info.time?.created;
+
         if (pricing) {
           delta = addTrendCost(
             delta,
             costResultToTrend(
-              calculateCost(pricing, tok.input, tok.output, tok.cacheRead, tok.cacheWrite, ctx, usdToCnyRate),
+              calculateCost(pricing, tok.input, tok.output, tok.cacheRead, tok.cacheWrite, ctx, usdToCnyRate, msgTs),
             ),
           );
           return;
@@ -923,7 +925,7 @@ export function enrichTokenTrendsWithCost(
         delta = addTrendCost(
           delta,
           costResultToTrend(
-            calculateCost(eff, tok.input, tok.output, tok.cacheRead, tok.cacheWrite, ctx, usdToCnyRate),
+            calculateCost(eff, tok.input, tok.output, tok.cacheRead, tok.cacheWrite, ctx, usdToCnyRate, msgTs),
           ),
         );
       });

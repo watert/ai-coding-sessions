@@ -35,6 +35,7 @@ export function extractUsageByModel(session: UnifiedSessionInfo): UsageByModelEn
         cache_write: cacheWrite,
         reasoning: m.reasoning,
         tokens: m.tokens ?? (m.input || 0) + (m.output || 0) + cacheRead + cacheWrite,
+        ...(m.offpeak ? { offpeak: m.offpeak } : {}),
       };
     });
   if (fromSource.length) return fromSource;
@@ -62,6 +63,15 @@ export function extractUsageByModel(session: UnifiedSessionInfo): UsageByModelEn
       cur.cache_read += m.cacheRead || 0;
       cur.cache_write += m.cacheWrite || 0;
       cur.tokens = (cur.tokens || 0) + (m.tokens || 0);
+      if (m.offpeak) {
+        if (!cur.offpeak) {
+          cur.offpeak = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+        }
+        cur.offpeak.input += m.offpeak.input || 0;
+        cur.offpeak.output += m.offpeak.output || 0;
+        cur.offpeak.cacheRead += m.offpeak.cacheRead || 0;
+        cur.offpeak.cacheWrite += m.offpeak.cacheWrite || 0;
+      }
       map.set(key, cur);
     }
   }

@@ -2,6 +2,7 @@
  * Session 跨天活动：按 message 时间切日 usage，供日统计/趋势使用
  */
 import dayjs from 'dayjs';
+import { isOffPeakTime, type TokenUsageBreakdown } from '../core/model-pricing';
 import {
   calculateMessageCost,
   extractMessagePricingInput,
@@ -17,6 +18,8 @@ export interface UsageByDayModel {
   cacheWrite: number;
   usd: number;
   cny: number;
+  /** 低谷时段 token 分量（供峰谷分时定价现算） */
+  offpeak?: TokenUsageBreakdown;
 }
 
 export interface UsageByDay {
@@ -93,10 +96,12 @@ export function buildActivitySpan(
     let usd = 0;
     let cny = 0;
     if (msg.modelID) {
-      const cost = calculateMessageCost(msg);
+      const cost = calculateMessageCost({ ...msg, timestamp: ts });
       usd = cost.totalCost;
       cny = cost.cny;
     }
+
+    const offPeak = isOffPeakTime(ts);
 
     let dayAgg = byDay.get(day);
     if (!dayAgg) {
@@ -122,6 +127,7 @@ export function buildActivitySpan(
         cacheWrite: 0,
         usd: 0,
         cny: 0,
+        offpeak: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       };
       m.tokens += tokenSum;
       m.input += inTokens;
@@ -130,6 +136,12 @@ export function buildActivitySpan(
       m.cacheWrite += cw;
       m.usd += usd;
       m.cny += cny;
+      if (offPeak && m.offpeak) {
+        m.offpeak.input += inTokens;
+        m.offpeak.output += outTokens;
+        m.offpeak.cacheRead += cr;
+        m.offpeak.cacheWrite += cw;
+      }
       dayAgg.byModel.set(key, m);
     }
   }

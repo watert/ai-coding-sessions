@@ -40,7 +40,7 @@ import { checkSessionStatus } from './opencode';
 import { syncDur } from '../lib/sync-logger';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage, UserQueueOrigin } from './types';
-import { normalizeThinkingEffort, type BashSignals } from '../core';
+import { isOffPeakTime, normalizeThinkingEffort, type BashSignals, type TokenUsageBreakdown } from '../core';
 import { classifyBashCommands, extractBashCommands, EMPTY_BASH_SIGNALS } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
 import {
@@ -635,6 +635,7 @@ async function getPiSessionStats(
       cache_write: number;
       reasoning?: number;
       tokens?: number;
+      offpeak?: TokenUsageBreakdown;
     }>;
   };
   unifiedMessages: UnifiedMessage[];
@@ -703,6 +704,7 @@ async function getPiSessionStats(
         cache_write: number;
         reasoning?: number;
         tokens?: number;
+        offpeak?: TokenUsageBreakdown;
       }>;
     } = { ...emptyStats };
     stats.total_messages = messages.length;
@@ -718,6 +720,7 @@ async function getPiSessionStats(
       cache_read: number;
       cache_write: number;
       reasoning: number;
+      offpeak: TokenUsageBreakdown;
     }>();
     const textParts: any[] = [];
     const userTextParts: any[] = [];
@@ -758,12 +761,23 @@ async function getPiSessionStats(
           cache_read: 0,
           cache_write: 0,
           reasoning: 0,
+          offpeak: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         };
-        cur.input += um.info.tokens?.input || 0;
-        cur.output += um.info.tokens?.output || 0;
-        cur.cache_read += um.info.tokens?.cache?.read || 0;
-        cur.cache_write += um.info.tokens?.cache?.write || 0;
+        const msgIn = um.info.tokens?.input || 0;
+        const msgOut = um.info.tokens?.output || 0;
+        const msgCr = um.info.tokens?.cache?.read || 0;
+        const msgCw = um.info.tokens?.cache?.write || 0;
+        cur.input += msgIn;
+        cur.output += msgOut;
+        cur.cache_read += msgCr;
+        cur.cache_write += msgCw;
         cur.reasoning += um.info.tokens?.reasoning || 0;
+        if (created > 0 && isOffPeakTime(created)) {
+          cur.offpeak.input += msgIn;
+          cur.offpeak.output += msgOut;
+          cur.offpeak.cacheRead += msgCr;
+          cur.offpeak.cacheWrite += msgCw;
+        }
         modelUsage.set(key, cur);
       }
 
@@ -867,6 +881,7 @@ async function getPiSessionStats(
       cache_write: v.cache_write,
       reasoning: v.reasoning,
       tokens: v.input + v.output + v.cache_read + v.cache_write,
+      offpeak: v.offpeak,
     }));
 
     const timingSummary = summarizeTimingLists(timingLists);

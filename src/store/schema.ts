@@ -5,6 +5,8 @@
  *   （tool-calls --build / skill-reads --build / texts --build 按需构建）
  */
 
+import type { TokenUsageBreakdown } from '../core/model-pricing';
+
 export const SCHEMA_VERSION = 11;
 
 /** sessions / prompts / usage_by_day / schema_meta */
@@ -166,6 +168,8 @@ export interface UsageByModelEntry {
   cache_write: number;
   reasoning?: number;
   tokens?: number;
+  /** 低谷时段 token 分量（北京时间工作日 09-12 / 14-18 之外） */
+  offpeak?: TokenUsageBreakdown;
 }
 
 export interface SessionPromptRow {

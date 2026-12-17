@@ -1077,6 +1077,7 @@ export function buildOpencodeListPost(input: OpencodeListPostInput): OpencodeLis
       providerID: s.providerID,
       modelID: s.modelID!,
       tokens: { input: s.input, output: s.output + s.reasoning, cacheRead: s.cacheRead, cacheWrite: s.cacheWrite },
+      timestamp: s.created || undefined,
     }));
 
   const fallbackLast = input.sessionUpdated || Date.now();
@@ -1795,6 +1796,7 @@ export function getSessionDetail(sessionId: string): OpenCodeSessionExport | nul
         cacheRead: m.info.tokens?.cache?.read || 0,
         cacheWrite: m.info.tokens?.cache?.write || 0,
       },
+      timestamp: m.info.time?.created || undefined,
     }));
   const pricing = calculateSessionPricing(pricingInputs);
 

@@ -4,7 +4,7 @@
 
 import type { OpenCodeMessage } from './opencode';
 import type { SessionPricing } from '../pricing';
-import type { BashSignals, DeliverableSignals } from '../core';
+import type { BashSignals, DeliverableSignals, TokenUsageBreakdown } from '../core';
 
 /**
  * 统一的 Session 信息 (基于 OpenCode 协议，添加 source 字段)
@@ -152,6 +152,8 @@ export interface UnifiedSessionInfo {
       cacheWrite: number;
       usd: number;
       cny: number;
+      /** 低谷时段 token 分量（北京时间工作日 09-12 / 14-18 之外） */
+      offpeak?: TokenUsageBreakdown;
     }>;
   }>;
 
@@ -171,6 +173,8 @@ export interface UnifiedSessionInfo {
     cacheWrite?: number;
     reasoning?: number;
     tokens?: number;
+    /** 低谷时段 token 分量（供峰谷分时定价精确现算） */
+    offpeak?: TokenUsageBreakdown;
   }>;
 
   source: 'claude' | 'opencode' | 'kimi' | 'grok' | 'codex' | 'zcode' | 'workbuddy' | 'cursor' | 'pi' | 'dsh' | 'mmx' | 'qoder' | 'doubao' | 'antigravity'; // 数据来源标识

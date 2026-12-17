@@ -21,7 +21,7 @@ import {
 import { checkSessionStatus } from './opencode';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage, UserQueueOrigin } from './types';
-import type { BashSignals } from '../core';
+import { isOffPeakTime, type BashSignals, type TokenUsageBreakdown } from '../core';
 import { classifyBashCommands, extractBashCommands } from './bash-signals';
 import { inferDeliverableSignals } from './deliverable-signals';
 import { maxContextFromUnifiedMessages, sanitizeUserTextParts, buildLastTokenInfo, thinkingEffortFields } from './utils';
@@ -449,6 +449,7 @@ function collectStats(messages: UnifiedMessage[]): {
   usage_by_model?: Array<{
     provider: string; model: string; modelKey?: string;
     input: number; output: number; cache_read: number; cache_write: number; reasoning?: number; tokens?: number;
+    offpeak?: TokenUsageBreakdown;
   }>;
 } {
   const stats = {
@@ -474,6 +475,7 @@ function collectStats(messages: UnifiedMessage[]): {
   const modelUsage = new Map<string, {
     provider: string; model: string; input: number; output: number;
     cache_read: number; cache_write: number; reasoning: number;
+    offpeak: TokenUsageBreakdown;
   }>();
   const textParts: any[] = [];
   const userTextParts: any[] = [];
@@ -505,12 +507,23 @@ function collectStats(messages: UnifiedMessage[]): {
       const cur = modelUsage.get(key) || {
         provider: providerID || 'unknown', model: modelID,
         input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0,
+        offpeak: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       };
-      cur.input += um.info.tokens?.input || 0;
-      cur.output += um.info.tokens?.output || 0;
-      cur.cache_read += um.info.tokens?.cache?.read || 0;
-      cur.cache_write += um.info.tokens?.cache?.write || 0;
+      const msgIn = um.info.tokens?.input || 0;
+      const msgOut = um.info.tokens?.output || 0;
+      const msgCr = um.info.tokens?.cache?.read || 0;
+      const msgCw = um.info.tokens?.cache?.write || 0;
+      cur.input += msgIn;
+      cur.output += msgOut;
+      cur.cache_read += msgCr;
+      cur.cache_write += msgCw;
       cur.reasoning += um.info.tokens?.reasoning || 0;
+      if (created > 0 && isOffPeakTime(created)) {
+        cur.offpeak.input += msgIn;
+        cur.offpeak.output += msgOut;
+        cur.offpeak.cacheRead += msgCr;
+        cur.offpeak.cacheWrite += msgCw;
+      }
       modelUsage.set(key, cur);
     }
     const texts = (um.parts || [])
@@ -571,6 +584,7 @@ function collectStats(messages: UnifiedMessage[]): {
       provider: v.provider, model: v.model, modelKey: k,
       input: v.input, output: v.output, cache_read: v.cache_read, cache_write: v.cache_write,
       reasoning: v.reasoning, tokens: v.input + v.output + v.cache_read + v.cache_write,
+      offpeak: v.offpeak,
     })),
     ...summarizeTimingLists(timingLists),
     total_user_messages: userParts.length || stats.total_user_messages,

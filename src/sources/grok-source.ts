@@ -41,8 +41,8 @@ import {
   type SessionPricingDetail,
 } from '../pricing';
 import { getUsdToCnyRate } from '../pricing';
-import type { TokenTrendPoint } from '../core';
-import { groupMessagesByUser } from '../core';
+import type { TokenTrendPoint, TokenUsageBreakdown } from '../core';
+import { groupMessagesByUser, isOffPeakTime } from '../core';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage, UserQueueOrigin } from './types';
 import { inferDeliverableSignals } from './deliverable-signals';
 import { classifyBashCommands, extractBashCommands } from './bash-signals';
@@ -469,6 +469,7 @@ export function costGrokUsageSlice(opts: {
   cacheRead: number;
   costUsdTicks?: number | null;
   modelCalls?: number;
+  timestamp?: number;
 }): GrokSliceCost {
   const modelCalls = Math.max(1, opts.modelCalls || 1);
   const prompt = (opts.input || 0) + (opts.cacheRead || 0);
@@ -483,6 +484,7 @@ export function costGrokUsageSlice(opts: {
       cacheWrite: 0,
     },
     contextTokens: avgPrompt,
+    timestamp: opts.timestamp,
   });
 
   const ticksUsd = ticksToUsd(opts.costUsdTicks);
@@ -535,6 +537,7 @@ function pricingFromGrokRealUsage(usage: GrokSessionUsageSummary): SessionPricin
     cacheRead: number,
     costUsdTicks?: number | null,
     modelCalls?: number,
+    timestamp?: number,
   ) => {
     const cost = costGrokUsageSlice({
       modelId,
@@ -543,6 +546,7 @@ function pricingFromGrokRealUsage(usage: GrokSessionUsageSummary): SessionPricin
       cacheRead,
       costUsdTicks,
       modelCalls,
+      timestamp,
     });
     const key = `xai/${modelId}`;
     const existing = byModel.get(key);
@@ -576,6 +580,7 @@ function pricingFromGrokRealUsage(usage: GrokSessionUsageSummary): SessionPricin
   const turns = usage.real?.turns || [];
   if (turns.length > 0) {
     for (const turn of turns) {
+      const turnTs = grokTsToMs(turn.timestamp);
       const models = Object.entries(turn.modelUsage || {});
       if (models.length > 0) {
         for (const [mid, mu] of models) {
@@ -583,13 +588,13 @@ function pricingFromGrokRealUsage(usage: GrokSessionUsageSummary): SessionPricin
           const input = Math.max(0, (mu.inputTokens || 0) - cacheRead);
           const output = mu.outputTokens || 0;
           const modelId = normalizeGrokModelId(mid) || mid;
-          pushDetail(modelId, input, output, cacheRead, mu.costUsdTicks, mu.modelCalls);
+          pushDetail(modelId, input, output, cacheRead, mu.costUsdTicks, mu.modelCalls, turnTs);
         }
       } else {
         const cacheRead = turn.cachedReadTokens || 0;
         const input = Math.max(0, (turn.inputTokens || 0) - cacheRead);
         const output = turn.outputTokens || 0;
-        pushDetail('unknown', input, output, cacheRead, turn.costUsdTicks, turn.modelCalls);
+        pushDetail('unknown', input, output, cacheRead, turn.costUsdTicks, turn.modelCalls, turnTs);
       }
     }
   } else {
@@ -825,6 +830,7 @@ type DayModelAgg = {
   cacheWrite: number;
   usd: number;
   cny: number;
+  offpeak: TokenUsageBreakdown;
 };
 
 /**
@@ -873,6 +879,7 @@ export function buildUsageByDayFromGrokRealUsage(
     cacheRead: number,
     costUsdTicks?: number | null,
     modelCalls?: number,
+    turnMs?: number,
   ) => {
     const modelKey = `xai/${modelId}`;
     const cost = costGrokUsageSlice({
@@ -882,6 +889,7 @@ export function buildUsageByDayFromGrokRealUsage(
       cacheRead,
       costUsdTicks,
       modelCalls,
+      timestamp: turnMs,
     });
     const tokens = input + output + cacheRead;
     const usd = cost.usd;
@@ -901,6 +909,7 @@ export function buildUsageByDayFromGrokRealUsage(
       cacheWrite: 0,
       usd: 0,
       cny: 0,
+      offpeak: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
     m.tokens += tokens;
     m.input += input;
@@ -908,11 +917,17 @@ export function buildUsageByDayFromGrokRealUsage(
     m.cacheRead += cacheRead;
     m.usd += usd;
     m.cny += cny;
+    if (turnMs && turnMs > 0 && isOffPeakTime(turnMs)) {
+      m.offpeak.input += input;
+      m.offpeak.output += output;
+      m.offpeak.cacheRead += cacheRead;
+    }
     day.byModel.set(modelKey, m);
   };
 
   for (const turn of real.turns || []) {
-    const date = dayjs(grokTsToMs(turn.timestamp, fallbackMs)).format('YYYY-MM-DD');
+    const turnMs = grokTsToMs(turn.timestamp, fallbackMs);
+    const date = dayjs(turnMs).format('YYYY-MM-DD');
     const day = ensureDay(date);
     const models = Object.entries(turn.modelUsage || {});
 
@@ -922,13 +937,13 @@ export function buildUsageByDayFromGrokRealUsage(
         const input = Math.max(0, (mu.inputTokens || 0) - cacheRead);
         const output = mu.outputTokens || 0;
         const modelId = normalizeGrokModelId(mid) || mid;
-        addModel(day, modelId, input, output, cacheRead, mu.costUsdTicks, mu.modelCalls);
+        addModel(day, modelId, input, output, cacheRead, mu.costUsdTicks, mu.modelCalls, turnMs);
       }
     } else {
       const cacheRead = turn.cachedReadTokens || 0;
       const input = Math.max(0, (turn.inputTokens || 0) - cacheRead);
       const output = turn.outputTokens || 0;
-      addModel(day, 'unknown', input, output, cacheRead, turn.costUsdTicks, turn.modelCalls);
+      addModel(day, 'unknown', input, output, cacheRead, turn.costUsdTicks, turn.modelCalls, turnMs);
     }
   }
 

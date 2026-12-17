@@ -4,10 +4,26 @@
  * 缓存链路不固化 session.pricing；API 层可基于 usage_by_model 现算。
  */
 
+import type { TokenUsageBreakdown } from './core/model-pricing';
+
 export interface SessionPricing {
   usd: number;
   cny: number;
   details?: SessionPricingDetail[];
+}
+
+/** 峰谷分时模型的低谷分量明细（仅 offPeakMultiplier 生效的模型产出；高峰 = 总量 − offpeak） */
+export interface OffPeakPricingSplit {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  usd: number;
+  cny: number;
+  inputCost?: number;
+  outputCost?: number;
+  cacheReadCost?: number;
+  cacheWriteCost?: number;
 }
 
 export interface SessionPricingDetail {
@@ -23,6 +39,8 @@ export interface SessionPricingDetail {
   outputCost?: number;
   cacheReadCost?: number;
   cacheWriteCost?: number;
+  /** 仅峰谷分时定价模型存在：低谷分量 token 与成本，供 token-stats 拆 peak / off-peak 两行 */
+  offpeak?: OffPeakPricingSplit;
 }
 
 export interface MessagePricingInput {
@@ -41,6 +59,10 @@ export interface MessagePricingInput {
    * 勿把 turn 累加 token 当单次 prompt。
    */
   contextTokens?: number;
+  /** 消息时间戳（ms），供峰谷分时定价模型判定高峰/低谷 */
+  timestamp?: number;
+  /** 聚合用量的低谷分量（缓存现算路径按峰/谷精确拆分） */
+  offpeak?: Partial<TokenUsageBreakdown> | null;
 }
 
 export type MessageCostResult = {
@@ -98,6 +120,7 @@ export function extractMessagePricingInput(msg: any): MessagePricingInput | null
   const providerID = info.model?.providerID || info.providerID;
   const modelID = info.model?.modelID || info.modelID;
   if (!modelID) return null;
+  const timestamp = info.time?.created ?? info.time?.start;
   return {
     providerID,
     modelID,
@@ -109,6 +132,7 @@ export function extractMessagePricingInput(msg: any): MessagePricingInput | null
       total: tokens.total,
     },
     contextTokens: info.tokens?.context?.total,
+    ...(typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0 ? { timestamp } : {}),
   };
 }
 

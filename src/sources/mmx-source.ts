@@ -27,7 +27,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { normalizeThinkingEffort } from '../core';
+import { isOffPeakTime, normalizeThinkingEffort, type TokenUsageBreakdown } from '../core';
 import {
   listMmxCodeSessions,
   readMmxMessagesWithLocators,
@@ -448,6 +448,7 @@ async function getMmxSessionStats(
       cache_write: number;
       reasoning?: number;
       tokens?: number;
+      offpeak?: TokenUsageBreakdown;
     }>;
   };
   unifiedMessages: UnifiedMessage[];
@@ -498,6 +499,7 @@ async function getMmxSessionStats(
         cache_write: number;
         reasoning?: number;
         tokens?: number;
+        offpeak?: TokenUsageBreakdown;
       }>;
     } = { ...emptyStats };
     stats.total_messages = messages.length;
@@ -513,6 +515,7 @@ async function getMmxSessionStats(
       cache_read: number;
       cache_write: number;
       reasoning: number;
+      offpeak: TokenUsageBreakdown;
     }>();
     const textParts: any[] = [];
     const userTextParts: any[] = [];
@@ -552,12 +555,23 @@ async function getMmxSessionStats(
           cache_read: 0,
           cache_write: 0,
           reasoning: 0,
+          offpeak: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         };
-        cur.input += um.info.tokens?.input || 0;
-        cur.output += um.info.tokens?.output || 0;
-        cur.cache_read += um.info.tokens?.cache?.read || 0;
-        cur.cache_write += um.info.tokens?.cache?.write || 0;
+        const msgIn = um.info.tokens?.input || 0;
+        const msgOut = um.info.tokens?.output || 0;
+        const msgCr = um.info.tokens?.cache?.read || 0;
+        const msgCw = um.info.tokens?.cache?.write || 0;
+        cur.input += msgIn;
+        cur.output += msgOut;
+        cur.cache_read += msgCr;
+        cur.cache_write += msgCw;
         cur.reasoning += um.info.tokens?.reasoning || 0;
+        if (created > 0 && isOffPeakTime(created)) {
+          cur.offpeak.input += msgIn;
+          cur.offpeak.output += msgOut;
+          cur.offpeak.cacheRead += msgCr;
+          cur.offpeak.cacheWrite += msgCw;
+        }
         modelUsage.set(key, cur);
       }
 
@@ -617,6 +631,7 @@ async function getMmxSessionStats(
       cache_write: v.cache_write,
       reasoning: v.reasoning,
       tokens: v.input + v.output + v.cache_read + v.cache_write,
+      offpeak: v.offpeak,
     }));
 
     // userParts 过滤（截断 prompt 不算重复）

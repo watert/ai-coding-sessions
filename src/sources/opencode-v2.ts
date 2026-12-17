@@ -1128,6 +1128,7 @@ export function getSessionDetailV2(sessionId: string): OpenCodeSessionExport | n
         cacheRead: m.info.tokens?.cache?.read || 0,
         cacheWrite: m.info.tokens?.cache?.write || 0,
       },
+      timestamp: m.info.time?.created || undefined,
     }));
 
   return {

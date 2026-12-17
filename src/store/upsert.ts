@@ -179,6 +179,7 @@ export function upsertSession(
           cache_read: m.cacheRead || 0,
           cache_write: m.cacheWrite || 0,
           tokens: m.tokens || 0,
+          ...(m.offpeak ? { offpeak: m.offpeak } : {}),
         };
       });
       insDay.run(

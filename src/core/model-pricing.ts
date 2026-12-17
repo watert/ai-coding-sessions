@@ -10,6 +10,14 @@ export interface ModelPriceTier {
   inputAudioPrice?: number; audioCachePrice?: number;
 }
 
+/** 分项 token 明细（供峰谷拆分等场景复用） */
+export interface TokenUsageBreakdown {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
 export interface ModelPricing {
   id: string; name: string; totalContext: string; maxOutput: string;
   inputPrice: number; outputPrice: number;
@@ -17,6 +25,11 @@ export interface ModelPricing {
   inputAudioPrice?: number; audioCachePrice?: number;
   priceCurrency?: 'USD' | 'CNY';
   prices?: ModelPriceTier[];
+  /**
+   * 峰谷分时定价：空闲/低谷时段相对高峰价的倍率（如 0.5 = 低谷半价）。
+   * 时段规则见 isOffPeakTime（北京时间工作日 09:00-12:00 / 14:00-18:00 为高峰，其余含周末为低谷）。
+   */
+  offPeakMultiplier?: number;
 }
 
 export interface CostResult {
@@ -139,10 +152,16 @@ export const AI_MODEL_PRICING_TABLE: ModelPricing[] = [
     priceCurrency: 'CNY', inputPrice: 2, outputPrice: 3, cacheReadPrice: 0.2,
   },
   {
-    // DeepSeek flash 家族统一价：官方低峰 0.15/0.6/0.003 USD ×2(高峰)、抹零头 → 2/8/0.04 CNY
-    // 该条目同时承接 deepseek-flash 新 id / v4-flash / v4.1-flash / vision-exp 等变体
+    // DeepSeek V4 Flash 老版本固定价（2/8/0.04 CNY）；不含峰谷分时
     id: "deepseek-v4-flash", name: "DeepSeek V4 Flash", totalContext: "1M", maxOutput: "384K",
     priceCurrency: 'CNY', inputPrice: 2, outputPrice: 8, cacheReadPrice: 0.04,
+  },
+  {
+    // DeepSeek V4.1 Flash 官方峰谷分时人民币价（2026-09-10 起）：
+    // 高峰（北京时间工作日 09:00-12:00 / 14:00-18:00）2/8/0.04 CNY，低谷（其余含周末）半价 1/4/0.02 CNY
+    id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", totalContext: "1M", maxOutput: "384K",
+    priceCurrency: 'CNY', inputPrice: 2, outputPrice: 8, cacheReadPrice: 0.04,
+    offPeakMultiplier: 0.5,
   },
   {
     // OpenCode Go fast 档 list 价是官方原价 2 倍（$0.60/$2.40/$0.012），
@@ -206,6 +225,36 @@ export function findPriceTier(pricing: ModelPricing, cumulativeContext: number):
   return sorted[sorted.length - 1];
 }
 
+/** 北京时间（UTC+8）毫秒偏移 */
+export const CST_OFFSET_MS = 8 * 3600_000;
+
+/**
+ * 判断时间戳（ms）是否落在 DeepSeek 高峰时段：
+ * 北京时间（UTC+8）周一~周五 [09:00, 12:00) 与 [14:00, 18:00) 为高峰，
+ * 其余时段（午间 12-14、夜间 18-次日09、周六周日全天）为低谷/空闲。
+ * 纯 UTC+8 偏移计算，不依赖运行环境本地时区。
+ */
+export function isDeepSeekPeakTime(timestampMs: number): boolean {
+  if (!Number.isFinite(timestampMs)) return true;
+  const cst = new Date(timestampMs + CST_OFFSET_MS);
+  const day = cst.getUTCDay(); // 0=周日, 6=周六
+  if (day === 0 || day === 6) return false;
+  const hour = cst.getUTCHours();
+  return (hour >= 9 && hour < 12) || (hour >= 14 && hour < 18);
+}
+
+/** 是否落在低谷/空闲时段（高峰的补集） */
+export function isOffPeakTime(timestampMs: number): boolean {
+  return !isDeepSeekPeakTime(timestampMs);
+}
+
+/** 解析给定模型与时间戳对应的峰谷价格倍率（默认 1） */
+export function resolveOffPeakMultiplier(pricing: ModelPricing | undefined, timestampMs?: number): number {
+  if (!pricing?.offPeakMultiplier || pricing.offPeakMultiplier === 1) return 1;
+  if (timestampMs == null || !Number.isFinite(timestampMs)) return 1;
+  return isOffPeakTime(timestampMs) ? pricing.offPeakMultiplier : 1;
+}
+
 /** 将标价货币金额换算为 USD；usdToCnyRate 须与回算 CNY 时一致 */
 function toUSD(amount: number, currency: 'USD' | 'CNY', usdToCnyRate: number): number {
   return currency === 'CNY' ? amount / usdToCnyRate : amount;
@@ -215,25 +264,100 @@ export function calculateCost(
   pricing: ModelPricing, inputTokens: number, outputTokens: number,
   cacheReadTokens: number = 0, cacheWriteTokens: number = 0, cumulativeContext?: number,
   usdToCnyRate: number = USD_TO_CNY_RATE,
+  timestampMs?: number,
 ): CostResult {
   if (!pricing) {
     return { totalCost: 0, inputCost: 0, outputCost: 0, cacheReadCost: 0, cacheWriteCost: 0, tier: {} };
   }
-  const tier = cumulativeContext !== undefined
+  const baseTier = cumulativeContext !== undefined
     ? findPriceTier(pricing, cumulativeContext)
     : {
         currency: pricing.priceCurrency || 'USD', maxContext: Infinity,
         inputPrice: pricing.inputPrice, outputPrice: pricing.outputPrice,
         cacheReadPrice: pricing.cacheReadPrice, cacheWritePrice: pricing.cacheWritePrice,
       };
-  const inputCost = toUSD((inputTokens * tier.inputPrice) / 1_000_000, tier.currency, usdToCnyRate);
-  const outputCost = toUSD((outputTokens * tier.outputPrice) / 1_000_000, tier.currency, usdToCnyRate);
-  const cacheReadCost = tier.cacheReadPrice ? toUSD((cacheReadTokens * tier.cacheReadPrice) / 1_000_000, tier.currency, usdToCnyRate) : 0;
-  const cacheWriteCost = tier.cacheWritePrice ? toUSD((cacheWriteTokens * tier.cacheWritePrice) / 1_000_000, tier.currency, usdToCnyRate) : 0;
+  const mult = resolveOffPeakMultiplier(pricing, timestampMs);
+  const inputPrice = baseTier.inputPrice * mult;
+  const outputPrice = baseTier.outputPrice * mult;
+  const cacheReadPrice = baseTier.cacheReadPrice != null ? baseTier.cacheReadPrice * mult : undefined;
+  const cacheWritePrice = baseTier.cacheWritePrice != null ? baseTier.cacheWritePrice * mult : undefined;
+
+  const inputCost = toUSD((inputTokens * inputPrice) / 1_000_000, baseTier.currency, usdToCnyRate);
+  const outputCost = toUSD((outputTokens * outputPrice) / 1_000_000, baseTier.currency, usdToCnyRate);
+  const cacheReadCost = cacheReadPrice ? toUSD((cacheReadTokens * cacheReadPrice) / 1_000_000, baseTier.currency, usdToCnyRate) : 0;
+  const cacheWriteCost = cacheWritePrice ? toUSD((cacheWriteTokens * cacheWritePrice) / 1_000_000, baseTier.currency, usdToCnyRate) : 0;
   return {
     totalCost: inputCost + outputCost + cacheReadCost + cacheWriteCost,
     inputCost, outputCost, cacheReadCost, cacheWriteCost,
-    tier: { currency: tier.currency, maxContext: tier.maxContext, inputPrice: tier.inputPrice, outputPrice: tier.outputPrice, cacheReadPrice: tier.cacheReadPrice, cacheWritePrice: tier.cacheWritePrice },
+    tier: { currency: baseTier.currency, maxContext: baseTier.maxContext, inputPrice, outputPrice, cacheReadPrice, cacheWritePrice },
+  };
+}
+
+/**
+ * 聚合用量按峰谷分量精确计价（供缓存回填 / usage_by_model / usage_by_day 现算）：
+ * - 模型无 offPeakMultiplier → 直接走 calculateCost
+ * - 有 offpeak 分量 → peak = total - offpeak 按原价、offpeak 按 offPeakMultiplier，精确求和
+ * - 无 offpeak 分量（未回填的旧缓存） → 退回 fallbackTimestampMs 整体判峰谷
+ */
+export function calculateCostWithOffPeakSplit(
+  pricing: ModelPricing,
+  tokens: TokenUsageBreakdown,
+  offpeak?: Partial<TokenUsageBreakdown> | null,
+  cumulativeContext?: number,
+  usdToCnyRate: number = USD_TO_CNY_RATE,
+  fallbackTimestampMs?: number,
+): CostResult {
+  if (!pricing) {
+    return { totalCost: 0, inputCost: 0, outputCost: 0, cacheReadCost: 0, cacheWriteCost: 0, tier: {} };
+  }
+  const input = Math.max(0, tokens.input || 0);
+  const output = Math.max(0, tokens.output || 0);
+  const cacheRead = Math.max(0, tokens.cacheRead || 0);
+  const cacheWrite = Math.max(0, tokens.cacheWrite || 0);
+
+  if (!pricing.offPeakMultiplier || pricing.offPeakMultiplier === 1) {
+    return calculateCost(pricing, input, output, cacheRead, cacheWrite, cumulativeContext, usdToCnyRate);
+  }
+  if (!offpeak) {
+    return calculateCost(pricing, input, output, cacheRead, cacheWrite, cumulativeContext, usdToCnyRate, fallbackTimestampMs);
+  }
+
+  const offIn = Math.min(input, Math.max(0, offpeak.input || 0));
+  const offOut = Math.min(output, Math.max(0, offpeak.output || 0));
+  const offCr = Math.min(cacheRead, Math.max(0, offpeak.cacheRead || 0));
+  const offCw = Math.min(cacheWrite, Math.max(0, offpeak.cacheWrite || 0));
+
+  const peakIn = input - offIn;
+  const peakOut = output - offOut;
+  const peakCr = cacheRead - offCr;
+  const peakCw = cacheWrite - offCw;
+
+  const mult = pricing.offPeakMultiplier;
+  const peak = calculateCost(pricing, peakIn, peakOut, peakCr, peakCw, cumulativeContext, usdToCnyRate);
+  const offRaw = calculateCost(pricing, offIn, offOut, offCr, offCw, cumulativeContext, usdToCnyRate);
+
+  const inputCost = peak.inputCost + offRaw.inputCost * mult;
+  const outputCost = peak.outputCost + offRaw.outputCost * mult;
+  const cacheReadCost = peak.cacheReadCost + offRaw.cacheReadCost * mult;
+  const cacheWriteCost = peak.cacheWriteCost + offRaw.cacheWriteCost * mult;
+  const allOffPeak = (peakIn + peakOut + peakCr + peakCw) === 0 && (offIn + offOut + offCr + offCw) > 0;
+  const tier = allOffPeak
+    ? {
+        ...peak.tier,
+        inputPrice: peak.tier.inputPrice != null ? peak.tier.inputPrice * mult : undefined,
+        outputPrice: peak.tier.outputPrice != null ? peak.tier.outputPrice * mult : undefined,
+        cacheReadPrice: peak.tier.cacheReadPrice != null ? peak.tier.cacheReadPrice * mult : undefined,
+        cacheWritePrice: peak.tier.cacheWritePrice != null ? peak.tier.cacheWritePrice * mult : undefined,
+      }
+    : peak.tier;
+
+  return {
+    totalCost: inputCost + outputCost + cacheReadCost + cacheWriteCost,
+    inputCost,
+    outputCost,
+    cacheReadCost,
+    cacheWriteCost,
+    tier,
   };
 }
 
