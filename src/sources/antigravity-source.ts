@@ -3,11 +3,13 @@
  * 索引来自 conversation_summaries.db，消息与 token 来自 transcript_full.jsonl
  */
 
+import fs from 'fs';
 import path from 'path';
 import { diffLines } from 'diff';
 import {
   listAntigravitySessions,
   readAntigravityTranscript,
+  resolveAntigravityRoots,
   type AntigravitySessionItem,
   type AntigravityTranscriptStep,
 } from './antigravity-code';
@@ -482,6 +484,169 @@ export function calculateEditDiffsFromAntigravityMessages(messages: UnifiedMessa
   return { additions, deletions, filesChanged: files.size, files: Array.from(files) };
 }
 
+/** 反推父会话 brain 目录（<root>/brain/<parentId>），只读用于查 subagent / swarm 运行态 */
+function resolveParentBrainDir(item: AntigravitySessionItem): string | undefined {
+  if (!item.parentId) return undefined;
+  if (item.transcriptPath) {
+    const childBrainDir = path.resolve(path.dirname(item.transcriptPath), '..', '..');
+    const candidate = path.join(path.dirname(childBrainDir), item.parentId);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  for (const root of resolveAntigravityRoots()) {
+    const dir = path.join(root, 'brain', item.parentId);
+    if (fs.existsSync(dir)) return dir;
+  }
+  return undefined;
+}
+
+function readJsonFileSafe(filePath: string): any {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
+interface AntigravitySwarmParentInfo {
+  subagentState?: string;
+  subagentRole?: string;
+  memberName?: string;
+  memberKilled?: boolean;
+  hasGlobalDone?: boolean;
+}
+
+/** 读父 brain 下的 subagents/<child>.json、swarm/members.json、swarm/board.jsonl（只读） */
+function readParentSwarmInfo(parentBrainDir: string | undefined, sessionId: string): AntigravitySwarmParentInfo {
+  if (!parentBrainDir) return {};
+  const genDir = path.join(parentBrainDir, '.system_generated');
+  const subMeta = readJsonFileSafe(path.join(genDir, 'subagents', `${sessionId}.json`));
+  const members = readJsonFileSafe(path.join(genDir, 'swarm', 'members.json'));
+  let memberName: string | undefined;
+  let memberKilled = false;
+  if (members?.members && typeof members.members === 'object') {
+    for (const [name, m] of Object.entries<any>(members.members)) {
+      if (m?.conversation_id === sessionId) {
+        memberName = name;
+        memberKilled = m.killed === true || m.phase === 'KILLED';
+        break;
+      }
+    }
+  }
+  let hasGlobalDone = false;
+  try {
+    const boardPath = path.join(genDir, 'swarm', 'board.jsonl');
+    if (fs.existsSync(boardPath)) {
+      for (const line of fs.readFileSync(boardPath, 'utf-8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg?.agent === 'coordinator' && /^\[done\]/i.test(String(msg.text || '').trim())) {
+            hasGlobalDone = true;
+            break;
+          }
+        } catch {
+          // 忽略损坏行
+        }
+      }
+    }
+  } catch {
+    // 忽略读取失败
+  }
+  return {
+    subagentState: subMeta?.state,
+    subagentRole: subMeta?.subagentDescriptor?.role,
+    memberName,
+    memberKilled,
+    hasGlobalDone,
+  };
+}
+
+interface AntigravityToolCallEntry {
+  name: string;
+  args: Record<string, any>;
+}
+
+/** 按 transcript 顺序展开所有 tool_calls（步骤内保持调用顺序） */
+function collectAntigravityToolCalls(steps: AntigravityTranscriptStep[]): AntigravityToolCallEntry[] {
+  const calls: AntigravityToolCallEntry[] = [];
+  for (const step of steps) {
+    if (!Array.isArray(step.tool_calls)) continue;
+    for (const tc of step.tool_calls) {
+      calls.push({ name: String(tc.name || '').toLowerCase(), args: parseToolArgs(tc.args) });
+    }
+  }
+  return calls;
+}
+
+/** 看板协议：自己的完成标记位于消息开头（可带 @提及），正文里顺带提到的 [done] 不算 */
+const OWN_DONE_MARKER_RE = /^(?:@\S+\s+)*\[done\]/i;
+
+/**
+ * 当前末尾是「自己 [done] 后 swarm_wait」序列 → 任务已完成
+ * 只认最后一条 post_message 之后全部是 swarm_wait 尾部（含最后一条 tool call 必须是 swarm_wait），
+ * 持久 worker 被重新派活后即使历史里留着旧 [done] 也不能沿用。
+ */
+function postedDoneThenWaited(calls: AntigravityToolCallEntry[]): boolean {
+  if (calls.length === 0 || calls[calls.length - 1].name !== 'swarm_wait') return false;
+  let lastPostIdx = -1;
+  for (let i = 0; i < calls.length; i++) {
+    if (calls[i].name === 'post_message') lastPostIdx = i;
+  }
+  if (lastPostIdx < 0) return false;
+  if (!OWN_DONE_MARKER_RE.test(String(calls[lastPostIdx].args.text || '').trim())) return false;
+  // [done] 之后只允许等待，出现任何新工具（重新派活 / 干活）即交回通用状态
+  return calls.slice(lastPostIdx + 1).every((c) => c.name === 'swarm_wait');
+}
+
+/**
+ * monitor 收到全局 [done] 后停 cron 并休眠 → 监视任务已结束
+ * 以最近一次 schedule 为基准：必须在其后 kill 掉 cron 任务，且末尾只剩 swarm_wait；
+ * 重新 schedule 后视为正在监视新一轮，不得沿用过期的全局 [done]。
+ */
+function monitorStoppedAndSlept(calls: AntigravityToolCallEntry[]): boolean {
+  if (calls.length === 0 || calls[calls.length - 1].name !== 'swarm_wait') return false;
+  let lastScheduleIdx = -1;
+  let lastKillIdx = -1;
+  for (let i = 0; i < calls.length; i++) {
+    const c = calls[i];
+    if (c.name === 'schedule') {
+      lastScheduleIdx = i;
+    } else if (c.name === 'manage_task' && String(c.args.Action || '').toLowerCase() === 'kill') {
+      lastKillIdx = i;
+    }
+  }
+  if (lastKillIdx < 0 || lastKillIdx < lastScheduleIdx) return false;
+  return calls.slice(lastKillIdx + 1).every((c) => c.name === 'swarm_wait');
+}
+
+/**
+ * 解析 Antigravity subagent ↔ swarm 生命周期对应的完成态
+ * - subagents/<child>.json 为 SUBAGENT_STATE_KILLED（或 members.json killed）→ done
+ * - 已发自己的 [done] 后进入 swarm_wait → done
+ * - 全局 [done] 后 monitor 停 cron 并 swarm_wait 休眠 → done
+ * 其余（含任务未完成、仅在 swarm_wait 等别人的活跃 worker）返回 undefined，交回通用 checkSessionStatus
+ */
+const isMonitorName = (name?: string) => /^monitor(?:-\d+)?$/i.test(name || '');
+
+export function resolveAntigravitySubagentStatus(
+  item: AntigravitySessionItem,
+  steps: AntigravityTranscriptStep[],
+): 'done' | undefined {
+  const parentBrainDir = resolveParentBrainDir(item);
+  const swarm = readParentSwarmInfo(parentBrainDir, item.sessionId);
+  if (swarm.subagentState === 'SUBAGENT_STATE_KILLED' || swarm.memberKilled) return 'done';
+
+  const calls = collectAntigravityToolCalls(steps);
+  if (postedDoneThenWaited(calls)) return 'done';
+
+  const isMonitor = isMonitorName(item.agentName)
+    || isMonitorName(swarm.memberName)
+    || /\(monitor(?:-\d+)?\)/i.test(String(swarm.subagentRole || ''));
+  if (isMonitor && swarm.hasGlobalDone && monitorStoppedAndSlept(calls)) return 'done';
+  return undefined;
+}
+
 export async function convertAntigravitySession(
   item: AntigravitySessionItem,
   preloadedSteps?: AntigravityTranscriptStep[],
@@ -582,7 +747,7 @@ export async function convertAntigravitySession(
     usage_by_day: activity.usage_by_day,
     models_used: Array.from(models).join(','),
     ...thinkingEffortFields(unifiedMessages),
-    session_status: checkSessionStatus(unifiedMessages),
+    session_status: resolveAntigravitySubagentStatus(item, steps) ?? checkSessionStatus(unifiedMessages),
     last_message_tokens: (lastWithTokens?.info as any)?.tokens?.total,
     max_context_tokens: maxContextFromUnifiedMessages(unifiedMessages) || undefined,
     last_message: lastWithTokens?.info,

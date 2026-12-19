@@ -615,4 +615,172 @@ describe('antigravity source', () => {
       files: ['/repo/ok.ts'],
     });
   });
+
+  test('subagent 状态归一化：KILLED / 活跃等待 / 完成等待 / 全局 done 后 monitor 休眠', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-ag-swarm-'));
+    const prevHome = process.env.ANTIGRAVITY_HOME;
+    const parentId = 'parent-swarm';
+    try {
+      process.env.ANTIGRAVITY_HOME = root;
+      const db = new Database(path.join(root, 'conversation_summaries.db'));
+      db.run(`CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT "",
+        preview TEXT NOT NULL DEFAULT "",
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time DATETIME NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT "",
+        source TEXT NOT NULL DEFAULT "",
+        project_id TEXT NOT NULL DEFAULT "",
+        agent_name TEXT NOT NULL DEFAULT "",
+        parent_conversation_id TEXT NOT NULL DEFAULT "",
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        last_user_input_time DATETIME NOT NULL
+      )`);
+      const insert = db.prepare(
+        `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const childIds = {
+        killed: 'child-killed',
+        activeWait: 'child-active-wait',
+        doneWait: 'child-done-wait',
+        redispatched: 'child-redispatched',
+        monitor: 'child-monitor',
+        monitorRerun: 'child-monitor-rerun',
+      };
+      const rows: Array<[string, string]> = [
+        [childIds.killed, 'worker-killed'],
+        [childIds.activeWait, 'worker-active'],
+        [childIds.doneWait, 'worker-done'],
+        [childIds.redispatched, 'worker-redispatched'],
+        [childIds.monitor, 'monitor'],
+        [childIds.monitorRerun, 'monitor-2'],
+      ];
+      for (const [id, agentName] of rows) {
+        insert.run(id, '', '', 2, '2026-12-19T08:30:00Z', '[]', 'CASCADE_RUN_STATUS_IDLE', 'ide', 'proj-1', agentName, parentId, 1, '2026-12-19T08:22:00Z');
+      }
+      db.close();
+
+      const genDir = path.join(root, 'brain', parentId, '.system_generated');
+      const subDir = path.join(genDir, 'subagents');
+      const swarmDir = path.join(genDir, 'swarm');
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.mkdirSync(swarmDir, { recursive: true });
+      fs.writeFileSync(path.join(swarmDir, 'members.json'), JSON.stringify({
+        members: {
+          'worker-active': { conversation_id: childIds.activeWait, role: 'worker', phase: 'RUNNING', killed: false },
+          'monitor-2': { conversation_id: childIds.monitorRerun, role: 'worker', phase: 'RUNNING', killed: false },
+          monitor: { conversation_id: childIds.monitor, role: 'worker', phase: 'RUNNING', killed: false },
+        },
+      }));
+      fs.writeFileSync(path.join(swarmDir, 'board.jsonl'), [
+        JSON.stringify({ seq: 1, agent: 'worker-done', text: '@verifier [done] 完成', time: '2026-12-19 16:28:00' }),
+        JSON.stringify({ seq: 2, agent: 'coordinator', text: '[done] 全局完成', time: '2026-12-19 16:30:00' }),
+        JSON.stringify({ seq: 3, agent: 'coordinator', text: '@monitor-rerun 新一轮任务开始', time: '2026-12-19 16:40:00' }),
+      ].join('\n'));
+
+      const writeSubMeta = (id: string, state: string, role: string) => {
+        fs.writeFileSync(path.join(subDir, `${id}.json`), JSON.stringify({
+          conversationId: id,
+          subagentDescriptor: { typeName: 'worker', role },
+          state,
+        }));
+      };
+      writeSubMeta(childIds.killed, 'SUBAGENT_STATE_KILLED', 'Swarm Worker (worker-killed)');
+      writeSubMeta(childIds.activeWait, 'SUBAGENT_STATE_ALIVE', 'Swarm Worker (worker-active)');
+      writeSubMeta(childIds.doneWait, 'SUBAGENT_STATE_ALIVE', 'Swarm Worker (worker-done)');
+      writeSubMeta(childIds.redispatched, 'SUBAGENT_STATE_ALIVE', 'Swarm Worker (worker-redispatched)');
+      writeSubMeta(childIds.monitor, 'SUBAGENT_STATE_ALIVE', 'Swarm Worker (monitor)');
+      writeSubMeta(childIds.monitorRerun, 'SUBAGENT_STATE_ALIVE', 'Swarm Worker (monitor-2)');
+
+      const writeTranscript = (id: string, steps: AntigravityTranscriptStep[]) => {
+        const logsDir = path.join(root, 'brain', id, '.system_generated', 'logs');
+        fs.mkdirSync(logsDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(logsDir, 'transcript_full.jsonl'),
+          steps.map((s, i) => JSON.stringify({ step_index: i, created_at: '2026-12-19T08:30:00Z', ...s })).join('\n'),
+        );
+      };
+      const planner = (toolCalls: Array<{ name: string; args?: Record<string, any> }>): AntigravityTranscriptStep => ({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-helium-medium',
+        input_tokens: 10,
+        output_tokens: 5,
+        tool_calls: toolCalls,
+      });
+      const waitingOutput: AntigravityTranscriptStep = {
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Waiting for a message that calls on you by name, or on @all posted after #1.',
+      };
+
+      // KILLED：transcript 末尾仍是带工具调用的 PLANNER（finish=tool-calls），仍应归一化为 done
+      writeTranscript(childIds.killed, [planner([{ name: 'swarm_wait', args: { since: 1 } }])]);
+      // 活跃等待：只回报进展（正文顺带提到 [done] 不算自己发出），在 swarm_wait 等别人 → 保持 in-progress
+      writeTranscript(childIds.activeWait, [
+        planner([
+          { name: 'post_message', args: { text: '@coordinator 待用户放行后补验并出最终 [done]' } },
+          { name: 'swarm_wait', args: { since: 1 } },
+        ]),
+        waitingOutput,
+      ]);
+      // 完成等待：已发自己的 [done] 再 swarm_wait → done
+      writeTranscript(childIds.doneWait, [
+        planner([
+          { name: 'post_message', args: { text: '@verifier [done] 全部完成' } },
+          { name: 'swarm_wait', args: { since: 2 } },
+        ]),
+        waitingOutput,
+      ]);
+      // 旧 [done] 后重新派活并执行新工具 → 旧完成标记失效，保持 in-progress
+      writeTranscript(childIds.redispatched, [
+        planner([
+          { name: 'post_message', args: { text: '@verifier [done] 第一轮完成' } },
+          { name: 'swarm_wait', args: { since: 2 } },
+        ]),
+        waitingOutput,
+        planner([{ name: 'read_file', args: { Path: '/repo/new-task.md' } }]),
+        planner([{ name: 'swarm_wait', args: { since: 3 } }]),
+        waitingOutput,
+      ]);
+      // monitor：全局 [done] 后 kill cron 任务并 swarm_wait 休眠 → done
+      writeTranscript(childIds.monitor, [
+        planner([{ name: 'schedule', args: { CronExpression: '*/3 * * * *', IsDaemon: true } }]),
+        planner([{ name: 'manage_task', args: { Action: 'kill', TaskId: `${childIds.monitor}/task-5` } }]),
+        planner([{ name: 'swarm_wait', args: { mentions_only: false, since: 2 } }]),
+        waitingOutput,
+      ]);
+      // monitor：全局 [done] 停 cron 后又收到新板消息重新 schedule，正在监视新一轮 → in-progress
+      writeTranscript(childIds.monitorRerun, [
+        planner([{ name: 'schedule', args: { CronExpression: '*/3 * * * *', IsDaemon: true } }]),
+        planner([{ name: 'manage_task', args: { Action: 'kill', TaskId: `${childIds.monitorRerun}/task-5` } }]),
+        planner([{ name: 'swarm_wait', args: { mentions_only: false, since: 2 } }]),
+        waitingOutput,
+        planner([{ name: 'read_board', args: { since: 2 } }]),
+        planner([{ name: 'schedule', args: { CronExpression: '*/3 * * * *', IsDaemon: true } }]),
+        planner([{ name: 'swarm_wait', args: { mentions_only: true, since: 3 } }]),
+        waitingOutput,
+      ]);
+
+      const list = await listAntigravitySessions();
+      const byId = new Map(list.map((s) => [s.sessionId, s]));
+      expect((await convertAntigravitySession(byId.get(childIds.killed)!)).session_status).toBe('done');
+      expect((await convertAntigravitySession(byId.get(childIds.activeWait)!)).session_status).toBe('in-progress');
+      expect((await convertAntigravitySession(byId.get(childIds.doneWait)!)).session_status).toBe('done');
+      expect((await convertAntigravitySession(byId.get(childIds.redispatched)!)).session_status).toBe('in-progress');
+      expect((await convertAntigravitySession(byId.get(childIds.monitor)!)).session_status).toBe('done');
+      expect((await convertAntigravitySession(byId.get(childIds.monitorRerun)!)).session_status).toBe('in-progress');
+
+      // detail live 与 list 同口径
+      expect((await getAntigravitySessionDetail(childIds.killed))?.info.session_status).toBe('done');
+      expect((await getAntigravitySessionDetail(childIds.activeWait))?.info.session_status).toBe('in-progress');
+    } finally {
+      closeAntigravityDb();
+      if (prevHome === undefined) delete process.env.ANTIGRAVITY_HOME;
+      else process.env.ANTIGRAVITY_HOME = prevHome;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
