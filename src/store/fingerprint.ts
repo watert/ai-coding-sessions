@@ -144,6 +144,10 @@ export function contentFingerprint(session: UnifiedSessionInfo): string {
     session.insert_count || 0,
     session.queued_count || 0,
     session.interrupt_count || 0,
+    // 时序口径变化（如 mmx 接入 sqlite timing / 补充 TTFT）必须触发重写
+    session.avg_tps ?? '',
+    session.avg_latency_ms ?? '',
+    session.avg_prefill_tps ?? '',
     session.usage_is_incomplete ? 1 : 0,
     session.parent_id || '',
     // 项目 / 目录是投影列：来源元数据变化（如 mmx 补齐 sqlite cwd）必须触发重写
