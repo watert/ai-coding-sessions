@@ -105,12 +105,15 @@ function writeRuntimeDb(root: string, row: {
   isDefault?: boolean;
   projectId?: number;
   title?: string;
+  parentSessionId?: string;
+  agentName?: string;
+  sessionKind?: string;
 }): string {
   const dbPath = path.join(root, 'v2', 'sqlite', 'runtime-state.sqlite');
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath, { create: true });
-  db.run('create table local_runtime_sessions (session_id text, workspace_dir text, project_workspace_dir text, is_default_workspace integer, project_id integer, title text, status text, archived integer)');
-  db.run('insert into local_runtime_sessions values (?,?,?,?,?,?,?,?)', [
+  db.run('create table local_runtime_sessions (session_id text, workspace_dir text, project_workspace_dir text, is_default_workspace integer, project_id integer, title text, status text, archived integer, parent_session_id text, agent_name text, session_kind text)');
+  db.run('insert into local_runtime_sessions values (?,?,?,?,?,?,?,?,?,?,?)', [
     SESSION_ID,
     row.workspaceDir ?? null,
     row.projectWorkspaceDir ?? null,
@@ -119,6 +122,9 @@ function writeRuntimeDb(root: string, row: {
     row.title ?? null,
     'idle',
     0,
+    row.parentSessionId ?? null,
+    row.agentName ?? null,
+    row.sessionKind ?? null,
   ]);
   db.close();
   return dbPath;
@@ -237,6 +243,40 @@ describe('mmx source cwd/project', () => {
     const after = (await listMmxCodeSessions())[0].dirtyMark;
     expect(after).toContain('/Users/x/docs');
     expect(after).not.toBe(before);
+  });
+
+  test('runtime sqlite title 优先于首条 user text，缺省回退原逻辑', async () => {
+    const root = makeRoot();
+    writeSession(root);
+    writeRuntimeDb(root, { title: '回填 X 稿 frontmatter 01-08' });
+    setEnv({ MMX_SESSIONS_DIR: path.join(root, 'v2', 'sessions'), MMX_RUNTIME_DB: undefined });
+    const list = await listMmxCodeSessions();
+    expect(list[0].title).toBe('回填 X 稿 frontmatter 01-08');
+    expect(list[0].dirtyMark).toContain('回填 X 稿 frontmatter 01-08');
+    const info = await convertMmxSession(list[0]);
+    expect(info.title).toBe('回填 X 稿 frontmatter 01-08');
+    expect(info.source_title).toBe('回填 X 稿 frontmatter 01-08');
+  });
+
+  test('runtime sqlite parent_session_id → parent_id 绑定父会话（subagent 聚合）', async () => {
+    const root = makeRoot();
+    writeSession(root);
+    writeRuntimeDb(root, {
+      workspaceDir: '/Users/x/docs',
+      parentSessionId: 'mvs_parent_0001',
+      agentName: 'worker',
+      sessionKind: 'task',
+    });
+    setEnv({ MMX_SESSIONS_DIR: path.join(root, 'v2', 'sessions'), MMX_RUNTIME_DB: undefined });
+    const meta = await loadMmxSessionMetaMap();
+    expect(meta.get(SESSION_ID)?.parentSessionId).toBe('mvs_parent_0001');
+    expect(meta.get(SESSION_ID)?.agentName).toBe('worker');
+    expect(meta.get(SESSION_ID)?.sessionKind).toBe('task');
+    const list = await listMmxCodeSessions();
+    expect(list[0].parentSessionId).toBe('mvs_parent_0001');
+    expect(list[0].dirtyMark).toContain('mvs_parent_0001');
+    const info = await convertMmxSession(list[0]);
+    expect(info.parent_id).toBe('mvs_parent_0001');
   });
 
   test('runtime sqlite timing → avg_tps / avg_latency_ms / avg_prefill_tps', async () => {

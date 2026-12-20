@@ -192,6 +192,10 @@ export type MmxSessionItem = {
   updatedAt: number;
   /** session 工作目录：sqlite workspace_dir 优先，agent-context 兜底（可缺） */
   cwd?: string;
+  /** runtime sqlite 的会话标题（自动生成/审核后的展示标题） */
+  title?: string;
+  /** 父会话 id（subagent / background worker，来自 runtime sqlite parent_session_id） */
+  parentSessionId?: string;
   /** mtime:size:cwd:locator mtime:size 形式的便宜脏标记（cwd 变化需重算 project） */
   dirtyMark: string;
   mtimeMs: number;
@@ -211,6 +215,12 @@ export type MmxSessionMeta = {
   title?: string;
   status?: string;
   archived?: boolean;
+  /** 父会话 id（子会话 / subagent / background worker） */
+  parentSessionId?: string;
+  /** 子会话代理名（mavis / worker / explore 等） */
+  agentName?: string;
+  /** 会话类型（conversation / task 等） */
+  sessionKind?: string;
   /** assistant timing 行数:最大行 id，用于缓存脏检测 */
   timingMark?: string;
 };
@@ -282,6 +292,28 @@ export async function loadMmxSessionMetaMap(): Promise<Map<string, MmxSessionMet
         status: r.status || undefined,
         archived: Boolean(r.archived),
       });
+    }
+    // 子会话绑定：parent_session_id / agent_name / session_kind（老库缺列时跳过）
+    try {
+      const childRows = getSqliteDb(SQLITE_INSTANCE)
+        .prepare(
+          `select session_id, parent_session_id, agent_name, session_kind
+           from local_runtime_sessions
+           where parent_session_id is not null and parent_session_id != ''`,
+        )
+        .all() as Array<Record<string, any>>;
+      for (const r of childRows) {
+        const id = r?.session_id ? String(r.session_id) : '';
+        const parentSessionId = r?.parent_session_id ? String(r.parent_session_id) : '';
+        if (!id || !parentSessionId) continue;
+        const cur = out.get(id) || {};
+        cur.parentSessionId = parentSessionId;
+        cur.agentName = r.agent_name ? String(r.agent_name) : undefined;
+        cur.sessionKind = r.session_kind ? String(r.session_kind) : undefined;
+        out.set(id, cur);
+      }
+    } catch {
+      /* 老库缺 parent_session_id / agent_name 等列 */
     }
     // 同库读 assistant timing 的脏标记（表缺失时跳过，不影响 meta）
     try {
@@ -865,6 +897,8 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
     // sqlite 的 project workspace 才是 session 展示用的 project（default 项目时为临时 workspace）
     const cwd = meta?.projectWorkspaceDir || meta?.workspaceDir || peek?.cwd;
     const timingMark = meta?.timingMark || '';
+    const parentSessionId = meta?.parentSessionId;
+    const title = meta?.title;
     out.push({
       sessionId: String(manifest.sessionId),
       sessionDir,
@@ -873,7 +907,9 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
       createdAt,
       updatedAt,
       cwd,
-      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}:${locStat.mtimeMs}:${locStat.size}:${snapMark}:${timingMark}`,
+      title,
+      parentSessionId,
+      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}:${locStat.mtimeMs}:${locStat.size}:${snapMark}:${timingMark}:${parentSessionId || ''}:${title || ''}`,
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       firstUserText: peek?.firstUserText,

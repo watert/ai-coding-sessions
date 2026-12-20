@@ -739,7 +739,8 @@ export async function convertMmxSession(
     firstUserText = (firstUser?.parts?.find((p: any) => p.type === 'text') as any)?.text;
   }
 
-  const title = deriveMmxTitle(firstUserText, session.sessionId);
+  // runtime sqlite 的 title 优先（自动生成/审核过），缺省再回退首条真实 user text
+  const title = (session.title || '').trim() || deriveMmxTitle(firstUserText, session.sessionId);
 
   // llm-call.json 是 session 级快照（thinkingLevel: default/medium/...）
   let thinkingEffort: string | undefined;
@@ -753,7 +754,7 @@ export async function convertMmxSession(
   return {
     id: session.sessionId,
     project_id: cwd || session.sessionDir,
-    parent_id: undefined,
+    parent_id: session.parentSessionId || undefined,
     slug: session.sessionId,
     directory: cwd || session.sessionDir,
     title,
