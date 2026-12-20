@@ -8,7 +8,12 @@ import { Database } from 'bun:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { listMmxCodeSessions, loadMmxSessionMetaMap, resolveMmxRuntimeDbPath } from './mmx-code';
+import {
+  listMmxCodeSessions,
+  loadMmxSessionMetaMap,
+  loadMmxAssistantTimingMap,
+  resolveMmxRuntimeDbPath,
+} from './mmx-code';
 import { convertMmxMessages, convertMmxSession } from './mmx-source';
 import { closeSqliteDb } from '../lib/sqlite';
 
@@ -119,6 +124,36 @@ function writeRuntimeDb(root: string, row: {
   return dbPath;
 }
 
+/** 追加 assistant timing 行（模拟 runtime 落盘的 decode/request duration） */
+function appendTimingRows(root: string, rows: Array<{
+  sessionId: string;
+  canonicalId?: string | null;
+  msgId: string;
+  decodeMs: number;
+  requestMs?: number;
+}>): void {
+  const dbPath = path.join(root, 'v2', 'sqlite', 'runtime-state.sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath, { create: true });
+  db.run('create table if not exists local_runtime_message_rows (id integer primary key autoincrement, session_id text, role text, data_json text)');
+  for (const r of rows) {
+    db.run('insert into local_runtime_message_rows (session_id, role, data_json) values (?,?,?)', [
+      r.sessionId,
+      'assistant',
+      JSON.stringify({
+        canonical_message_id: r.canonicalId ?? null,
+        msg_id: r.msgId,
+        usage: {
+          decode_duration_ms: r.decodeMs,
+          request_duration_ms: r.requestMs,
+          output_tokens: 2,
+        },
+      }),
+    ]);
+  }
+  db.close();
+}
+
 function makeRoot(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-mmx-meta-'));
   tmpRoots.push(root);
@@ -202,6 +237,47 @@ describe('mmx source cwd/project', () => {
     const after = (await listMmxCodeSessions())[0].dirtyMark;
     expect(after).toContain('/Users/x/docs');
     expect(after).not.toBe(before);
+  });
+
+  test('runtime sqlite timing → avg_tps / avg_latency_ms / avg_prefill_tps', async () => {
+    const root = makeRoot();
+    writeSession(root);
+    writeRuntimeDb(root, {});
+    setEnv({ MMX_SESSIONS_DIR: path.join(root, 'v2', 'sessions'), MMX_RUNTIME_DB: undefined });
+    const before = (await listMmxCodeSessions())[0].dirtyMark;
+    appendTimingRows(root, [
+      { sessionId: SESSION_ID, canonicalId: 'a1', msgId: 'uuid-a1', decodeMs: 1000, requestMs: 1500 },
+    ]);
+    const after = (await listMmxCodeSessions())[0].dirtyMark;
+    expect(after).not.toBe(before);
+    expect(after).toContain('1:1');
+
+    const timing = await loadMmxAssistantTimingMap([SESSION_ID]);
+    expect(timing.get(SESSION_ID)?.get('a1')).toEqual({ decodeDurationMs: 1000, requestDurationMs: 1500 });
+    // msg_id 兜底登记
+    expect(timing.get(SESSION_ID)?.get('uuid-a1')).toBeDefined();
+
+    const list = await listMmxCodeSessions();
+    const info = await convertMmxSession(list[0]);
+    // output=2 / decode=1s → tps=2；ttft=1500-1000=500ms；input=10+0 / 0.5s → prefill=20
+    expect(info.avg_tps).toBe(2);
+    expect(info.avg_latency_ms).toBe(500);
+    expect(info.avg_prefill_tps).toBe(20);
+    expect(info.assistant_tps_list).toEqual([2]);
+    expect(info.latency_list).toEqual([500]);
+    expect(info.prefill_tps_list).toEqual([20]);
+  });
+
+  test('无 timing 字段时不造 latency/tps（宁缺勿造）', async () => {
+    const root = makeRoot();
+    writeSession(root);
+    writeRuntimeDb(root, { workspaceDir: '/Users/x/docs' });
+    setEnv({ MMX_SESSIONS_DIR: path.join(root, 'v2', 'sessions'), MMX_RUNTIME_DB: undefined });
+    const list = await listMmxCodeSessions();
+    const info = await convertMmxSession(list[0]);
+    expect(info.avg_tps).toBeUndefined();
+    expect(info.avg_latency_ms).toBeUndefined();
+    expect(info.avg_prefill_tps).toBeUndefined();
   });
 
   test('advisor toolResult.details 透传且不污染主模型 token 与其它工具', async () => {

@@ -211,6 +211,16 @@ export type MmxSessionMeta = {
   title?: string;
   status?: string;
   archived?: boolean;
+  /** assistant timing 行数:最大行 id，用于缓存脏检测 */
+  timingMark?: string;
+};
+
+/** assistant 消息时序（local_runtime_message_rows.data_json.usage，单位 ms） */
+export type MmxAssistantTiming = {
+  /** 首个有效输出 → message_end */
+  decodeDurationMs: number;
+  /** 请求发起 → message_end；缺省为 0 */
+  requestDurationMs: number;
 };
 
 // ==================== 内部 helpers ====================
@@ -273,8 +283,92 @@ export async function loadMmxSessionMetaMap(): Promise<Map<string, MmxSessionMet
         archived: Boolean(r.archived),
       });
     }
+    // 同库读 assistant timing 的脏标记（表缺失时跳过，不影响 meta）
+    try {
+      const markRows = getSqliteDb(SQLITE_INSTANCE)
+        .prepare(
+          `select session_id, count(*) as cnt, coalesce(max(id), 0) as max_id
+           from local_runtime_message_rows
+           where role = 'assistant'
+             and json_extract(data_json, '$.usage.decode_duration_ms') is not null
+           group by session_id`,
+        )
+        .all() as Array<Record<string, any>>;
+      for (const r of markRows) {
+        const id = r?.session_id ? String(r.session_id) : '';
+        if (!id) continue;
+        const cur = out.get(id) || {};
+        cur.timingMark = `${Number(r.cnt) || 0}:${Number(r.max_id) || 0}`;
+        out.set(id, cur);
+      }
+    } catch {
+      /* 老库无 local_runtime_message_rows 表 */
+    }
   } catch (e) {
     console.warn('[mmx-code] runtime-state.sqlite 读取失败:', e);
+  } finally {
+    closeSqliteDb(SQLITE_INSTANCE);
+  }
+  return out;
+}
+
+/**
+ * 读 assistant 消息时序（runtime-state.sqlite → local_runtime_message_rows.usage）
+ * 返回 sessionId → messageId → timing；messageId 优先 canonical_message_id（对齐 messages.jsonl），
+ * 同时兜底登记 msg_id。缺库/缺表/未落盘 timing 时返回空 map。
+ */
+export async function loadMmxAssistantTimingMap(
+  sessionIds?: string[],
+): Promise<Map<string, Map<string, MmxAssistantTiming>>> {
+  const out = new Map<string, Map<string, MmxAssistantTiming>>();
+  if (sessionIds && sessionIds.length === 0) return out;
+  const dbPath = resolveMmxRuntimeDbPath();
+  if (!fs.existsSync(dbPath)) return out;
+  try {
+    await initSqliteDb(SQLITE_INSTANCE, () => dbPath, true);
+    const db = getSqliteDb(SQLITE_INSTANCE);
+    const hasTable = db
+      .prepare("select 1 as ok from sqlite_master where type = 'table' and name = 'local_runtime_message_rows'")
+      .get();
+    if (!hasTable) return out;
+    const filter = sessionIds?.length
+      ? `and session_id in (${sessionIds.map(() => '?').join(',')})`
+      : '';
+    const rows = db
+      .prepare(
+        `select session_id,
+                json_extract(data_json, '$.canonical_message_id') as canonical_id,
+                json_extract(data_json, '$.msg_id') as msg_id,
+                json_extract(data_json, '$.usage.decode_duration_ms') as decode_ms,
+                json_extract(data_json, '$.usage.request_duration_ms') as request_ms
+         from local_runtime_message_rows
+         where role = 'assistant'
+           and json_extract(data_json, '$.usage.decode_duration_ms') is not null
+           ${filter}`,
+      )
+      .all(...(sessionIds || [])) as Array<Record<string, any>>;
+    for (const r of rows) {
+      const sid = r?.session_id ? String(r.session_id) : '';
+      if (!sid) continue;
+      const decodeMs = Number(r.decode_ms);
+      if (!Number.isFinite(decodeMs) || decodeMs <= 0) continue;
+      const requestMs = Number(r.request_ms);
+      const timing: MmxAssistantTiming = {
+        decodeDurationMs: decodeMs,
+        requestDurationMs: Number.isFinite(requestMs) && requestMs > 0 ? requestMs : 0,
+      };
+      let perSession = out.get(sid);
+      if (!perSession) {
+        perSession = new Map();
+        out.set(sid, perSession);
+      }
+      for (const id of [r.canonical_id, r.msg_id]) {
+        const key = id ? String(id) : '';
+        if (key) perSession.set(key, timing);
+      }
+    }
+  } catch (e) {
+    console.warn('[mmx-code] runtime-state.sqlite timing 读取失败:', e);
   } finally {
     closeSqliteDb(SQLITE_INSTANCE);
   }
@@ -770,6 +864,7 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
     const meta = metaMap.get(String(manifest.sessionId));
     // sqlite 的 project workspace 才是 session 展示用的 project（default 项目时为临时 workspace）
     const cwd = meta?.projectWorkspaceDir || meta?.workspaceDir || peek?.cwd;
+    const timingMark = meta?.timingMark || '';
     out.push({
       sessionId: String(manifest.sessionId),
       sessionDir,
@@ -778,7 +873,7 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
       createdAt,
       updatedAt,
       cwd,
-      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}:${locStat.mtimeMs}:${locStat.size}:${snapMark}`,
+      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}:${locStat.mtimeMs}:${locStat.size}:${snapMark}:${timingMark}`,
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       firstUserText: peek?.firstUserText,

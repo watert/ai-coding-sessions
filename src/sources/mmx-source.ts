@@ -21,8 +21,10 @@
  *   新版 agent-context 已不再注入 YOUR WORKSPACE DIRECTORY），老 session 才回退注入串
  *
  * 时间语义:
- * - assistant.timestamp = LLM 请求发起时刻；mmx 未落盘完成时刻，
- *   故 completed 兜底为 created、不采样 latency/tps（宁缺勿造）
+ * - messages.jsonl 的 assistant.timestamp = LLM 请求发起时刻，不含完成/首 token 时刻
+ * - 真时序在 runtime-state.sqlite 的 local_runtime_message_rows.data_json.usage：
+ *   request_duration_ms（请求全程）/ decode_duration_ms（首个有效输出→结束）
+ *   → TTFT = request - decode；TPS = output / decode（按 message_id 对位，宁缺勿造）
  */
 
 import fs from 'fs';
@@ -32,6 +34,7 @@ import {
   listMmxCodeSessions,
   readMmxMessagesWithLocators,
   getMmxSession,
+  loadMmxAssistantTimingMap,
   mmxTextOf,
   mmxUserText,
   isMmxSystemUserMessage,
@@ -39,6 +42,7 @@ import {
   type MmxSessionItem,
   type MmxMessageEnvelope,
   type MmxMessage,
+  type MmxAssistantTiming,
 } from './mmx-code';
 import { checkSessionStatus } from './opencode';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
@@ -53,7 +57,7 @@ import {
   withConcurrencyLimit,
 } from './utils';
 import { buildActivitySpanFromUnifiedMessages } from './usage-by-day';
-import { createTimingLists, summarizeTimingLists } from '../lib/timing-stats';
+import { createTimingLists, pushAssistantTimingSample, summarizeTimingLists } from '../lib/timing-stats';
 import { parseAdvisorDetails } from './advisor-details';
 
 // ==================== title ====================
@@ -405,6 +409,7 @@ function calculateMmxEditDiffs(messages: UnifiedMessage[]): {
 async function getMmxSessionStats(
   session: MmxSessionItem,
   preloadedMessages?: UnifiedMessage[],
+  timingMap?: Map<string, MmxAssistantTiming>,
 ): Promise<{
   stats: {
     total_messages: number;
@@ -542,6 +547,24 @@ async function getMmxSessionStats(
         stats.total_cache_write += um.info.tokens.cache?.write || 0;
       }
 
+      if (role === 'assistant' && timingMap?.size) {
+        const timing = timingMap.get(String(um.info.id || ''));
+        if (timing && timing.decodeDurationMs > 0) {
+          const latencyMs = timing.requestDurationMs > timing.decodeDurationMs
+            ? timing.requestDurationMs - timing.decodeDurationMs
+            : 0;
+          const tokens = um.info.tokens;
+          pushAssistantTimingSample(timingLists, {
+            ...(latencyMs > 0 ? { latencyMs } : {}),
+            outputTokens: (tokens?.output || 0) + (tokens?.reasoning || 0),
+            decodeDurationMs: timing.decodeDurationMs,
+            ...(latencyMs > 0
+              ? { inputTokens: (tokens?.input || 0) + (tokens?.cache?.read || 0) }
+              : {}),
+          });
+        }
+      }
+
       const providerID = um.info.providerID || um.info.model?.providerID;
       const modelID = um.info.modelID || um.info.model?.modelID;
       if (modelID) {
@@ -614,7 +637,7 @@ async function getMmxSessionStats(
       stats.time_compacting = compactMsgs[compactMsgs.length - 1].info.time?.created;
     }
 
-    // mmx 未落盘调用完成时刻 → latency/tps 一律不采样（summarizeTimingLists 返回空）
+    // 时序样本已在遍历中按 message_id 从 runtime-state.sqlite 填入（无 timing 的旧 session 返回空）
     const timingSummary = summarizeTimingLists(timingLists);
 
     const pricing = calculateSessionPricingFromUnifiedMessages(messages);
@@ -687,8 +710,11 @@ function deriveProjectName(cwd: string): string {
 export async function convertMmxSession(
   session: MmxSessionItem,
   preloadedMessages?: UnifiedMessage[],
+  timingMap?: Map<string, MmxAssistantTiming>,
 ): Promise<UnifiedSessionInfo> {
-  const { stats, unifiedMessages, pricing } = await getMmxSessionStats(session, preloadedMessages);
+  const resolvedTiming = timingMap
+    ?? (await loadMmxAssistantTimingMap([session.sessionId])).get(session.sessionId);
+  const { stats, unifiedMessages, pricing } = await getMmxSessionStats(session, preloadedMessages, resolvedTiming);
   const lastAsst = [...unifiedMessages].reverse().find((m) => m.info.role === 'assistant');
   const lastStopReason = lastAsst?.info.finish || (lastAsst?.info as any)?.stopReason;
   const session_status = mapMmxStatus(unifiedMessages, lastStopReason);
@@ -815,12 +841,13 @@ export async function getMmxSessionDetail(
 /** listSessions 调度用：并发 convert，纯 CPU + 文件解析（不读 DB） */
 export async function listMmxSessionsForListing(): Promise<UnifiedSessionInfo[]> {
   const list = await listMmxCodeSessions();
+  const timingBySession = await loadMmxAssistantTimingMap(list.map((s) => s.sessionId));
   return withConcurrencyLimit(list, async (s) => {
     const envelopes = readMmxMessagesWithLocators(s.messagesPath, s.sessionDir);
     const firstUserText = firstUserTextFromEnvelopes(envelopes);
     const cwd = s.cwd || extractCwdFromEnvelopes(envelopes);
     const { messages } = convertMmxMessages(s.sessionId, envelopes, { fallbackCwd: cwd });
-    return convertMmxSession({ ...s, cwd, firstUserText }, messages);
+    return convertMmxSession({ ...s, cwd, firstUserText }, messages, timingBySession.get(s.sessionId));
   }, 3);
 }
 
