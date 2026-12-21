@@ -90,6 +90,10 @@ const OpenCodeMessageInfoSchema = z.object({
   finish: z.string().optional(), // 结束原因
   error: z.any().optional(), // 错误信息（消息失败时）
   compaction: z.boolean().optional(), // context compact 消息（OpenCode agent=compaction / Kimi）
+  /** harness 合成输入（v2 synthetic：后台 shell 回调 / 子会话回报 / 系统注入），非真人输入 */
+  synthetic: z.boolean().optional(),
+  /** synthetic 细分：shell（后台命令回调）/ subagent（子会话结果）/ system（其他注入） */
+  syntheticKind: z.string().optional(),
   /** thinking effort（Kimi 等）：on / low / high / max */
   thinkingEffort: z.string().optional(),
   /** 限流重试（Kimi 429 等）：该逻辑 step 前的失败重试聚合 */

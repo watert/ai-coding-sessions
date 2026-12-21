@@ -94,6 +94,8 @@ interface V2MessageData {
   recent?: string;
   status?: string;
   reason?: string;
+  /** synthetic 专属：metadata.source = shell / subagent（空 = 系统注入） */
+  metadata?: { source?: string; state?: string; exit?: number; [key: string]: unknown };
   /** user / synthetic 专属 */
   text?: string;
   files?: unknown[];
@@ -374,7 +376,13 @@ export function normalizeV2Message(
       sessionID: row.session_id,
       role: 'user',
       time: { created: data.time?.created ?? row.time_created },
-      ...(row.type === 'synthetic' ? { synthetic: true } : {}),
+      ...(row.type === 'synthetic' ? {
+        synthetic: true,
+        // metadata.source 区分后台 shell 回调 / 子会话回报；空值归为系统注入
+        syntheticKind: data.metadata?.source === 'shell' || data.metadata?.source === 'subagent'
+          ? data.metadata.source
+          : 'system',
+      } : {}),
     } as OpenCodeMessageInfo;
     return {
       info,

@@ -472,4 +472,24 @@ describe('OpenCode v2 (session_v2 / session_message)', () => {
     expect(parts[1].tool).toBe('shell');
     expect(parts[1].state.time).toEqual({ start: 1250, end: 1700 });
   });
+
+  it('synthetic：保留 synthetic 标记，并按 metadata.source 细分 syntheticKind', () => {
+    const mk = (id: string, seq: number, data: unknown): V2MessageRow => ({
+      id, session_id: 'ses_s', type: 'synthetic', seq, time_created: 1000 + seq, time_updated: 1000 + seq, data: JSON.stringify(data),
+    });
+    const { messages } = normalizeV2Messages([
+      mk('m1', 1, { time: { created: 1001 }, metadata: { source: 'shell', state: 'completed', exit: 0 }, text: '<background-result kind="shell">ok</background-result>' }),
+      mk('m2', 2, { time: { created: 1002 }, metadata: { source: 'subagent' }, text: '<background-result kind="subagent">done</background-result>' }),
+      mk('m3', 3, { time: { created: 1003 }, text: 'User requested that active blocking work be moved to the background.' }),
+      // 真人输入不应带 synthetic 标记
+      (() => ({ id: 'm4', session_id: 'ses_s', type: 'user', seq: 4, time_created: 1004, time_updated: 1004, data: JSON.stringify({ time: { created: 1004 }, text: 'hi' }) }))(),
+    ]);
+    const infos = messages.map((m) => m.info as any);
+    expect(infos.map((i) => i.role)).toEqual(['user', 'user', 'user', 'user']);
+    expect(infos[0]).toMatchObject({ synthetic: true, syntheticKind: 'shell' });
+    expect(infos[1]).toMatchObject({ synthetic: true, syntheticKind: 'subagent' });
+    expect(infos[2]).toMatchObject({ synthetic: true, syntheticKind: 'system' });
+    expect(infos[3].synthetic).toBeUndefined();
+    expect(infos[3].syntheticKind).toBeUndefined();
+  });
 });
