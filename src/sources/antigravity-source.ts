@@ -163,6 +163,18 @@ export function convertAntigravityStepsToMessages(
   let lastAssistant: UnifiedMessage | null = null;
   let lastTs = 0;
 
+  /** 新一轮开始时收口残留的 running tool（排除已转后台任务、结果走 SYSTEM_MESSAGE 的） */
+  const clearPendingTools = () => {
+    const bgParts = new Set(backgroundTasks.values());
+    for (const part of pendingTools) {
+      if (part.state?.status === 'running' && !bgParts.has(part)) {
+        part.state.status = 'error';
+        part.state.error = part.state.error || 'interrupted: tool call has no result';
+      }
+    }
+    pendingTools.length = 0;
+  };
+
   /** 合成消息：SYSTEM_MESSAGE / 无主 GENERIC 等没有原生 message 承载的内容 */
   const pushSynthetic = (
     id: string,
@@ -232,7 +244,7 @@ export function convertAntigravityStepsToMessages(
     }
 
     if (step.type === 'USER_INPUT') {
-      pendingTools.length = 0;
+      clearPendingTools();
       const text = extractAntigravityUserText(step.content);
       // 硬门禁：只有 source=USER_EXPLICIT 是真人输入；缺 source 时按 type 兜底（兼容旧转录）
       if (step.source && step.source !== 'USER_EXPLICIT') {
@@ -253,7 +265,7 @@ export function convertAntigravityStepsToMessages(
     }
 
     if (step.type === 'PLANNER_RESPONSE') {
-      pendingTools.length = 0;
+      clearPendingTools();
       const parts: any[] = [];
       if (step.thinking) {
         parts.push({ id: `${msgId}_think`, sessionID: sessionId, messageID: msgId, type: 'reasoning', text: step.thinking });
@@ -262,11 +274,16 @@ export function convertAntigravityStepsToMessages(
         step.tool_calls.forEach((tc, idx) => {
           const parsedInput = parseToolArgs(tc.args);
           const filediff = computeAntigravityToolFileDiff(tc.name || '', parsedInput);
+          // ERROR/CANCELED 的 PLANNER_RESPONSE 后不会再产出 GENERIC 结果，不能留 running 卡死状态
+          const stepFailed = step.status === 'ERROR' || step.status === 'CANCELED';
           const state: any = {
-            status: step.status === 'DONE' ? 'completed' : 'running',
+            status: step.status === 'DONE' ? 'completed' : stepFailed ? 'error' : 'running',
             input: parsedInput,
             time: { start: ts, end: ts },
           };
+          if (stepFailed) {
+            state.error = step.error || `planner response ${step.status}`;
+          }
           if (filediff) {
             state.metadata = { filediff };
           }

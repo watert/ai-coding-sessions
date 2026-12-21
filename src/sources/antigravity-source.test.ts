@@ -783,4 +783,59 @@ describe('antigravity source', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('PLANNER_RESPONSE ERROR 残留 tool 不卡 running，后续正常收尾判 done', async () => {
+    const steps: AntigravityTranscriptStep[] = [
+      {
+        step_index: 0,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-21T15:01:54Z',
+        content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T15:01:54Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=干活\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'ERROR',
+        error: 'stream reading error: unexpected EOF',
+        created_at: '2026-12-21T15:02:00Z',
+        model: 'gemini-helium-medium',
+        tool_calls: [{ name: 'update_focus', args: { focus: 'x' } }],
+      },
+      {
+        step_index: 2,
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-21T15:02:22Z',
+        error: 'API error (attempt 1): stream reading error: unexpected EOF',
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-21T15:03:28Z',
+        model: 'gemini-helium-medium',
+        content: '完成了',
+      },
+    ];
+
+    const msgs = convertAntigravityStepsToMessages('s-err', steps, '/tmp', 'parent-1');
+    const toolPart = (msgs[1].parts as any[]).find((p) => p.type === 'tool');
+    expect(toolPart.state.status).toBe('error');
+    expect(toolPart.state.error).toBe('stream reading error: unexpected EOF');
+
+    const info = await convertAntigravitySession(
+      {
+        sessionId: 's-err',
+        title: 's-err',
+        directory: '/tmp',
+        parentId: 'parent-1',
+        createdAt: 0,
+        updatedAt: 0,
+        dirtyMark: '',
+      },
+      steps,
+    );
+    expect(info.session_status).toBe('done');
+  });
 });
