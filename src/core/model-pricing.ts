@@ -55,6 +55,12 @@ export const AI_MODEL_PRICING_TABLE: ModelPricing[] = [
     id: "k3.1-pro-highspeed", name: "Kimi K3.1 Pro Highspeed", totalContext: "1M", maxOutput: "1M",
     priceCurrency: 'CNY', inputPrice: 26, outputPrice: 136, cacheReadPrice: 1.3, cacheWritePrice: 26,
   },
+  // K3.2 Flash 官方人民币价(2026-12-22 发布): 2/8, cache 读 0.04(与 DeepSeek V4.1 Flash 高峰价一致), 固定价无峰谷;
+  // cache 写(5min) 按 K3 家族惯例同未命中输入价 2
+  {
+    id: "k3.2-flash", name: "Kimi K3.2 Flash", totalContext: "1M", maxOutput: "128K",
+    priceCurrency: 'CNY', inputPrice: 2, outputPrice: 8, cacheReadPrice: 0.04, cacheWritePrice: 2,
+  },
   {
     id: "kimi-k2.6", name: "Kimi K2.6", totalContext: "262K", maxOutput: "32K",
     priceCurrency: 'CNY', inputPrice: 6.5, outputPrice: 27.0, cacheReadPrice: 1.1,
