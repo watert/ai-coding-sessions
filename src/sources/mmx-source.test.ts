@@ -108,6 +108,7 @@ function writeRuntimeDb(root: string, row: {
   parentSessionId?: string;
   agentName?: string;
   sessionKind?: string;
+  status?: string;
 }): string {
   const dbPath = path.join(root, 'v2', 'sqlite', 'runtime-state.sqlite');
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -120,7 +121,7 @@ function writeRuntimeDb(root: string, row: {
     row.isDefault ? 1 : 0,
     row.projectId ?? null,
     row.title ?? null,
-    'idle',
+    row.status ?? 'idle',
     0,
     row.parentSessionId ?? null,
     row.agentName ?? null,
@@ -409,5 +410,71 @@ describe('mmx source cwd/project', () => {
     expect(info.total_output).toBe(50);
     expect(info.total_cache_read).toBe(200);
     expect(info.total_tokens).toBe(350);
+  });
+
+  test('runtime sqlite status 终态优先于末条 assistant stopReason（send_to_user 收尾场景）', async () => {
+    // 复刻 mvs_803c0aae…: assistant stopReason=toolUse + toolResult(send_to_user) 收尾
+    const tailToolUse = [
+      {
+        message_id: 'u1',
+        turn_id: 't1',
+        message: { role: 'user' as const, content: [{ type: 'text' as const, text: 'hi' }], timestamp: 1000 },
+      },
+      {
+        message_id: 'a1',
+        turn_id: 't1',
+        message: {
+          role: 'assistant' as const,
+          provider: 'minimax',
+          model: 'MiniMax-M4',
+          usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 12 },
+          stopReason: 'toolUse',
+          timestamp: 2000,
+          content: [{ type: 'toolCall' as const, id: 'tc1', name: 'send_to_user', arguments: { content: 'ok' } }],
+        },
+      },
+      {
+        message_id: 'r1',
+        turn_id: 't1',
+        message: {
+          role: 'toolResult' as const,
+          toolCallId: 'tc1',
+          toolName: 'send_to_user',
+          isError: false,
+          timestamp: 2100,
+          content: [{ type: 'text' as const, text: '{"delivered":true}' }],
+        },
+      },
+    ];
+    const { messages } = convertMmxMessages(SESSION_ID, tailToolUse);
+    const baseItem = {
+      sessionId: SESSION_ID,
+      sessionDir: '/tmp/fake',
+      manifestPath: '/tmp/fake/manifest.json',
+      messagesPath: '/tmp/fake/messages.jsonl',
+      createdAt: 1000,
+      updatedAt: 2100,
+      dirtyMark: '0',
+      mtimeMs: 2100,
+      size: 100,
+    };
+    // 无 runtimeStatus（旧缓存/缺 sqlite）仍按 stopReason → in-progress
+    expect((await convertMmxSession(baseItem, messages)).session_status).toBe('in-progress');
+    // runtime 终态：idle→done / aborted→aborted / error→error
+    expect((await convertMmxSession({ ...baseItem, runtimeStatus: 'idle' }, messages)).session_status).toBe('done');
+    expect((await convertMmxSession({ ...baseItem, runtimeStatus: 'aborted' }, messages)).session_status).toBe('aborted');
+    expect((await convertMmxSession({ ...baseItem, runtimeStatus: 'error' }, messages)).session_status).toBe('error');
+    // 非终态（运行中）回退 stopReason
+    expect((await convertMmxSession({ ...baseItem, runtimeStatus: 'started' }, messages)).session_status).toBe('in-progress');
+  });
+
+  test('sqlite status 进入 runtimeStatus 与 dirtyMark', async () => {
+    const root = makeRoot();
+    writeSession(root);
+    writeRuntimeDb(root, { status: 'aborted' });
+    setEnv({ MMX_SESSIONS_DIR: path.join(root, 'v2', 'sessions'), MMX_RUNTIME_DB: undefined });
+    const list = await listMmxCodeSessions();
+    expect(list[0].runtimeStatus).toBe('aborted');
+    expect(list[0].dirtyMark).toContain('aborted');
   });
 });

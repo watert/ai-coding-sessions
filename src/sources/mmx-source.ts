@@ -96,11 +96,22 @@ function normalizeProviderModel(
 
 // ==================== status 映射 ====================
 
-/** mmx stopReason → session_status（取值实测：stop / toolUse） */
+/**
+ * mmx stopReason / runtime status → session_status
+ * - runtime-state.sqlite 的 local_runtime_sessions.status 是权威终态信号：
+ *   以 send_to_user 等工具收尾的 turn 最后一条 assistant stopReason 常为 toolUse，
+ *   仅靠 stopReason 会误判 in-progress；runtime 已落 idle / aborted / error 时直接采信
+ * - 非终态（started 等）或 sqlite 缺失时回退末条 assistant stopReason（实测：stop / toolUse）
+ */
 function mapMmxStatus(
   messages: UnifiedMessage[],
   lastStopReason?: string,
+  runtimeStatus?: string,
 ): UnifiedSessionInfo['session_status'] {
+  const rs = String(runtimeStatus || '').toLowerCase();
+  if (rs === 'idle' || rs === 'ended' || rs === 'completed' || rs === 'done') return 'done';
+  if (rs === 'aborted' || rs === 'cancelled' || rs === 'canceled') return 'aborted';
+  if (rs === 'error' || rs === 'failed') return 'error';
   const r = String(lastStopReason || '').toLowerCase();
   if (r === 'stop' || r === 'end_turn' || r === 'eos') return 'done';
   if (r === 'tooluse' || r === 'tool_use' || r === 'tool_calls') return 'in-progress';
@@ -717,7 +728,7 @@ export async function convertMmxSession(
   const { stats, unifiedMessages, pricing } = await getMmxSessionStats(session, preloadedMessages, resolvedTiming);
   const lastAsst = [...unifiedMessages].reverse().find((m) => m.info.role === 'assistant');
   const lastStopReason = lastAsst?.info.finish || (lastAsst?.info as any)?.stopReason;
-  const session_status = mapMmxStatus(unifiedMessages, lastStopReason);
+  const session_status = mapMmxStatus(unifiedMessages, lastStopReason, session.runtimeStatus);
 
   const activity = buildActivitySpanFromUnifiedMessages(
     unifiedMessages,

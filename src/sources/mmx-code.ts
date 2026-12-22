@@ -194,6 +194,8 @@ export type MmxSessionItem = {
   cwd?: string;
   /** runtime sqlite 的会话标题（自动生成/审核后的展示标题） */
   title?: string;
+  /** runtime sqlite 的会话状态（idle / aborted / error / started …），终态判定权威来源 */
+  runtimeStatus?: string;
   /** 父会话 id（subagent / background worker，来自 runtime sqlite parent_session_id） */
   parentSessionId?: string;
   /** mtime:size:cwd:locator mtime:size 形式的便宜脏标记（cwd 变化需重算 project） */
@@ -899,6 +901,7 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
     const timingMark = meta?.timingMark || '';
     const parentSessionId = meta?.parentSessionId;
     const title = meta?.title;
+    const runtimeStatus = meta?.status;
     out.push({
       sessionId: String(manifest.sessionId),
       sessionDir,
@@ -908,8 +911,9 @@ async function loadMmxSessionItems(opts?: { peekUser?: boolean }): Promise<MmxSe
       updatedAt,
       cwd,
       title,
+      runtimeStatus,
       parentSessionId,
-      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}:${locStat.mtimeMs}:${locStat.size}:${snapMark}:${timingMark}:${parentSessionId || ''}:${title || ''}`,
+      dirtyMark: `${stat.mtimeMs}:${stat.size}:${cwd || ''}:${locStat.mtimeMs}:${locStat.size}:${snapMark}:${timingMark}:${parentSessionId || ''}:${title || ''}:${runtimeStatus || ''}`,
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       firstUserText: peek?.firstUserText,
