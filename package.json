@@ -29,7 +29,7 @@
   ],
   "scripts": {
     "check": "bunx tsc --noEmit --project tsconfig.json",
-    "test": "bun test src",
+    "test": "bun test src skills",
     "cli": "bun src/store/cli.ts",
     "sync": "bun src/store/cli.ts sync",
     "sync:reconcile": "bun src/store/cli.ts sync --days=7 --source=all --reconcile"

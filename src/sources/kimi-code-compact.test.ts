@@ -2,9 +2,10 @@ import { describe, it, expect } from 'bun:test';
 import { listKimiCodeMessages } from './kimi-code';
 import { getSessionDetail } from './index';
 
+const LIVE = process.env.ACS_LIVE_TESTS === '1';
 const COMPACT_SESSION_ID = 'session_50bd1f70-0cf9-4555-8b37-2c6eeef55e49';
 
-describe('Kimi compaction session_50bd1f70', () => {
+describe.skipIf(!LIVE)('Kimi compaction session_50bd1f70 (live, ACS_LIVE_TESTS=1)', () => {
   it('应解析出 compact 消息及 summary 用量', async () => {
     const raw = await listKimiCodeMessages({ sessionId: COMPACT_SESSION_ID });
     const compact = raw.find(m => m.text?.startsWith('[Context Compacted]'));
@@ -31,22 +32,16 @@ describe('Kimi compaction session_50bd1f70', () => {
     const MANUAL_ID = 'session_c147977d-a31d-4217-954a-9e14276897c7';
     const raw = await listKimiCodeMessages({ sessionId: MANUAL_ID });
     const compact = raw.find(m => m.text?.startsWith('[Context Compacted]'));
-    if (!compact) {
-      console.log('manual compact sample 不存在，跳过');
-      return;
-    }
-    expect(compact.text).toContain('手动压缩');
+    expect(compact).toBeDefined();
+    expect(compact!.text).toContain('手动压缩');
   });
 
   it('compact 后无下一句 prompt 应判 done 而非 in-progress', async () => {
     // 以 compact 结尾、之后无新 user
     const END_WITH_COMPACT = 'session_eee107d8-1d84-4eef-881b-4b2d4e78e2b0';
     const detail = await getSessionDetail({ sessionId: END_WITH_COMPACT, source: 'kimi' });
-    if (!detail) {
-      console.log('end-with-compact sample 不存在，跳过');
-      return;
-    }
-    const last = detail.messages[detail.messages.length - 1];
+    expect(detail).toBeDefined();
+    const last = detail!.messages[detail!.messages.length - 1];
     expect(last?.info?.compaction).toBe(true);
     expect(last?.info?.finish).toBe('stop');
     expect(last?.info?.time?.completed).toBeTruthy();
