@@ -1,0 +1,26 @@
+name: windows-manual
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - run: bun install
+      - run: bun run check
+      - run: bun test src skills
