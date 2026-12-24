@@ -30,6 +30,21 @@ function setEnv(patch: Record<string, string | undefined>): void {
   }
 }
 
+/** Windows 下 sqlite 句柄释放有延迟，删临时目录做有限重试 + 主动 GC */
+function rmTmpDir(dir: string): void {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (e: any) {
+      const busy = e?.code === 'EBUSY' || e?.code === 'EPERM' || e?.code === 'ENOTEMPTY';
+      if (!busy || attempt === 5) throw e;
+      Bun.gc?.(true);
+      Bun.sleepSync(50 * (attempt + 1));
+    }
+  }
+}
+
 afterEach(() => {
   closeSqliteDb(SQLITE_INSTANCE);
   for (const k of ENV_KEYS) {
@@ -38,7 +53,7 @@ afterEach(() => {
     else process.env[k] = v;
     delete savedEnv[k];
   }
-  for (const dir of tmpRoots.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of tmpRoots.splice(0)) rmTmpDir(dir);
 });
 
 const SESSION_ID = 'mvs_aaaabbbbccccddddeeeeffff00001111';
@@ -170,9 +185,11 @@ function makeRoot(): string {
 describe('mmx source cwd/project', () => {
   test('runtime db path 与 sessions 根同源', () => {
     setEnv({ MMX_SESSIONS_DIR: '/tmp/x/v2/sessions', MMX_RUNTIME_DB: undefined });
-    expect(resolveMmxRuntimeDbPath()).toBe('/tmp/x/v2/sqlite/runtime-state.sqlite');
+    expect(resolveMmxRuntimeDbPath()).toBe(
+      path.join(path.dirname(path.resolve('/tmp/x/v2/sessions')), 'sqlite', 'runtime-state.sqlite'),
+    );
     setEnv({ MMX_RUNTIME_DB: '/tmp/custom/state.sqlite' });
-    expect(resolveMmxRuntimeDbPath()).toBe('/tmp/custom/state.sqlite');
+    expect(resolveMmxRuntimeDbPath()).toBe(path.resolve('/tmp/custom/state.sqlite'));
   });
 
   test('sqlite project_workspace_dir 作为 project（新版无 agent-context 注入）', async () => {

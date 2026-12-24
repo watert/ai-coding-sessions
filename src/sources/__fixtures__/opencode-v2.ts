@@ -423,9 +423,25 @@ function v1MessageData(session: LSession, msg: LMessage) {
   };
 }
 
+/**
+ * fixture 专用建库：一次性临时库关闭同步落盘，并把全部 DDL/INSERT 收进单个事务。
+ * Windows 上每条自动提交 INSERT 都要创建/删除 -journal 并 fsync，4 个库 ~600 条
+ * 可拖到 10s+，撞上 bun test 的 beforeAll hook 超时。
+ */
+function openFixtureDb(dbPath: string): Database {
+  const db = new Database(dbPath, { create: true });
+  db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF; BEGIN;');
+  return db;
+}
+
+function closeFixtureDb(db: Database): void {
+  db.exec('COMMIT');
+  db.close();
+}
+
 function createV1Db(root: string): string {
   const dbPath = path.join(root, 'opencode.db');
-  const db = new Database(dbPath, { create: true });
+  const db = openFixtureDb(dbPath);
   db.exec(`
     CREATE TABLE project (
       id TEXT PRIMARY KEY, worktree TEXT, vcs TEXT, name TEXT, icon_url TEXT, icon_color TEXT,
@@ -502,7 +518,7 @@ function createV1Db(root: string): string {
     });
   });
 
-  db.close();
+  closeFixtureDb(db);
   return dbPath;
 }
 
@@ -562,7 +578,7 @@ function v2AssistantData(msg: LMessage, sessionId: string) {
 
 function createV2Db(root: string, sessions: LSession[], splitParts = false): string {
   const dbPath = path.join(root, 'opencode.db');
-  const db = new Database(dbPath, { create: true });
+  const db = openFixtureDb(dbPath);
   db.exec(`
     CREATE TABLE project (
       id TEXT PRIMARY KEY, worktree TEXT, vcs TEXT, name TEXT, time_created INTEGER, time_updated INTEGER, sandboxes TEXT
@@ -670,7 +686,7 @@ function createV2Db(root: string, sessions: LSession[], splitParts = false): str
     }
   });
 
-  db.close();
+  closeFixtureDb(db);
   return dbPath;
 }
 

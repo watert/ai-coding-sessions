@@ -292,15 +292,17 @@ describe('matchesCwd', () => {
     });
     expect(sessionPathCandidates(relOnly)).toEqual([]);
 
+    // Windows 上 path.resolve('/', ...) 会带当前盘符，用平台无关的绝对路径输入
+    const absWorktree = path.resolve('/', 'Users/waterwu/www/github/housipaya').replace(/\\/g, '/');
     const mixed = makeSession({
       id: 'mixed',
       project_id: 'opaque-id',
       project_name: 'housipaya',
-      project_worktree: '/Users/waterwu/www/github/housipaya',
+      project_worktree: absWorktree,
       directory: '~/sessions/x',
     });
     expect(sessionPathCandidates(mixed)).toEqual([
-      '/Users/waterwu/www/github/housipaya',
+      absWorktree,
       normalizeCwd('~/sessions/x'),
     ]);
   });

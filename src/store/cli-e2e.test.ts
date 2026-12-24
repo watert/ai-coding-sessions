@@ -14,6 +14,20 @@ import type { UnifiedSessionInfo } from '../sources/types';
 const storeDir = path.dirname(fileURLToPath(import.meta.url));
 const cliPath = path.join(storeDir, 'cli.ts');
 
+// Windows 下 SQLite WAL 与 Bun.spawnSync 子进程句柄释放有延迟，删临时目录做有限退避重试
+async function rmTmpDirWithRetry(dir: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 20 });
+      return;
+    } catch (e: any) {
+      const transient = ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(e?.code);
+      if (!transient || attempt >= 20) throw e;
+      await Bun.sleep(50);
+    }
+  }
+}
+
 function runCli(
   argv: string[],
   env: Record<string, string>,
@@ -289,8 +303,8 @@ describe('cli end-to-end', () => {
     }
   });
 
-  afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+  afterAll(async () => {
+    await rmTmpDirWithRetry(tmpDir);
   });
 
   test('空参输出全局 help；未知命令报错；子命令 help 精简输出', () => {

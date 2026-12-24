@@ -14,6 +14,20 @@ import type { UnifiedSessionDetail, UnifiedSessionInfo } from '../sources/types'
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-toolcalls-'));
 
+// Windows 下 SQLite WAL 句柄释放有延迟，删临时目录做有限退避重试
+async function rmTmpDirWithRetry(dir: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 20 });
+      return;
+    } catch (e: any) {
+      const transient = ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(e?.code);
+      if (!transient || attempt >= 20) throw e;
+      await Bun.sleep(50);
+    }
+  }
+}
+
 function msg(info: any, parts: any[]) {
   return { info, parts };
 }
@@ -44,9 +58,9 @@ beforeAll(() => {
   initStoreDb({ dbPath: path.join(tmpDir, 'test.sqlite'), metaPath: path.join(tmpDir, 'test.meta.json') });
 });
 
-afterAll(() => {
+afterAll(async () => {
   closeStoreDb();
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  await rmTmpDirWithRetry(tmpDir);
 });
 
 describe('session-tool-calls', () => {
@@ -251,7 +265,7 @@ describe('tool call 行归因 (model / day)', () => {
       expect(oldRows[0].details).toBeUndefined();
     } finally {
       closeStoreDb();
-      fs.rmSync(legacyDir, { recursive: true, force: true });
+      await rmTmpDirWithRetry(legacyDir);
       await initStoreDb({ dbPath: path.join(tmpDir, 'test.sqlite'), metaPath: path.join(tmpDir, 'test.meta.json') });
     }
   });

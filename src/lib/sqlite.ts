@@ -69,12 +69,15 @@ export async function initSqliteDb(
     if (!readonly) {
       instance.db = new Database(dbPath, { readwrite: true, create: true });
     } else {
+      let db: import('bun:sqlite').Database | null = null;
       try {
-        const db = new Database(toReadonlyUri(dbPath), { readonly: true });
+        db = new Database(toReadonlyUri(dbPath), { readonly: true });
         // 探测：旧 { readonly:true } 路径 ctor 成功但 prepare 会 CANTOPEN
         db.prepare('SELECT 1').get();
         instance.db = db;
       } catch {
+        // 探测失败先关掉已打开的句柄再回退，避免泄漏句柄锁死文件（Windows 上直接 EBUSY）
+        try { db?.close(); } catch {}
         console.warn(
           `[sqlite:${instanceId}] readonly 打开失败，回退 readwrite(create:false): ${dbPath}`,
         );

@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -72,11 +72,16 @@ const normUsageByDay = (days: any[] | undefined) => (days || []).map((d) => ({
   byModel: (d.byModel || []).filter((m: any) => (m.tokens || 0) > 0),
 }));
 
+/**
+ * fixture 在模块加载阶段建好，不占用 bun test 的 beforeAll hook 超时预算（默认 5s）；
+ * Windows 上新建/写入多个 SQLite 库可能明显慢于 POSIX，放 hook 里容易触发 hook timed out。
+ */
+const v1: OcFixture = createOpencodeV1LogicalFixture();
+const v2: OcFixture = createOpencodeV2SharedFixture();
+const v2WithIdle: OcFixture = createOpencodeV2Fixture();
+const v2Parts: OcFixture = createOpencodeV2PartsFixture();
+
 describe('OpenCode v2 (session_v2 / session_message)', () => {
-  let v1: OcFixture;
-  let v2: OcFixture;
-  let v2WithIdle: OcFixture;
-  let v2Parts: OcFixture;
   let prevDb: string | undefined;
 
   /** 切库：schema 版本缓存在连接上，必须先 close 再 init（用 OPENCODE_DB_PATH 固定路径） */
@@ -90,16 +95,19 @@ describe('OpenCode v2 (session_v2 / session_message)', () => {
 
   beforeAll(() => {
     prevDb = process.env.OPENCODE_DB_PATH;
-    v1 = createOpencodeV1LogicalFixture();
-    v2 = createOpencodeV2SharedFixture();
-    v2WithIdle = createOpencodeV2Fixture();
-    v2Parts = createOpencodeV2PartsFixture();
   });
 
   afterAll(() => {
     closeOpencodeDb();
     if (prevDb === undefined) delete process.env.OPENCODE_DB_PATH;
     else process.env.OPENCODE_DB_PATH = prevDb;
+    for (const fx of [v1, v2, v2WithIdle, v2Parts]) {
+      try {
+        rmSync(fx.dir, { recursive: true, force: true });
+      } catch {
+        // Windows 上句柄释放可能滞后，清理失败不影响断言结果
+      }
+    }
   });
 
   it('版本探测：只有 v1 表 → v1；只有 v2 表 → v2；两表共存取仍在写入的那张', async () => {

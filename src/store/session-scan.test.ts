@@ -6,6 +6,20 @@ import { initStoreDb, closeStoreDb, getStoreDb } from './db';
 import { buildScanMatcher, prefilterPromptSessionKeys, scanPreview, scanPromptRows, scanSessions } from './session-scan';
 import type { UnifiedSessionInfo } from '../sources/types';
 
+// Windows 下 SQLite WAL 句柄释放有延迟，删临时目录做有限退避重试
+async function rmTmpDirWithRetry(dir: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 20 });
+      return;
+    } catch (e: any) {
+      const transient = ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(e?.code);
+      if (!transient || attempt >= 20) throw e;
+      await Bun.sleep(50);
+    }
+  }
+}
+
 function mkSession(overrides: Partial<UnifiedSessionInfo> = {}): UnifiedSessionInfo {
   return {
     source: 'grok',
@@ -100,9 +114,9 @@ describe('prefilterPromptSessionKeys', () => {
     insert.run('grok', 'sess-3', 0, 4000, 'Unrelated prompt text', null);
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     closeStoreDb();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await rmTmpDirWithRetry(tmpDir);
   });
 
   it('空 pattern 返回 null', () => {

@@ -23,6 +23,21 @@ import {
 } from './antigravity-source';
 import { AI_MODEL_PRICING_TABLE } from '../core/model-pricing';
 
+/** Windows 下 sqlite 句柄释放有延迟，删临时目录做有限重试 + 主动 GC */
+function rmTmpDir(dir: string): void {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (e: any) {
+      const busy = e?.code === 'EBUSY' || e?.code === 'EPERM' || e?.code === 'ENOTEMPTY';
+      if (!busy || attempt === 5) throw e;
+      Bun.gc?.(true);
+      Bun.sleepSync(50 * (attempt + 1));
+    }
+  }
+}
+
 describe('antigravity source', () => {
   test('extractAntigravityUserText & parseWorkspaceUris', () => {
     const raw = `<USER_REQUEST>\n帮我查一下日志\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-03T15:08:58+08:00.\n</ADDITIONAL_METADATA>`;
@@ -326,7 +341,7 @@ describe('antigravity source', () => {
       closeAntigravityDb();
       if (prevHome === undefined) delete process.env.ANTIGRAVITY_HOME;
       else process.env.ANTIGRAVITY_HOME = prevHome;
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTmpDir(root);
     }
   });
 
@@ -421,7 +436,7 @@ describe('antigravity source', () => {
       closeAntigravityDb();
       if (prevHome === undefined) delete process.env.ANTIGRAVITY_HOME;
       else process.env.ANTIGRAVITY_HOME = prevHome;
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTmpDir(root);
     }
   });
 
@@ -492,8 +507,8 @@ describe('antigravity source', () => {
       closeAntigravityDb();
       if (prevHome === undefined) delete process.env.ANTIGRAVITY_HOME;
       else process.env.ANTIGRAVITY_HOME = prevHome;
-      fs.rmSync(rootDesktop, { recursive: true, force: true });
-      fs.rmSync(rootCli, { recursive: true, force: true });
+      rmTmpDir(rootDesktop);
+      rmTmpDir(rootCli);
     }
   });
 
@@ -780,7 +795,7 @@ describe('antigravity source', () => {
       closeAntigravityDb();
       if (prevHome === undefined) delete process.env.ANTIGRAVITY_HOME;
       else process.env.ANTIGRAVITY_HOME = prevHome;
-      fs.rmSync(root, { recursive: true, force: true });
+      rmTmpDir(root);
     }
   });
 

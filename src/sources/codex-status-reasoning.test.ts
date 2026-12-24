@@ -1,18 +1,34 @@
-import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'fs';
+import { afterAll, describe, expect, test } from 'bun:test';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { inferCodexStatusFromEvents, listCodexMessages } from './codex-code';
 import { getCodexSessionDetail } from './codex-source';
 
-function writeRollout(lines: any[]): string {
+/** 所有临时 CODEX_HOME，测试结束后统一清理 */
+const tempRoots: string[] = [];
+
+/** 同时返回 root 与 rolloutPath，避免按正斜杠 split 在 Windows 上切不动 */
+function writeRollout(lines: any[]): { root: string; rolloutPath: string } {
   const root = mkdtempSync(join(tmpdir(), 'acs-codex-status-'));
+  tempRoots.push(root);
   const dir = join(root, 'sessions', '2026', '12', '24');
   mkdirSync(dir, { recursive: true });
   const rolloutPath = join(dir, 'rollout-test.jsonl');
   writeFileSync(rolloutPath, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
-  return rolloutPath;
+  return { root, rolloutPath };
 }
+
+afterAll(() => {
+  for (const root of tempRoots) {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      // Windows 上临时句柄释放可能滞后，清理失败不影响断言结果
+    }
+  }
+  tempRoots.length = 0;
+});
 
 const t = (ms: number) => new Date(Date.UTC(2026, 11, 24, 4, 0, 0, ms)).toISOString();
 
@@ -55,7 +71,7 @@ describe('inferCodexStatusFromEvents', () => {
 
 describe('listCodexMessages: reasoning content + turn status', () => {
   test('reads reasoning text from content[].reasoning_text (new codex format)', async () => {
-    const rolloutPath = writeRollout([
+    const { rolloutPath } = writeRollout([
       { timestamp: t(0), type: 'session_meta', payload: { id: 's-reason', cwd: '/p' } },
       { timestamp: t(10), type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn1' } },
       {
@@ -80,7 +96,7 @@ describe('listCodexMessages: reasoning content + turn status', () => {
   });
 
   test('turn still running → assistant finish=tool-calls (in-progress)', async () => {
-    const rolloutPath = writeRollout([
+    const { rolloutPath } = writeRollout([
       { timestamp: t(0), type: 'session_meta', payload: { id: 's-run', cwd: '/p' } },
       { timestamp: t(10), type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn1' } },
       {
@@ -95,7 +111,7 @@ describe('listCodexMessages: reasoning content + turn status', () => {
   });
 
   test('splits tool-loop into one assistant message per model step (token_count boundary)', async () => {
-    const rolloutPath = writeRollout([
+    const { rolloutPath } = writeRollout([
       { timestamp: t(0), type: 'session_meta', payload: { id: 's-step', cwd: '/p' } },
       { timestamp: t(5), type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn1' } },
       { timestamp: t(6), type: 'event_msg', payload: { type: 'user_message', message: 'hi' } },
@@ -151,7 +167,7 @@ describe('listCodexMessages: reasoning content + turn status', () => {
   });
 
   test('task_complete.error → last assistant carries error', async () => {
-    const rolloutPath = writeRollout([
+    const { rolloutPath } = writeRollout([
       { timestamp: t(0), type: 'session_meta', payload: { id: 's-err', cwd: '/p' } },
       { timestamp: t(10), type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn1' } },
       {
@@ -169,7 +185,7 @@ describe('listCodexMessages: reasoning content + turn status', () => {
 
 describe('convertCodexSession: provider + status', () => {
   test('bare model uses session.modelProvider; native status wins', async () => {
-    const rolloutPath = writeRollout([
+    const { root } = writeRollout([
       {
         timestamp: t(0),
         type: 'session_meta',
@@ -184,7 +200,6 @@ describe('convertCodexSession: provider + status', () => {
         payload: { type: 'task_complete', error: { message: "Model DeepSeek-Flash isn't included in OpenCode Go." } },
       },
     ]);
-    const root = join(rolloutPath.split('/sessions/')[0]);
     const prev = process.env.CODEX_HOME;
     process.env.CODEX_HOME = root;
     try {

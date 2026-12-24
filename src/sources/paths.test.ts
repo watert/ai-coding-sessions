@@ -17,7 +17,7 @@ describe('source path resolvers (Windows-friendly)', () => {
   test('resolveClaudeBase defaults to ~/.claude when nothing exists', () => {
     // 隔离 XDG，避免本机真实目录干扰
     const env = { HOME: '/tmp/acs-home-none', XDG_CONFIG_HOME: '/tmp/acs-xdg-none' } as any;
-    expect(resolveClaudeBase(env)).toBe(path.join('/tmp/acs-home-none', '.claude'));
+    expect(resolveClaudeBase(env)).toBe(path.resolve('/tmp/acs-home-none', '.claude'));
   });
 
   test('resolveClaudeBase honors CLAUDE_CONFIG_DIR and projects parent', () => {
@@ -80,10 +80,10 @@ describe('source path resolvers (Windows-friendly)', () => {
   test('resolveGrokSessionsRoot / Zcode / Workbuddy env', () => {
     const home = '/tmp/acs-more-none';
     expect(resolveGrokSessionsRoot({ HOME: home } as any)).toBe(
-      path.join(home, '.grok', 'sessions'),
+      path.resolve(path.join(home, '.grok', 'sessions')),
     );
     expect(resolveZcodeDbPath({ HOME: home } as any)).toBe(
-      path.join(home, '.zcode', 'cli', 'db', 'db.sqlite'),
+      path.resolve(path.join(home, '.zcode', 'cli', 'db', 'db.sqlite')),
     );
     expect(resolveWorkbuddyRoot({ HOME: home } as any)).toBe(path.join(home, '.workbuddy'));
     const g = path.join(os.tmpdir(), 'grok-root');
@@ -111,7 +111,7 @@ describe('source path resolvers (Windows-friendly)', () => {
 
   test('resolveQoderBase defaults to ~/.qoder and honors QODER_CONFIG_DIR', () => {
     const home = '/tmp/acs-qoder-none';
-    expect(resolveQoderBase({ HOME: home } as any)).toBe(path.join(home, '.qoder'));
+    expect(resolveQoderBase({ HOME: home } as any)).toBe(path.resolve(path.join(home, '.qoder')));
     const root = path.join(os.tmpdir(), `qoder-cfg-${Date.now()}`);
     expect(resolveQoderBase({ QODER_CONFIG_DIR: root } as any)).toBe(path.resolve(root));
     // basename === projects → 取父目录

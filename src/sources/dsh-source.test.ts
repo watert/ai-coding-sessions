@@ -34,11 +34,13 @@ describe('dsh source', () => {
   });
 
   test('path resolve: DSH_SESSIONS_DIR / DSH_HOME', () => {
-    expect(resolveDshHome({ HOME: '/tmp/h', DSH_HOME: '/tmp/custom-dsh' })).toBe('/tmp/custom-dsh');
+    expect(resolveDshHome({ HOME: '/tmp/h', DSH_HOME: '/tmp/custom-dsh' }))
+      .toBe(path.resolve('/tmp/custom-dsh'));
     expect(resolveDshSessionsRoot({ HOME: '/tmp/h', DSH_HOME: '/tmp/custom-dsh' }))
-      .toBe('/tmp/custom-dsh/sessions');
-    expect(resolveDshSessionsRoot({ HOME: '/tmp/h', DSH_SESSIONS_DIR: '/tmp/sess' })).toBe('/tmp/sess');
-    expect(resolveDshHome({ HOME: '/tmp/h' })).toBe('/tmp/h/.dsh');
+      .toBe(path.join(path.resolve('/tmp/custom-dsh'), 'sessions'));
+    expect(resolveDshSessionsRoot({ HOME: '/tmp/h', DSH_SESSIONS_DIR: '/tmp/sess' }))
+      .toBe(path.resolve('/tmp/sess'));
+    expect(resolveDshHome({ HOME: '/tmp/h' })).toBe(path.join('/tmp/h', '.dsh'));
   });
 
   test('skip synthetic user; pair tool result; title from session/title', () => {

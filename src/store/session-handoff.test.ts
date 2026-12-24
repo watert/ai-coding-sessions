@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import path from 'node:path';
 import { buildHandoff, buildHandoffNextCommands, formatHandoffMarkdown } from './session-handoff';
 import {
   filterSessionsByCwd,
@@ -25,9 +26,11 @@ function sess(partial: Partial<UnifiedSessionInfo> & { id: string }): UnifiedSes
 
 describe('normalizeCwd / matchesCwd', () => {
   test('normalize strips trailing slash and resolves .', () => {
-    const n = normalizeCwd('.', '/Users/me/proj');
-    expect(n).toBe('/Users/me/proj');
-    expect(normalizeCwd('/Users/me/proj/')).toBe('/Users/me/proj');
+    // Windows 上 path.resolve('/', ...) 会带当前盘符，用平台无关的绝对路径输入
+    const absProj = path.resolve('/', 'Users/me/proj').replace(/\\/g, '/');
+    const n = normalizeCwd('.', absProj);
+    expect(n).toBe(absProj);
+    expect(normalizeCwd(`${absProj}/`)).toBe(absProj);
   });
 
   test('matches project_name exact and under monorepo', () => {
