@@ -325,7 +325,8 @@ export function mergeTokenStats(stats: (Partial<TokenStats> & { modelKey?: strin
   const merged = stats.reduce((acc, s) => ({
     totalTokens: acc.totalTokens + (s.totalTokens || 0),
     inputTokens: acc.inputTokens + (s.inputTokens || 0),
-    outputTokens: acc.outputTokens + (s.outputTokens || 0) - (s.reasoningTokens || 0),
+    // outputTokens 与 reasoningTokens 保持原始语义，禁止相减（opencode 等源 output 独立于 reasoning，相减会产生负数）
+    outputTokens: acc.outputTokens + (s.outputTokens || 0),
     reasoningTokens: acc.reasoningTokens + (s.reasoningTokens || 0),
     cacheReadTokens: acc.cacheReadTokens + (s.cacheReadTokens || 0),
     cacheWriteTokens: acc.cacheWriteTokens + (s.cacheWriteTokens || 0),
@@ -585,12 +586,17 @@ export function getOverallStats(messages: OpenCodeMessage[]): TokenStats {
       cacheRead: cumulativeTokens.cacheRead + delta.cacheRead, cacheWrite: cumulativeTokens.cacheWrite + delta.cacheWrite,
     };
     const endTokens = { ...cumulativeTokens };
-    // 该轮最终上下文窗口: 取最后一条有 tokens 的 assistant（优先 context.total）
-    // 桶内峰值更贴近「本轮 high context」（末条若 compact 后回落会偏低时取 max）
+    // 该轮最终上下文窗口: 取时间上最后一条有 context 的 assistant（优先 context.total），保留 compact 后的回落
     let contextSize = 0;
+    let lastCtxTime = -1;
     for (const m of msgs) {
       const c = resolveMessageContextSize(m.info.tokens);
-      if (c > contextSize) contextSize = c;
+      if (c <= 0) continue;
+      const t = m.info.time?.completed || m.info.time?.created || 0;
+      if (t >= lastCtxTime) {
+        lastCtxTime = t;
+        contextSize = c;
+      }
     }
     const startTime = userMsg.info.time.created;
     const endTime = msgs.length > 0 ? Math.max(...msgs.map(m => m.info.time.completed || m.info.time.created)) : startTime;

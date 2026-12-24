@@ -189,7 +189,7 @@ describe('resolveMessageContextSize / trend context', () => {
     expect(stats.trends?.[0].userMsgId).toBe('u1');
   });
 
-  it('contextSize 取桶内峰值而非仅末条', () => {
+  it('contextSize 取末条而非桶内峰值（保留 compact 回落）', () => {
     const messages: OpenCodeMessage[] = [
       msg({ id: 'u1', role: 'user' }),
       msg({
@@ -202,9 +202,9 @@ describe('resolveMessageContextSize / trend context', () => {
       }),
     ];
     (messages[1].info.tokens as any).context = { total: 200_000, input: 1, cacheRead: 0 };
-    (messages[2].info.tokens as any).context = { total: 50_000, input: 1, cacheRead: 0 }; // 末条回落
+    (messages[2].info.tokens as any).context = { total: 50_000, input: 1, cacheRead: 0 }; // compact 后回落
     const stats = getOverallStats(messages);
-    expect(stats.trends?.[0].contextSize).toBe(200_000);
+    expect(stats.trends?.[0].contextSize).toBe(50_000);
   });
 });
 

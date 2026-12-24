@@ -32,7 +32,7 @@ import {
   OpenCodeMessageSchema,
   OpenCodeSessionExportSchema,
 } from './opencode';
-import { ensureModelsDevData, calculateSessionPricingFromUnifiedMessages } from '../pricing';
+import { ensureModelsDevData, calculateSessionPricing } from '../pricing';
 import { withConcurrencyLimit, thinkingEffortFields } from './utils';
 import { syncDur } from '../lib/sync-logger';
 import { filterActivityOverlap, filterTimestampInRange, getSessionActivityBounds } from '../lib/date-utils';
@@ -717,7 +717,22 @@ export async function getSessionDetail(
       return null;
     }
 
-    const pricing = calculateSessionPricingFromUnifiedMessages(detail.messages);
+    // OpenCode 的 tokens.output 不含 reasoning，显式并入计费输出以对齐 list / usage_by_day / opencode.ts 口径
+    const pricingInputs = detail.messages
+      .filter((m) => m.info?.modelID || m.info?.model?.modelID)
+      .map((m) => ({
+        providerID: m.info.providerID || m.info.model?.providerID,
+        modelID: (m.info.modelID || m.info.model?.modelID)!,
+        tokens: {
+          input: m.info.tokens?.input || 0,
+          output: (m.info.tokens?.output || 0) + (m.info.tokens?.reasoning || 0),
+          cacheRead: m.info.tokens?.cache?.read || 0,
+          cacheWrite: m.info.tokens?.cache?.write || 0,
+          total: m.info.tokens?.total,
+        },
+        timestamp: m.info.time?.created || undefined,
+      }));
+    const pricing = calculateSessionPricing(pricingInputs);
     return {
       ...detail,
       info: {

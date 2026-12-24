@@ -52,4 +52,19 @@ describe('TokenStats.cacheRate', () => {
     const stats = getOverallStats(messages);
     expect(stats.cacheRate).toBeCloseTo(900 / 1100, 6);
   });
+
+  it('mergeTokenStats 在 output < reasoning 时保持原始值且不为负数', () => {
+    const stats = mergeTokenStats([{
+      totalTokens: 21566,
+      inputTokens: 19444,
+      outputTokens: 114,
+      reasoningTokens: 216,
+      cacheReadTokens: 1792,
+      cacheWriteTokens: 0,
+      modelKey: 'kimi-code-plan-cn/k3.2-flash',
+      tools: [],
+    }]);
+    expect(stats.outputTokens).toBe(114);
+    expect(stats.reasoningTokens).toBe(216);
+  });
 });
