@@ -1,5 +1,5 @@
 /** model-only 注入消息过滤 (todo_reminder 等) 单测 */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'bun:test';
 import { isZcodeModelOnlyMessage, filterZcodeVisibleMessages, convertZcodeMessage } from './zcode-source';
 import type { ZcodeMessageItem } from './zcode-code';
 

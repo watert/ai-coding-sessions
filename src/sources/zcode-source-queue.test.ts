@@ -1,5 +1,5 @@
 /** ZCode 运行中插入 / 排队来源判定单测 */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'bun:test';
 import { classifyZcodeUserQueueOrigin, convertZcodeMessage } from './zcode-source';
 import type { ZcodeMessageItem } from './zcode-code';
 
