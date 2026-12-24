@@ -7,6 +7,7 @@ import {
   listCodexSessions,
   listCodexMessages,
   getCodexSessionUsageSummary,
+  getCodexRolloutStatus,
   type CodexSessionItem,
   type CodexMessageItem,
 } from './codex-code';
@@ -42,6 +43,7 @@ function convertCodexMessage(
   msg: CodexMessageItem,
   sessionId: string,
   onFallback?: (msgId: string, streamDurationMs: number, latencyMs: number, timestamp: number) => void,
+  provider?: string,
 ): UnifiedMessage {
   const timestamp = msg.timestamp;
   const streamDurationMs = msg.streamDurationMs || 0;
@@ -72,11 +74,15 @@ function convertCodexMessage(
       const parts = msg.model.split('/');
       messageInfo.model = { providerID: parts[0], modelID: parts.slice(1).join('/') };
     } else {
-      messageInfo.model = { providerID: 'codex', modelID: msg.model };
+      // 裸模型名用 thread 的 model_provider（minimax-cn / opencode-go / kimi-for-coding…），
+      // 不要写死 'codex'，前端靠它选模型 icon、pricing 靠它拼 modelKey
+      messageInfo.model = { providerID: provider || 'codex', modelID: msg.model };
     }
   }
 
   if (msg.thinkingEffort) messageInfo.thinkingEffort = msg.thinkingEffort;
+  if (msg.finish) messageInfo.finish = msg.finish;
+  if (msg.error) messageInfo.error = msg.error;
 
   if (msg.usage) {
     messageInfo.tokens = convertCodexUsageToTokens(msg.usage);
@@ -364,7 +370,7 @@ async function getCodexSessionStats(
 
     let fallbackCount = 0;
     const unifiedMessages = messages.map((msg) =>
-      convertCodexMessage(msg, session.sessionId, () => fallbackCount++),
+      convertCodexMessage(msg, session.sessionId, () => fallbackCount++, session.modelProvider),
     );
     stats.editDiffs = calculateEditDiffsFromCodexMessages(unifiedMessages);
     stats.bashSignals = classifyBashCommands(extractBashCommands(unifiedMessages));
@@ -381,7 +387,7 @@ async function getCodexSessionStats(
     let last_message: any | undefined;
     if (lastMsg) {
       try {
-        const converted = convertCodexMessage(lastMsg, session.sessionId);
+        const converted = convertCodexMessage(lastMsg, session.sessionId, undefined, session.modelProvider);
         last_message = converted.info;
         last_message_tokens = converted.info.tokens?.total;
       } catch {
@@ -421,7 +427,9 @@ export async function convertCodexSession(
       `[convertCodexSession] 时间字段回退汇总 sessionId=${session.sessionId} fallbackCount=${stats.fallbackCount}/${unifiedMessages.length}`,
     );
   }
-  const session_status = checkSessionStatus(unifiedMessages);
+  // 优先用 rollout 原生生命周期事件推断（报错 turn / 进行中 turn 之前靠消息 fallback 判不准）
+  const nativeStatus = session.rolloutPath ? getCodexRolloutStatus(session.rolloutPath) : 'unknown';
+  const session_status = nativeStatus !== 'unknown' ? nativeStatus : checkSessionStatus(unifiedMessages);
   const activity = buildActivitySpanFromUnifiedMessages(
     unifiedMessages,
     session.updatedAt,
@@ -501,7 +509,7 @@ export async function getCodexSessionDetail(sessionId: string): Promise<UnifiedS
   });
   let fallbackCount = 0;
   const unifiedMessages = messages.map((msg) =>
-    convertCodexMessage(msg, sessionId, () => fallbackCount++),
+    convertCodexMessage(msg, sessionId, () => fallbackCount++, session.modelProvider),
   );
   if (fallbackCount > 0) {
     console.warn(

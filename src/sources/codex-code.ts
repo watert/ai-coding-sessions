@@ -90,7 +90,13 @@ export type CodexMessageItem = {
   streamDurationMs?: number;
   parentID?: string;
   turnId?: string;
+  /** 结束原因：tool-calls=仍在进行中 / error / aborted；缺省由 time 推断 */
+  finish?: string;
+  /** turn 报错（task_complete.error） */
+  error?: any;
 };
+
+export type CodexSessionStatus = 'in-progress' | 'done' | 'error' | 'aborted' | 'unknown';
 
 // ==================== SQLite 路径 ====================
 
@@ -394,6 +400,37 @@ export function applyCodexCompaction(records: RolloutEvent[]): RolloutEvent[] {
   return [...synthetic, ...records.slice(startIndex)];
 }
 
+/**
+ * Codex 会把规则与环境上下文注入成 user 角色消息，不是真实用户输入：
+ * - "# AGENTS.md instructions for <path>\n\n<INSTRUCTIONS>...</INSTRUCTIONS>"
+ * - "<environment_context>...</environment_context>"
+ * - "<user_instructions>...</user_instructions>"
+ * 若注入块后还拼着真实 prompt，剥掉注入保留尾部；剥完为空则整条丢弃。
+ */
+const CODEX_INJECTED_USER_BLOCKS: RegExp[] = [
+  /^\s*#\s*AGENTS\.md instructions for [^\n]*\n[\s\S]*?<\s*\/\s*INSTRUCTIONS\s*>\s*/,
+  /^\s*<\s*INSTRUCTIONS\s*>[\s\S]*?<\s*\/\s*INSTRUCTIONS\s*>\s*/,
+  /^\s*<\s*environment_context\s*>[\s\S]*?<\s*\/\s*environment_context\s*>\s*/,
+  /^\s*<\s*user_instructions\s*>[\s\S]*?<\s*\/\s*user_instructions\s*>\s*/,
+];
+
+export function stripCodexInjectedUserText(text: string): string {
+  let out = text || '';
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const re of CODEX_INJECTED_USER_BLOCKS) {
+      const next = out.replace(re, '');
+      if (next !== out) {
+        out = next;
+        changed = true;
+      }
+    }
+  }
+  // 截断的 AGENTS.md 注入（没有闭合标签）整条丢弃
+  if (/^\s*#\s*AGENTS\.md instructions for\b/.test(out)) return '';
+  return out.trim();
+}
+
 /** 从 messages 列表丢弃末尾 N 个 user 及其后内容（thread_rolled_back） */
 export function dropLastUserTurns<T extends { role: string }>(messages: T[], numTurns: number): T[] {
   if (numTurns <= 0 || !messages.length) return messages;
@@ -420,15 +457,54 @@ function extractTextFromContent(content: unknown): string {
 
 function extractThinkingFromReasoning(payload: any): string {
   if (!payload) return '';
-  if (typeof payload.text === 'string') return payload.text;
+  if (typeof payload.text === 'string' && payload.text.trim()) return payload.text;
+  // 新版 codex (0.174+/App 26.1218): 明文在 content[].reasoning_text, summary 常为空数组
+  if (Array.isArray(payload.content)) {
+    const text = payload.content
+      .map((c: any) => (typeof c === 'string' ? c : c?.text || ''))
+      .filter(Boolean)
+      .join('\n');
+    if (text.trim()) return text;
+  }
   const summary = payload.summary;
   if (Array.isArray(summary)) {
     return summary
-      .map((s: any) => s?.text || '')
+      .map((s: any) => (typeof s === 'string' ? s : s?.text || ''))
       .filter(Boolean)
       .join('\n');
   }
   return '';
+}
+
+function isAbortLikeError(err: any): boolean {
+  const msg = typeof err === 'string' ? err : String(err?.message ?? err?.data?.message ?? '');
+  return /abort|cancel|interrupt/i.test(msg);
+}
+
+/** 基于 Codex rollout 原生生命周期事件(task_started / task_complete / turn_aborted)推断会话状态 */
+export function inferCodexStatusFromEvents(events: RolloutEvent[]): CodexSessionStatus {
+  let status: CodexSessionStatus = 'unknown';
+  for (const ev of events) {
+    if (ev.type !== 'event_msg') continue;
+    const t = ev.payload?.type;
+    if (t === 'task_started') {
+      status = 'in-progress';
+    } else if (t === 'turn_aborted') {
+      status = 'aborted';
+    } else if (t === 'task_complete') {
+      const err = ev.payload?.error;
+      status = !err ? 'done' : isAbortLikeError(err) ? 'aborted' : 'error';
+    }
+  }
+  return status;
+}
+
+/** 读未 compact 的原始 rollout 推断状态（compact 后 replacement_history 不含生命周期事件） */
+export function getCodexRolloutStatus(rolloutPath: string): CodexSessionStatus {
+  if (!rolloutPath) return 'unknown';
+  const content = readRolloutText(rolloutPath);
+  if (!content) return 'unknown';
+  return inferCodexStatusFromEvents(parseRolloutLines(content));
 }
 
 function parseUsageFromTokenCount(info: any): CodexUsage | undefined {
@@ -490,13 +566,18 @@ export async function listCodexMessages(params: {
   let pendingUsage: CodexUsage | undefined;
   let pendingLatencyMs: number | undefined;
   let pendingStreamMs: number | undefined;
+  let pendingFinish: string | undefined;
+  let pendingError: any;
+  /** 当前 turn 处于 task_started 之后、task_complete/turn_aborted 之前 */
+  let turnInProgress = false;
   let pendingTs = 0;
   let lineIdx = 0;
 
   const flushAssistant = () => {
-    if (!pendingText && !pendingThinking && pendingTools.length === 0 && pendingParts.length === 0) {
+    if (!pendingText && !pendingThinking && pendingTools.length === 0 && pendingParts.length === 0 && !pendingError) {
       return;
     }
+    const finish = pendingFinish ?? (turnInProgress ? 'tool-calls' : undefined);
     const uuid = stableId(`${sessionId}:assistant:${lineIdx}:${currentTurnId || pendingTs}`);
     const parts = pendingParts.length
       ? pendingParts
@@ -534,6 +615,8 @@ export async function listCodexMessages(params: {
       streamDurationMs: pendingStreamMs,
       parentID: lastUserUuid,
       turnId: currentTurnId,
+      ...(finish ? { finish } : {}),
+      ...(pendingError ? { error: pendingError } : {}),
     });
 
     pendingThinking = '';
@@ -544,6 +627,8 @@ export async function listCodexMessages(params: {
     pendingUsage = undefined;
     pendingLatencyMs = undefined;
     pendingStreamMs = undefined;
+    pendingFinish = undefined;
+    pendingError = undefined;
     pendingTs = 0;
   };
 
@@ -576,6 +661,7 @@ export async function listCodexMessages(params: {
 
       if (subtype === 'task_started') {
         flushAssistant();
+        turnInProgress = true;
         currentTurnId = pl.turn_id || currentTurnId;
         turnStartedAtMs = typeof pl.started_at === 'number'
           ? (pl.started_at < 1e12 ? pl.started_at * 1000 : pl.started_at)
@@ -585,7 +671,7 @@ export async function listCodexMessages(params: {
 
       if (subtype === 'user_message') {
         flushAssistant();
-        const text = (pl.message || '').trim();
+        const text = stripCodexInjectedUserText(pl.message || '');
         if (!text) continue;
         const uuid = stableId(`${sessionId}:user:${lineIdx}:${ts}`);
         lastUserUuid = uuid;
@@ -605,7 +691,9 @@ export async function listCodexMessages(params: {
 
       if (subtype === 'agent_reasoning') {
         const think = (pl.text || '').trim();
-        if (!think) continue;
+        if (!think || pendingThinking.includes(think)) continue;
+        // 每个 reasoning 开启一个新的模型 step（先收束上一步），否则整轮工具全挤进一条消息
+        if (pendingThinking || pendingText || pendingParts.length || pendingTools.length) flushAssistant();
         pendingThinking = pendingThinking ? `${pendingThinking}\n${think}` : think;
         pendingParts.push({ type: 'reasoning', text: think, state: 'done' });
         pendingTs = ts || pendingTs;
@@ -623,32 +711,65 @@ export async function listCodexMessages(params: {
       }
 
       if (subtype === 'token_count') {
-        pendingUsage = parseUsageFromTokenCount(pl.info);
-        pendingTs = ts || pendingTs;
+        const usage = parseUsageFromTokenCount(pl.info);
+        if (usage) {
+          pendingUsage = usage;
+          pendingTs = ts || pendingTs;
+          // 一次模型调用结束 = 一个 step 的边界：立即提交本步（reasoning + tools + usage）
+          flushAssistant();
+        }
         continue;
       }
 
       if (subtype === 'task_complete') {
+        turnInProgress = false;
+        const err = pl.error;
+        if (err) {
+          if (isAbortLikeError(err)) {
+            pendingFinish = 'aborted';
+          } else {
+            pendingError = err;
+            pendingFinish = 'error';
+          }
+        }
         const durationMs = typeof pl.duration_ms === 'number' ? pl.duration_ms : undefined;
         const ttft = typeof pl.time_to_first_token_ms === 'number' ? pl.time_to_first_token_ms : undefined;
+        const streamMs = durationMs != null && ttft != null
+          ? Math.max(0, durationMs - ttft)
+          : durationMs;
+        const completedMs = typeof pl.completed_at === 'number'
+          ? (pl.completed_at < 1e12 ? pl.completed_at * 1000 : pl.completed_at)
+          : (ts || pendingTs);
         if (ttft != null) pendingLatencyMs = ttft;
-        if (durationMs != null && ttft != null) {
-          pendingStreamMs = Math.max(0, durationMs - ttft);
-        } else if (durationMs != null) {
-          pendingStreamMs = durationMs;
-        }
-        if (typeof pl.completed_at === 'number') {
-          const completedMs = pl.completed_at < 1e12 ? pl.completed_at * 1000 : pl.completed_at;
-          pendingTs = completedMs;
-        } else {
-          pendingTs = ts || pendingTs;
-        }
+        if (streamMs != null) pendingStreamMs = streamMs;
+        pendingTs = completedMs || pendingTs;
         flushAssistant();
+        // step 已在 token_count 处提交，本轮耗时/完成时间/终态回填到最后一条 assistant
+        const lastAsst = [...messages].reverse().find(
+          (m) => m.role === 'assistant' && (!currentTurnId || m.turnId === currentTurnId),
+        );
+        if (lastAsst) {
+          if (ttft != null) lastAsst.latencyMs = ttft;
+          if (streamMs != null) lastAsst.streamDurationMs = streamMs;
+          if (completedMs) lastAsst.timestamp = completedMs;
+          if (err) {
+            if (!lastAsst.error) lastAsst.error = err;
+            lastAsst.finish = isAbortLikeError(err) ? 'aborted' : 'error';
+          } else if (!lastAsst.finish || lastAsst.finish === 'tool-calls') {
+            lastAsst.finish = 'stop';
+          }
+        }
         continue;
       }
 
       if (subtype === 'turn_aborted') {
+        turnInProgress = false;
+        pendingFinish = 'aborted';
         flushAssistant();
+        const lastAsst = [...messages].reverse().find(
+          (m) => m.role === 'assistant' && (!currentTurnId || m.turnId === currentTurnId),
+        );
+        if (lastAsst && lastAsst.finish !== 'aborted') lastAsst.finish = 'aborted';
         continue;
       }
 
@@ -677,6 +798,8 @@ export async function listCodexMessages(params: {
         const think = extractThinkingFromReasoning(pl).trim();
         // event_msg.agent_reasoning 已覆盖时跳过重复
         if (think && !pendingThinking.includes(think)) {
+          // 新 reasoning = 新 step：先把上一步（reasoning + tools）提交成一条 assistant 消息
+          if (pendingThinking || pendingText || pendingParts.length || pendingTools.length) flushAssistant();
           pendingThinking = pendingThinking ? `${pendingThinking}\n${think}` : think;
           pendingParts.push({ type: 'reasoning', text: think, state: 'done' });
           pendingTs = ts || pendingTs;
@@ -720,7 +843,7 @@ export async function listCodexMessages(params: {
       // response_item.message：compact replacement 或 event_msg 缺失时的 fallback
       if (itemType === 'message' && pl.role === 'user') {
         flushAssistant();
-        const text = extractTextFromContent(pl.content).trim();
+        const text = stripCodexInjectedUserText(extractTextFromContent(pl.content));
         if (!text) continue;
         const uuid = stableId(`${sessionId}:user:ri:${lineIdx}:${ts}`);
         lastUserUuid = uuid;
