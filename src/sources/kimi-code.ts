@@ -1231,9 +1231,6 @@ export async function listKimiCodeMessages(params: {
   // 按时间排序用户消息
   messages.sort((a, b) => a.timestamp - b.timestamp);
 
-  // 保存 user 消息 uuid，避免后续插入 assistant 消息后索引错位
-  const userMessageUuids = messages.map(m => m.uuid);
-
   // 按 turnId 聚合 assistant loop events
   const loopEvents = events.filter(e => e.type === 'context.append_loop_event') as any[];
   const usageRecords = events.filter(e => e.type === 'usage.record') as any[];
@@ -1427,11 +1424,46 @@ export async function listKimiCodeMessages(params: {
   // turn 全失败时带不到载体 → carriedRetry 延迟到下一个有输出的 turn
   let carriedRetry = { count: 0, waitMs: 0, rateLimit429: false };
 
+  // turnId → user uuid：用 turn.prompt 自带的 turnId 精确配对。
+  // 不能用 turnIdx 索引 user 列表：task 等后台 turn 有 turnId 但不在 userMessages 里，会导致后续下标整体错位甚至越界丢 parentID
+  const turnPromptToUserUuid = new Map<string, string>();
+  const claimedUserIdx = new Set<number>();
+  for (const event of events as any[]) {
+    if (event.type !== 'turn.prompt') continue;
+    const okOrigin = event.origin?.kind === 'user' || !event.origin?.kind
+      || (isSubagentWire && (event.origin?.kind === 'system_trigger' || event.origin?.name === 'subagent'));
+    if (!okOrigin || event.turnId === undefined) continue;
+    const text = stripKimiPromptInjection(extractTextFromContent(event.input));
+    if (!text) continue;
+    const promptTime = event.time || 0;
+    let bestIdx = -1;
+    let bestDiff = Infinity;
+    for (let i = 0; i < messages.length; i++) {
+      if (claimedUserIdx.has(i)) continue;
+      const diff = Math.abs(messages[i].timestamp - promptTime);
+      if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+    }
+    if (bestIdx >= 0 && bestDiff <= 10_000) {
+      turnPromptToUserUuid.set(String(event.turnId), messages[bestIdx].uuid);
+      claimedUserIdx.add(bestIdx);
+    }
+  }
+
+  // 无独立用户 prompt 的 turn（如 kind=task 后台通知）归到其开始前最近一条 user
+  const resolveTurnParentUuid = (turnId: string, steps: StepBuilder[]): string | undefined => {
+    const direct = turnPromptToUserUuid.get(turnId);
+    if (direct) return direct;
+    const turnStart = steps[0]?.beginTime || 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].timestamp <= turnStart) return messages[i].uuid;
+    }
+    return undefined;
+  };
+
   for (const [turnId, steps] of stepsByTurn) {
     if (turnId === 'unknown') continue;
 
-    const turnIdx = parseInt(turnId, 10);
-    const parentUserUuid = !isNaN(turnIdx) && turnIdx >= 0 && turnIdx < userMessageUuids.length ? userMessageUuids[turnIdx] : undefined;
+    const parentUserUuid = resolveTurnParentUuid(turnId, steps);
 
     // 同 turn 内连续失败 attempt（429 重试）的 retry 数据先聚合，归入下一条真实 assistant message
     let pendingRetry = carriedRetry;
