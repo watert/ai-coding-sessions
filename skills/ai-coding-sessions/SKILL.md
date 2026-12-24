@@ -8,7 +8,7 @@ metadata:
 # AI Coding Sessions
 
 多数据源 AI 编程会话聚合：**统一协议 + SQLite 缓存 + 全局 CLI**（只读聚合本地落盘数据；无云、无账号）。
-默认直接用全局命令 `ai-coding-sessions`（任意 cwd 可用）；若环境 PATH 缺 `~/.bun/bin`，回落 `bun ~/fetch-av-cover/packages/ai-coding-sessions/src/store/cli.ts <cmd>`。
+默认直接用全局命令 `ai-coding-sessions`（任意 cwd 可用）；若环境 PATH 缺 `~/.bun/bin`，回落 `bunx ai-coding-sessions <cmd>`（包内开发：`bun src/store/cli.ts <cmd>`）。
 缓存默认：`~/data/ai-coding-sessions.sqlite` + `.meta.json`（`AI_CODING_SESSIONS_DB` / `_META` 覆盖）。
 
 ## 按任务加载（显式路由）
@@ -18,7 +18,7 @@ metadata:
 | 查完整 CLI 参数、L0→L1→L2 读链路、自识别当前会话、裸查 SQLite 口径 | [references/cli.md](./references/cli.md) |
 | 跑 `skill-reads` / `texts` 批量物化与历史审计（含 `agent-tip-card` 配方） | [references/audit-recipes.md](./references/audit-recipes.md) |
 | 适配新 source、查各家本地路径与字段差异 | [references/sources.md](./references/sources.md) · [references/workbuddy-internals.md](./references/workbuddy-internals.md) · [references/other-agents.md](./references/other-agents.md) |
-| 改包源码、查库 API 导出、宿主 monorepo 集成与 `pi-timing` 软链 | [references/architecture.md](./references/architecture.md) |
+| 改包源码、查库 API 导出、向上集成与 `pi-timing` 软链 | [references/architecture.md](./references/architecture.md) |
 | 排查报错、限流、解析或缓存异常 | [references/troubleshooting.md](./references/troubleshooting.md) |
 
 ## 高频 CLI 速查
@@ -65,4 +65,4 @@ ai-coding-sessions sync --days=7 --source=all --reconcile
 - **title overlay 纪律**：展示 `title = custom_title || source_title`，`sync` 不覆盖自定义标题；禁止自行回写各 source 本地库（仅 OpenCode 支持显式 `--write-source`）。
 - **cacheRate 口径**：`cacheRead / (input + cacheRead + cacheWrite)`，不含 output。
 - **缓存边界**：SQLite 不存 `session.pricing`（只存 `usage_by_model` 供宿主重计价）；`detail/messages` 不进缓存库，始终直读源文件。
-- **Coding Plan 额度反推**：需结合 `plan-usage/*.jsonl` 评估 5h/周等效 API Cost 与倍率时，配合宿主 `plan-usage` skill（及其 `quota-reverse-engineering.md`）。
+- **Coding Plan 额度反推**：需结合会话记录评估 5h/周等效 API Cost 与倍率时，由宿主侧分析工具实现，不在本包。

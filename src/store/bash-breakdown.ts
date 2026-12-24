@@ -1,8 +1,8 @@
 /**
  * Bash 失败深掘：cmdFamily / exitCode / category / build breakdown
  *
- * 与 host `server-hono/src/services/tool-error-stats.ts` 语义对齐，但本文件按 T2 计划
- * 独立重写（不 paste）。`extractBashExitCode` 在包内返回 `number | undefined`（host 为 `string`）。
+ * 与宿主 tool-error-stats 统计语义对齐，但本文件独立实现。
+ * `extractBashExitCode` 在包内返回 `number | undefined`（宿主侧可为 `string`）。
  */
 
 import type { FailureEvent } from './failure-stats';

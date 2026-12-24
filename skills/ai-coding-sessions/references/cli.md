@@ -2,7 +2,7 @@
 
 - [全局与包内 CLI](#全局与包内-cli) · [Agent 轨迹](#agent-轨迹) · [识别当前会话](#识别当前会话agent-自定位) · [跨 agent handoff 与 L0→L1→L2 读链路](#跨-agent-handoff-与-l0l1l2-读链路4)
 - [多 session digest](#多-session-digest自动化-memory-整理) · [按模型 / 趋势分析（stats）](#按模型--趋势分析stats) · [会话正文导出（texts）](#会话正文导出texts) · [tool call 导出与耗时](#tool-call-导出与耗时tool-calls)
-- [直查 sqlite](#直查-sqlitecli-聚合不够用时) · [同步与改标题](#同步) · [宿主 monorepo CLI](#宿主-monorepo-cli可选不在本包)
+- [直查 sqlite](#直查-sqlitecli-聚合不够用时) · [同步与改标题](#同步) · [宿主额外 CLI](#宿主额外-cli可选不在本包)
 
 ## 全局与包内 CLI
 
@@ -11,7 +11,7 @@
 ai-coding-sessions <command> [options]
 
 # 兜底 / 包内开发路径
-bun ~/fetch-av-cover/packages/ai-coding-sessions/src/store/cli.ts <command> [options]
+bunx ai-coding-sessions <command> [options]
 bun src/store/cli.ts <command> [options]
 ```
 
@@ -283,23 +283,9 @@ Env：`AI_CODING_SESSIONS_DB` · `AI_CODING_SESSIONS_META` · `AI_CODING_SESSION
 
 ---
 
-## 宿主 monorepo CLI（可选，不在本包）
+## 宿主额外 CLI（可选，不在本包）
 
-若宿主提供 `bun opencode`（如 server-hono）：
+宿主可在本包 CLI 之上提供自己的导出 / 聚合命令（如周/月 prompt 导出、tool error 与 prompt 性能分析、批量改标题）。
 
-```bash
-bun opencode get-session-list --endDate=-3d
-bun opencode get-session-prompts --session_id=ses_xxxxx [--json]
-bun opencode get-user-messages --startDate=… --endDate=… --source=all [--json]
-bun opencode export-weekly-prompts --weeks=8 --source=kimi
-bun opencode export-monthly-prompts --months=3
-bun opencode update-session-title --session_id=ses_xxxxx --title="…"   # OpenCode 源库；全 source 用包 set-title
-bun opencode fix-session-update-time [--exec]
-bun opencode analyze-tool-errors --days=14 --source=all --top=20
-bun opencode analyze-tool-calls --days=30 --source=all [--json]
-bun opencode analyze-prompt-perf --days=7 --source=kimi [--sortBy=cost|duration|tokens|selfRatio] [--minDuration=5m] [--json]
-```
-
-- source：见包内 `ALL_SOURCES`（与 `--source=all` 一致）
-- 日期：`YYYY-MM-DD` 或 `-Nd`
-- token 聚合：宿主 `ai-coding-stats-cli.ts token-stats`（默认总览表 JSON；`--models` 分模型；`--all` 与 API 同份；`--audit` 单价表。→ token-stats skill）
+- 数据口径与本包一致：`source` 取值见包内 `ALL_SOURCES`；日期支持 `YYYY-MM-DD` 或 `-Nd`。
+- 批量改标题首选本包 `set-title`（缓存 overlay）；OpenCode 源库写回需显式 `--write-source`。

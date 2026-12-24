@@ -5,10 +5,26 @@
   "description": "Multi-source AI coding session list/detail + SQLite cache",
   "license": "MIT",
   "author": "waterwu <boatwind@gmail.com>",
+  "homepage": "https://github.com/watert/ai-coding-sessions#readme",
+  "bugs": {
+    "url": "https://github.com/watert/ai-coding-sessions/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/watert/ai-coding-sessions.git"
   },
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "sessions",
+    "claude-code",
+    "codex",
+    "opencode",
+    "kimi",
+    "grok",
+    "sqlite",
+    "cli"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./core": "./src/core/index.ts",
@@ -22,10 +38,12 @@
   "files": [
     "src",
     "skills",
+    "extensions",
     "README.md",
     "README.zh.md",
     "LICENSE",
-    "!**/*.test.ts"
+    "!**/*.test.ts",
+    "!src/sources/__fixtures__/**"
   ],
   "scripts": {
     "check": "bunx tsc --noEmit --project tsconfig.json",

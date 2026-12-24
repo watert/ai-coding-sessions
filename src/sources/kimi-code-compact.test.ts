@@ -45,6 +45,6 @@ describe.skipIf(!LIVE)('Kimi compaction session_50bd1f70 (live, ACS_LIVE_TESTS=1
     expect(last?.info?.compaction).toBe(true);
     expect(last?.info?.finish).toBe('stop');
     expect(last?.info?.time?.completed).toBeTruthy();
-    expect(detail.info?.session_status).toBe('done');
+    expect(detail?.info?.session_status).toBe('done');
   });
 });

@@ -5,7 +5,7 @@
  * 无 TTFT/流式时长 → 本仓 ai-coding-sessions 的 pi source 只能用整段 call 时长推 TPS。
  * 本扩展在 pi 官方扩展机制上补齐时序数据, 无需改 pi 源码。
  *
- * 依据 (~/www/github/pi @ earendil-works/pi):
+ * 依据 (earendil-works/pi):
  * - message_update 仅在真实 delta 时触发 (start 事件走 message_start,
  *   packages/agent/src/harness/execution/assistant.ts isUpdateEvent) → 首次 update ≈ 首 token
  * - 扩展事件先于持久化 (packages/coding-agent/src/core/agent-session.ts
@@ -20,7 +20,7 @@
  *     ttftMs: t1-t0, streamDurationMs: t2-t1 }
  *
  * 用法: 软链到 ~/.pi/agent/extensions/pi-timing.ts (jiti 直接加载 TS, /reload 热重载)
- *   ln -sf <repo>/packages/ai-coding-sessions/extensions/pi-timing.ts ~/.pi/agent/extensions/pi-timing.ts
+ *   ln -sf <pkg>/extensions/pi-timing.ts ~/.pi/agent/extensions/pi-timing.ts
  *
  * 局限: 并行多 lane 同时流式时按 message.timestamp (请求发起 ms) 配对, 同 ms 并发流会串扰;
  * 默认串行 turn 下无影响。无流式 delta 的消息 (纯错误/瞬时失败) 不落 entry。

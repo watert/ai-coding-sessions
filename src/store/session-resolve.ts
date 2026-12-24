@@ -61,7 +61,7 @@ export function normalizeCwd(input: string, baseCwd: string = process.cwd()): st
 
 /**
  * 会话元数据里存的是「项目路径」而非 CLI 入参：只认绝对路径 / ~/ / 盘符，
- * 不能把相对项目名（如 housipaya、user-docs）按 process.cwd() 补全，
+ * 不能把相对项目名（如 demo-proj）按 process.cwd() 补全，
  * 否则 --cwd 结果会随调用方所在目录漂移。
  */
 function normalizeStoredPath(input: unknown): string {
