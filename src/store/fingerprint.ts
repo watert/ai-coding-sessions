@@ -163,6 +163,8 @@ export function contentFingerprint(session: UnifiedSessionInfo): string {
       : '',
     // prompts 长度指纹（全文太大，取条数+总长+首尾 hash）
     promptSketch(session),
+    // 按日真实条数（列表 hidden 计数依赖；旧缓存缺此字段需触发重写）
+    JSON.stringify(session.user_messages_by_day || {}),
   ].join('|');
   return createHash('sha1').update(material).digest('hex').slice(0, 16);
 }

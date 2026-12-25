@@ -90,6 +90,8 @@ export interface UnifiedSessionInfo {
   lastTokenInfo?: { input: number; cacheRead: number; output: number; reasoning: number; total: number };
   textParts?: any[];
   userParts?: any[];
+  /** 按自然日统计的真人 user prompt 条数（列表预览隐藏计数；opencode 源直出） */
+  user_messages_by_day?: Record<string, number>;
   avg_tps?: number;
   avg_latency_ms?: number;
   avg_prefill_tps?: number;

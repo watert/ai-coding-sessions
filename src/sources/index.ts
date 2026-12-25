@@ -537,6 +537,7 @@ function mapOpencodeListItem(s: any): UnifiedSessionInfo {
     session_status: s.session_status,
     textParts: s.textParts,
     userParts: s.userParts,
+    user_messages_by_day: s.user_messages_by_day,
     avg_tps: s.avg_tps,
     avg_latency_ms: s.avg_latency_ms,
     avg_prefill_tps: s.avg_prefill_tps,

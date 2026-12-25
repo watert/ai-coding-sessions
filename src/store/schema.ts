@@ -7,7 +7,7 @@
 
 import type { TokenUsageBreakdown } from '../core/model-pricing';
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 /** sessions / prompts / usage_by_day / schema_meta */
 export const SCHEMA_SQL = `

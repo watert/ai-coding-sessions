@@ -126,6 +126,12 @@ function migrateIfNeeded(db: any): void {
     }
   }
 
+  // v11 → v12：opencode payload 此前丢了 user_messages_by_day（列表 hidden 计数退化成采样条数）
+  // 清 dirty_mark 触发下次同步重 convert 补字段
+  if (cur < 12) {
+    db.exec("UPDATE sessions SET dirty_mark = NULL WHERE source = 'opencode'");
+  }
+
   if (cur >= SCHEMA_VERSION) return;
 
   db.prepare(
