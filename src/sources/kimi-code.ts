@@ -1499,6 +1499,8 @@ export async function listKimiCodeMessages(params: {
           };
           toolCalls.push(tc);
           pendingToolCalls.set(tc.toolCallId, tc);
+          // 进行中先记起点 (只有 start, 无 end), 供前端「运行中」读秒; result 到达后再补齐区间
+          const callStart = toolCallTimeById.get(tc.toolCallId);
           const toolPart: any = {
             type: 'tool',
             tool: tc.name,
@@ -1508,6 +1510,7 @@ export async function listKimiCodeMessages(params: {
               input: tc.args,
               output: undefined,
               title: tc.description,
+              ...(callStart != null ? { time: { start: callStart } } : {}),
             },
           };
           toolPartIndexByCallId.set(tc.toolCallId, parts.length);
@@ -1545,7 +1548,9 @@ export async function listKimiCodeMessages(params: {
             if (toolPart && toolPart.type === 'tool') {
               toolPart.state.status = status;
               toolPart.state.output = evt.result;
+              // 完成态只保留两端配对成功的区间; 配对失败时清掉进行中的半个区间
               if (toolTime) toolPart.state.time = toolTime;
+              else if (status !== 'calling') delete toolPart.state.time;
               if (isError && !soft.soft) toolPart.state.error = evt.result;
               if (soft.soft) {
                 toolPart.state.metadata = {

@@ -56,6 +56,8 @@ beforeAll(() => {
     // call_3：时间倒序 → 不给 state.time
     loop({ type: 'tool.call', uuid: 'u-call-3', toolCallId: 'call_3', name: 'Grep', args: { pattern: 'x' }, ...su }, 3200),
     loop({ type: 'tool.result', uuid: 'u-res-3', parentUuid: 'u-call-3', toolCallId: 'call_3', result: { output: 'y' }, ...su }, 3100),
+    // call_4：只有 tool.call 没有 result（进行中）→ 只带起点，供前端读秒
+    loop({ type: 'tool.call', uuid: 'u-call-4', toolCallId: 'call_4', name: 'Write', args: { file_path: '/b' }, ...su }, 3300),
     loop({ type: 'step.end', uuid: 'e1', ...su, finishReason: 'tool_use', llmFirstTokenLatencyMs: 100, llmStreamDurationMs: 200 }, 4000),
   ].join('\n') + '\n';
   fs.writeFileSync(path.join(sessionDir, 'agents', 'main', 'wire.jsonl'), wire);
@@ -77,14 +79,17 @@ describe('kimi tool.call/tool.result 耗时', () => {
     const toolParts = detail!.messages
       .flatMap(m => m.parts || [])
       .filter((p: any) => p.type === 'tool');
-    expect(toolParts).toHaveLength(3);
-    expect(toolParts.map((p: any) => p.callID)).toEqual(['call_1', 'call_2', 'call_3']);
+    expect(toolParts).toHaveLength(4);
+    expect(toolParts.map((p: any) => p.callID)).toEqual(['call_1', 'call_2', 'call_3', 'call_4']);
 
     const byCall = new Map(toolParts.map((p: any) => [p.callID, p]));
     expect((byCall.get('call_1') as any).state.time).toEqual({ start: 2000, end: 2500 });
     expect((byCall.get('call_2') as any).state.time).toEqual({ start: 2600, end: 3000 });
     // 时间倒序 → 不给 state.time
     expect((byCall.get('call_3') as any).state.time).toBeUndefined();
+    // 进行中 (无 result) → status calling + 只有起点
+    expect((byCall.get('call_4') as any).state.status).toBe('calling');
+    expect((byCall.get('call_4') as any).state.time).toEqual({ start: 3300 });
     // 既有字段不受影响；耗时只进 state.time，不进 part 顶层 time
     expect((byCall.get('call_1') as any).state.status).toBe('completed');
     expect((byCall.get('call_1') as any).state.input).toEqual({ command: 'ls' });

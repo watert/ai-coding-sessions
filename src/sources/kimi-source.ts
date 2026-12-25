@@ -119,6 +119,11 @@ function convertKimiUsageToTokens(usage: KimiUsage | undefined): {
   return tokens;
 }
 
+/** 进行中 tool 只有起点 (无 end), 供前端「运行中」读秒; 非有限正数不给 */
+function kimiToolStartTime(start: unknown): { start: number } | undefined {
+  return typeof start === 'number' && Number.isFinite(start) && start > 0 ? { start } : undefined;
+}
+
 function convertKimiToolCallToPart(
   toolCall: KimiToolCallItem,
   sessionId: string,
@@ -155,7 +160,6 @@ function convertKimiToolCallToPart(
     messageID: messageId,
     tool: toolCall.name,
     callID: toolCall.toolCallId,
-    time: { start: Date.now(), end: Date.now() },
     state: {
       // soft（Interrupted by user 等）→ completed
       status: hasResult ? (hardFail ? 'failed' : 'completed') : 'calling',
@@ -293,7 +297,10 @@ function convertKimiMessage(
           args: input,
           result: output,
         });
-        const stateTime = normalizeKimiToolTime(p.state?.time?.start, p.state?.time?.end);
+        const partStatus = p.state?.status || 'completed';
+        // 进行中保留起点 (UI 读秒); 完成态必须两端配对成功才算耗时
+        const stateTime = normalizeKimiToolTime(p.state?.time?.start, p.state?.time?.end)
+          ?? (partStatus === 'calling' ? kimiToolStartTime(p.state?.time?.start) : undefined);
         parts.push({
           type: 'tool',
           id: `${msg.uuid}-tool-${p.callID || i}`,
@@ -302,7 +309,7 @@ function convertKimiMessage(
           tool: p.tool,
           callID: p.callID,
           state: {
-            status: p.state?.status || 'completed',
+            status: partStatus,
             input,
             output,
             title: p.state?.title,
