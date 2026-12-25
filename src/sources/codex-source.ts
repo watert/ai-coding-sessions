@@ -303,6 +303,9 @@ async function getCodexSessionStats(
     const models = new Set<string>();
     const textParts: any[] = [];
     const timingLists = createTimingLists();
+    let prevPartTurnId: string | undefined;
+    let prevPartEnd = 0;
+    let prevPartRole = '';
     if (session.model) models.add(session.model);
 
     for (const msg of messages) {
@@ -324,14 +327,41 @@ async function getCodexSessionStats(
       if (msg.model) models.add(msg.model);
 
       if (msg.text || msg.thinking) {
+        const streamMs = msg.streamDurationMs || 0;
+        // msg.timestamp 是完成时刻；流式时长向前展开，不能往后加（否则活动区间越过完成时刻）
+        const endTime = msg.timestamp;
+        const startTime = streamMs > 0 ? Math.max(0, endTime - streamMs) : endTime;
+        // 同一轮连续活动里若有 turnId 切换（如 compaction 内部 summary turn），
+        // 插一个 idle 封口，避免上一轮把中间空等补成执行时长
+        if (
+          prevPartRole &&
+          prevPartRole !== 'user' &&
+          msg.role !== 'user' &&
+          msg.turnId &&
+          prevPartTurnId &&
+          msg.turnId !== prevPartTurnId &&
+          startTime > prevPartEnd
+        ) {
+          textParts.push({
+            role: 'idle',
+            text: '',
+            tool: '',
+            duration: 0,
+            startTime: prevPartEnd,
+            endTime: prevPartEnd,
+          });
+        }
         textParts.push({
           role: msg.role,
           text: [msg.text, msg.thinking].filter(Boolean).join('\n'),
           tool: '',
-          duration: msg.streamDurationMs || 0,
-          startTime: msg.timestamp,
-          endTime: msg.timestamp + (msg.streamDurationMs || 0),
+          duration: streamMs,
+          startTime,
+          endTime,
         });
+        prevPartRole = msg.role;
+        prevPartEnd = endTime;
+        prevPartTurnId = msg.turnId;
       }
 
       if (msg.role === 'assistant' && msg.latencyMs && msg.latencyMs > 0 && msg.latencyMs < 300000) {
@@ -428,7 +458,9 @@ export async function convertCodexSession(
     );
   }
   // 优先用 rollout 原生生命周期事件推断（报错 turn / 进行中 turn 之前靠消息 fallback 判不准）
-  const nativeStatus = session.rolloutPath ? getCodexRolloutStatus(session.rolloutPath) : 'unknown';
+  const nativeStatus = session.rolloutPath || session.sessionId
+    ? getCodexRolloutStatus(session.rolloutPath, session.sessionId)
+    : 'unknown';
   const session_status = nativeStatus !== 'unknown' ? nativeStatus : checkSessionStatus(unifiedMessages);
   const activity = buildActivitySpanFromUnifiedMessages(
     unifiedMessages,

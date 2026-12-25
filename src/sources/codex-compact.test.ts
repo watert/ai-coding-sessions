@@ -9,7 +9,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 
 describe('applyCodexCompaction', () => {
-  test('uses last replacement_history as base and keeps later events', () => {
+  test('keeps full raw history when compacted event exists (no truncation)', () => {
     const records = [
       { type: 'session_meta', payload: { id: 's1' } },
       {
@@ -44,22 +44,46 @@ describe('applyCodexCompaction', () => {
     ];
 
     const out = applyCodexCompaction(records as any);
-    // 2 synthetic response_item + 2 post-compact events
-    expect(out.length).toBe(4);
-    expect(out[0].type).toBe('response_item');
-    expect((out[0] as any).payload.role).toBe('user');
-    expect(out[1].type).toBe('response_item');
-    expect(out[2].type).toBe('event_msg');
-    expect((out[2] as any).payload.type).toBe('user_message');
-    // old pre-compact token_count not present
+    expect(out).toEqual(records as any);
+    // 原始历史里的 token_count 必须保留，且不能把 replacement_history 当新消息重复插入
     expect(
-      out.some(
+      out.filter(
         (e) =>
           e.type === 'event_msg' &&
           (e as any).payload?.type === 'token_count' &&
           (e as any).payload?.info?.last_token_usage?.input_tokens === 999,
-      ),
-    ).toBe(false);
+      ).length,
+    ).toBe(1);
+  });
+
+  test('falls back to replacement_history only when pre-compact events are missing', () => {
+    const records = [
+      { type: 'session_meta', payload: { id: 's1' } },
+      {
+        type: 'compacted',
+        payload: {
+          replacement_history: [
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'summary ask' }] },
+            {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: 'summary ans' }],
+            },
+          ],
+        },
+      },
+      {
+        type: 'event_msg',
+        payload: { type: 'user_message', message: 'continue after compact' },
+      },
+    ];
+
+    const out = applyCodexCompaction(records as any);
+    // 2 synthetic response_item + 1 post-compact event
+    expect(out.length).toBe(3);
+    expect(out[0].type).toBe('response_item');
+    expect((out[0] as any).payload.role).toBe('user');
+    expect((out[2] as any).payload.type).toBe('user_message');
   });
 
   test('no compacted → identity', () => {

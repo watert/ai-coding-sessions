@@ -286,7 +286,23 @@ function scanRolloutSessions(): CodexSessionItem[] {
     }
   }
 
-  return sessions;
+  // 同一 session 多窗口/分叉的 rollout 文件合并成一条（保留最早创建、最新更新）
+  const byId = new Map<string, CodexSessionItem>();
+  for (const s of sessions) {
+    const prev = byId.get(s.sessionId);
+    if (!prev) {
+      byId.set(s.sessionId, s);
+      continue;
+    }
+    const latest = s.updatedAt >= prev.updatedAt ? s : prev;
+    byId.set(s.sessionId, {
+      ...latest,
+      createdAt: Math.min(prev.createdAt, s.createdAt),
+      updatedAt: Math.max(prev.updatedAt, s.updatedAt),
+      archived: prev.archived && s.archived,
+    });
+  }
+  return [...byId.values()];
 }
 
 export async function listCodexSessions(): Promise<CodexSessionItem[]> {
@@ -360,11 +376,72 @@ function parseRolloutLines(content: string): RolloutEvent[] {
     .filter(Boolean) as RolloutEvent[];
 }
 
+// ==================== 同 session 多 rollout 合并 ====================
+
 /**
- * 读 rollout 事件并应用 compact 裁剪（P1 #5）：
- * - 最后一个带 replacement_history 的 compacted：以其为基线，只保留之后的记录
- * - replacement_history 项转为 synthetic response_item
+ * Codex 同一 thread 会因续写 / 分叉 / 上下文窗口切换生成多个 rollout 文件：
+ *   rollout-<ts>-<sessionId>.jsonl
+ *   rollout-<ts>-<sessionId>_<windowId>.jsonl
+ * state sqlite 的 threads.rollout_path 只指向最新窗口，单读一个文件会漏掉其它窗口的历史与 token。
  */
+const ROLLOUT_SESSION_RE =
+  /^rollout-.*?-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl(?:\.zst)?$/i;
+
+/** 从 rollout 文件名解析归属的 session id */
+export function parseCodexRolloutSessionId(filePath: string): string | null {
+  const m = ROLLOUT_SESSION_RE.exec(path.basename(filePath));
+  return m ? m[1] : null;
+}
+
+function collectAllRolloutFiles(): string[] {
+  const base = codexBase();
+  const roots = [path.join(base, 'sessions'), path.join(base, 'archived_sessions')];
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (
+        ent.isFile() &&
+        ent.name.startsWith('rollout-') &&
+        (ent.name.endsWith('.jsonl') || ent.name.endsWith('.jsonl.zst'))
+      ) {
+        out.push(full);
+      }
+    }
+  };
+  for (const root of roots) {
+    if (fs.existsSync(root)) walk(root);
+  }
+  return out;
+}
+
+/**
+ * 解析某 session 的全部 rollout 文件路径（按开始时间排序，含主文件）。
+ * 文件名里的时间戳前缀保证字典序即时间序。
+ */
+export function resolveCodexRolloutPaths(sessionId: string, rolloutPath?: string): string[] {
+  const set = new Set<string>();
+  const primary = rolloutPath ? resolveExistingRolloutPath(rolloutPath) : null;
+  if (primary) set.add(primary);
+  for (const file of collectAllRolloutFiles()) {
+    const resolved = resolveExistingRolloutPath(file);
+    if (!resolved) continue;
+    if (parseCodexRolloutSessionId(resolved) === sessionId) set.add(resolved);
+  }
+  return [...set].sort((a, b) => {
+    const byName = path.basename(a).localeCompare(path.basename(b));
+    return byName !== 0 ? byName : a.localeCompare(b);
+  });
+}
+
+/** 读单文件 raw 事件并做 compact 兜底（正常保留全部历史） */
 export function readRolloutEvents(rolloutPath: string): RolloutEvent[] {
   if (!rolloutPath) return [];
   const content = readRolloutText(rolloutPath);
@@ -373,7 +450,42 @@ export function readRolloutEvents(rolloutPath: string): RolloutEvent[] {
   return applyCodexCompaction(raw);
 }
 
-/** 纯函数：compacted.replacement_history + 后续事件 */
+/** 合并同一 session 的全部 rollout 窗口事件 */
+export function readCodexSessionEvents(sessionId: string, rolloutPath?: string): RolloutEvent[] {
+  const paths = resolveCodexRolloutPaths(sessionId, rolloutPath);
+  if (paths.length === 0) return rolloutPath ? readRolloutEvents(rolloutPath) : [];
+  const all: RolloutEvent[] = [];
+  for (const p of paths) {
+    const content = readRolloutText(p);
+    if (!content) continue;
+    all.push(...parseRolloutLines(content));
+  }
+  return applyCodexCompaction(all);
+}
+
+/** compact 之前是否已有真实会话内容（消息 / 推理 / 工具调用） */
+function hasConversationContentBefore(records: RolloutEvent[], endIndex: number): boolean {
+  for (let i = 0; i < endIndex; i++) {
+    const rec = records[i];
+    if (rec.type === 'response_item') {
+      const t = rec.payload?.type;
+      if (t === 'message' || t === 'reasoning' || t === 'function_call' || t === 'custom_tool_call') {
+        return true;
+      }
+    } else if (rec.type === 'event_msg') {
+      const t = rec.payload?.type;
+      if (t === 'user_message' || t === 'agent_message' || t === 'agent_reasoning') return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 纯函数：处理 compacted 事件。
+ * - 原始事件里已包含 compact 前的完整历史：必须保留全部 raw（不能截断，否则丢历史 / token / 耗时），
+ *   replacement_history 只是压缩后的上下文回放，直接忽略，避免重复计数。
+ * - 仅当文件缺失 compact 前事件（只剩 compacted 基线）时，才用 replacement_history 合成兜底。
+ */
 export function applyCodexCompaction(records: RolloutEvent[]): RolloutEvent[] {
   let startIndex = 0;
   let baseItems: any[] = [];
@@ -387,6 +499,7 @@ export function applyCodexCompaction(records: RolloutEvent[]): RolloutEvent[] {
     }
   }
   if (!baseItems.length && startIndex === 0) return records;
+  if (hasConversationContentBefore(records, startIndex - 1)) return records;
 
   const synthetic: RolloutEvent[] = baseItems.map((item, idx) => ({
     type: 'response_item',
@@ -499,26 +612,47 @@ export function inferCodexStatusFromEvents(events: RolloutEvent[]): CodexSession
   return status;
 }
 
-/** 读未 compact 的原始 rollout 推断状态（compact 后 replacement_history 不含生命周期事件） */
-export function getCodexRolloutStatus(rolloutPath: string): CodexSessionStatus {
-  if (!rolloutPath) return 'unknown';
-  const content = readRolloutText(rolloutPath);
-  if (!content) return 'unknown';
-  return inferCodexStatusFromEvents(parseRolloutLines(content));
+/** 读原始 rollout（可跨同 session 多窗口）推断状态；compact replacement_history 不含生命周期事件 */
+export function getCodexRolloutStatus(rolloutPath: string, sessionId?: string): CodexSessionStatus {
+  if (!rolloutPath && !sessionId) return 'unknown';
+  let events: RolloutEvent[] = [];
+  if (sessionId) {
+    const paths = resolveCodexRolloutPaths(sessionId, rolloutPath);
+    for (const p of paths) {
+      const content = readRolloutText(p);
+      if (content) events.push(...parseRolloutLines(content));
+    }
+  }
+  if (events.length === 0) {
+    if (!rolloutPath) return 'unknown';
+    const content = readRolloutText(rolloutPath);
+    if (!content) return 'unknown';
+    events = parseRolloutLines(content);
+  }
+  return inferCodexStatusFromEvents(events);
+}
+
+function parseUsageFromRawToken(last: any): CodexUsage | undefined {
+  if (!last) return undefined;
+  const rawInputTokens = last.input_tokens || 0;
+  const rawCacheRead = last.cached_input_tokens || 0;
+  const rawOutput = last.output_tokens || 0;
+  const rawReasoning = last.reasoning_output_tokens || 0;
+  // compact 后会写一条 input/output 全 0 的上下文估算 token_count，不是真实调用
+  if (rawInputTokens === 0 && rawCacheRead === 0 && rawOutput === 0 && rawReasoning === 0) return undefined;
+  // Codex 的 input_tokens 通常已包含 cache；非 cache 输入 = input - cache
+  const input = Math.max(0, rawInputTokens - rawCacheRead);
+  const total = last.total_tokens || rawInputTokens + rawOutput;
+  return { input, output: rawOutput, cacheRead: rawCacheRead, reasoning: rawReasoning, total };
 }
 
 function parseUsageFromTokenCount(info: any): CodexUsage | undefined {
   if (!info) return undefined;
-  const last = info.last_token_usage || info.total_token_usage;
-  if (!last) return undefined;
-  const inputTokens = last.input_tokens || 0;
-  const cacheRead = last.cached_input_tokens || 0;
-  // Codex 的 input_tokens 通常已包含 cache；非 cache 输入 = input - cache
-  const input = Math.max(0, inputTokens - cacheRead);
-  const output = last.output_tokens || 0;
-  const reasoning = last.reasoning_output_tokens || 0;
-  const total = last.total_tokens || inputTokens + output;
-  return { input, output, cacheRead, reasoning, total };
+  return parseUsageFromRawToken(info.last_token_usage || info.total_token_usage);
+}
+
+function parseUsageFromTokenUsageRecord(payload: any): CodexUsage | undefined {
+  return parseUsageFromRawToken(payload?.usage);
 }
 
 function parseToolArgs(raw: unknown): Record<string, unknown> {
@@ -548,7 +682,7 @@ export async function listCodexMessages(params: {
     rolloutPath = session.rolloutPath;
   }
 
-  const events = readRolloutEvents(rolloutPath);
+  const events = readCodexSessionEvents(sessionId, rolloutPath);
   const messages: CodexMessageItem[] = [];
 
   let currentModel: string | undefined;
@@ -807,10 +941,13 @@ export async function listCodexMessages(params: {
         continue;
       }
 
-      if (itemType === 'function_call') {
+      if (itemType === 'function_call' || itemType === 'custom_tool_call') {
         const callId = pl.call_id || pl.id || stableId(`${sessionId}:tool:${lineIdx}`);
         const name = pl.name || 'unknown';
-        const args = parseToolArgs(pl.arguments ?? pl.args);
+        // custom_tool_call 的参数在 input（常见为 apply_patch 的 patch 文本）
+        const args = parseToolArgs(
+          itemType === 'custom_tool_call' ? (pl.input ?? pl.arguments ?? pl.args) : (pl.arguments ?? pl.args),
+        );
         const tc: CodexToolCallItem = { toolCallId: callId, name, args };
         pendingTools.push(tc);
         toolById.set(callId, tc);
@@ -824,7 +961,7 @@ export async function listCodexMessages(params: {
         continue;
       }
 
-      if (itemType === 'function_call_output') {
+      if (itemType === 'function_call_output' || itemType === 'custom_tool_call_output') {
         const callId = pl.call_id || pl.id;
         const output = pl.output ?? pl.result;
         if (callId && toolById.has(callId)) {
@@ -884,51 +1021,71 @@ export async function getCodexSessionUsageSummary(sessionIdOrPath: string): Prom
   total: number;
   model?: string;
 }> {
-  let rolloutPath = sessionIdOrPath;
-  const resolved = resolveExistingRolloutPath(rolloutPath);
-  if (!resolved) {
-    const session = await findCodexSession(sessionIdOrPath);
-    if (!session) throw new Error(`Codex session not found: ${sessionIdOrPath}`);
-    rolloutPath = session.rolloutPath;
-  } else {
-    rolloutPath = resolved;
-  }
-
-  // usage 统计：用未 compact 的原始事件更准确（compact 后 token_count 可能不全）
-  // 但若仅有 zst/compact 后文件，仍用 readRolloutEvents 的后续 token_count
-  const content = readRolloutText(rolloutPath);
-  const rawEvents = parseRolloutLines(content);
-  const events = applyCodexCompaction(rawEvents);
   const summary = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0, model: undefined as string | undefined };
+  let sessionId: string | undefined;
+  let rolloutPath: string | undefined;
 
-  // 优先扫 compact 后时间线里的 token_count；若无则扫全量 raw
-  const countFrom = (list: RolloutEvent[]) => {
-    for (const ev of list) {
-      if (ev.type === 'turn_context' && ev.payload?.model && !summary.model) {
-        summary.model = ev.payload.model;
-      }
-      if (ev.type === 'event_msg' && ev.payload?.type === 'token_count') {
-        const u = parseUsageFromTokenCount(ev.payload.info);
-        if (!u) continue;
-        summary.input += u.input;
-        summary.output += u.output;
-        summary.cacheRead += u.cacheRead;
-        summary.reasoning += u.reasoning;
-        summary.total += u.total;
+  const resolved = resolveExistingRolloutPath(sessionIdOrPath);
+  if (resolved) {
+    rolloutPath = resolved;
+    sessionId = parseCodexRolloutSessionId(resolved) || undefined;
+    if (!sessionId) {
+      try {
+        const content = readRolloutText(resolved);
+        const first = parseRolloutLines(content)[0];
+        if (first?.type === 'session_meta') {
+          sessionId = first.payload?.session_id || first.payload?.id || undefined;
+        }
+      } catch {
+        // ignore
       }
     }
-  };
-  countFrom(events);
-  // compact 基线后若没有任何 token_count，回退 raw（避免归零）
-  if (summary.total === 0 && events !== rawEvents) {
-    summary.input = 0;
-    summary.output = 0;
-    summary.cacheRead = 0;
-    summary.reasoning = 0;
-    summary.total = 0;
-    countFrom(rawEvents);
+  } else {
+    sessionId = sessionIdOrPath;
+    const session = await findCodexSession(sessionId);
+    if (!session) throw new Error(`Codex session not found: ${sessionIdOrPath}`);
+    rolloutPath = session.rolloutPath;
   }
 
+  // 合并同 session 所有窗口；不再用 compact 裁剪历史（否则 pre-compact token 全丢）
+  const events = sessionId
+    ? readCodexSessionEvents(sessionId, rolloutPath)
+    : rolloutPath
+      ? readRolloutEvents(rolloutPath)
+      : [];
+
+  const add = (u: CodexUsage) => {
+    summary.input += u.input;
+    summary.output += u.output;
+    summary.cacheRead += u.cacheRead;
+    summary.reasoning += u.reasoning;
+    summary.total += u.total;
+  };
+
+  // 新版 codex 每次模型调用都落 token_usage_record（与 threads.tokens_used 一致），优先用它
+  const records = events.filter((ev) => ev.type === 'token_usage_record');
+  for (const ev of events) {
+    if (ev.type === 'turn_context' && ev.payload?.model && !summary.model) {
+      summary.model = ev.payload.model;
+    }
+  }
+  if (records.length > 0) {
+    for (const ev of records) {
+      const u = parseUsageFromTokenUsageRecord(ev.payload);
+      if (!u) continue;
+      add(u);
+      if (!summary.model && typeof ev.payload?.model === 'string') summary.model = ev.payload.model;
+    }
+    return summary;
+  }
+
+  // 旧版只有 event_msg.token_count
+  for (const ev of events) {
+    if (ev.type === 'event_msg' && ev.payload?.type === 'token_count') {
+      const u = parseUsageFromTokenCount(ev.payload.info);
+      if (u) add(u);
+    }
+  }
   return summary;
 }
 
