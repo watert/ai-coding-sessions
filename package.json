@@ -28,6 +28,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./core": "./src/core/index.ts",
+    "./token-estimate": "./src/core/token-estimate.ts",
     "./pricing": "./src/pricing.ts"
   },
   "main": "src/index.ts",
