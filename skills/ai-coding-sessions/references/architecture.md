@@ -2,7 +2,7 @@
 
 仅在修改本包源码、接入新 source、引用库 API 或排查向上集成时读取。
 
-> **改代码位置**：主开发阵地在 monorepo `~/fetch-av-cover/packages/ai-coding-sessions`（真身 `~/www/codebase/node/fetch-av-cover/packages/ai-coding-sessions`），改完走 `git pub-ai-coding-sessions` subtree 单向推公开仓；`~/github/ai-coding-sessions` 与公开仓 `watert/ai-coding-sessions` 都只是镜像，**不要直接改镜像 clone**。详见 `~/docs/rules/repo-map.md`。
+> **改代码位置**：本独立仓 `~/github/ai-coding-sessions`（公开仓 `watert/ai-coding-sessions` 即此本地仓，261226 自 `fetch-av-cover` 迁出）就是主开发阵地，改动直接在本仓提交即可（不再走 subtree / `git pub-*`）；`~/fetch-av-cover/packages/ai-coding-sessions` 只是指向本仓的 symlink 消费者。详见 `~/docs/rules/repo-map.md`。
 
 ## 1. 数据流与包布局
 
