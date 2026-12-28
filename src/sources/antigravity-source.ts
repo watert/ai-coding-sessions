@@ -658,6 +658,10 @@ export function resolveAntigravitySubagentStatus(
   const calls = collectAntigravityToolCalls(steps);
   if (postedDoneThenWaited(calls)) return 'done';
 
+  // 普通 subagent：最后一次工具调用是 send_message（向父会话回报成果），之后只剩最终文本 →
+  // 会话已收尾。尾部可能残留未触发的 schedule 定时器（会话结束即取消），不能因此卡 in-progress。
+  if (calls.length > 0 && calls[calls.length - 1].name === 'send_message') return 'done';
+
   const isMonitor = isMonitorName(item.agentName)
     || isMonitorName(swarm.memberName)
     || /\(monitor(?:-\d+)?\)/i.test(String(swarm.subagentRole || ''));

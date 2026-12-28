@@ -929,4 +929,79 @@ describe('antigravity source', () => {
     );
     expect(info.session_status).toBe('done');
   });
+
+  test('subagent 已 send_message 回报后残留 schedule 定时器仍判 done', async () => {
+    const bgRunning = (taskId: string): AntigravityTranscriptStep => ({
+      type: 'GENERIC',
+      status: 'RUNNING',
+      content: `Created At: 2026-12-28T15:53:42+08:00\nTool is running as a background task with task id: ${taskId}\nTask Description: test`,
+    });
+    const steps: AntigravityTranscriptStep[] = [
+      {
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T07:53:19Z',
+        model: 'gemini-4-neon-medium',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'bun run test' } }],
+      },
+      { step_index: 1, created_at: '2026-12-28T07:53:20Z', ...bgRunning('child-report/task-1') },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T07:53:21Z',
+        model: 'gemini-4-neon-medium',
+        tool_calls: [{ name: 'schedule', args: { DurationSeconds: 180, Prompt: '检查 task-1' } }],
+      },
+      { step_index: 3, created_at: '2026-12-28T07:53:22Z', ...bgRunning('child-report/task-2') },
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T07:53:23Z',
+        model: 'gemini-4-neon-medium',
+        tool_calls: [{ name: 'send_message', args: { Message: '已完成' } }],
+      },
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-28T07:53:24Z',
+        content: 'Created At: 2026-12-28T15:53:24+08:00\nCompleted At: 2026-12-28T15:53:24+08:00\nMessage sent to "parent-1".',
+      },
+      {
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T07:53:25Z',
+        model: 'gemini-4-neon-medium',
+        content: '已完成并回报。',
+      },
+    ];
+    const item = {
+      sessionId: 'child-report',
+      title: 'child-report',
+      directory: '/tmp',
+      parentId: 'parent-1',
+      createdAt: 0,
+      updatedAt: 0,
+      dirtyMark: '',
+    };
+    expect((await convertAntigravitySession(item, steps)).session_status).toBe('done');
+
+    // 没发出最终回报（末尾另有新工具调用）仍判 in-progress
+    const stillWorking: AntigravityTranscriptStep[] = [
+      ...steps,
+      {
+        step_index: 7,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T07:53:26Z',
+        model: 'gemini-4-neon-medium',
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/x.ts' } }],
+      },
+    ];
+    expect((await convertAntigravitySession(item, stillWorking)).session_status).toBe('in-progress');
+  });
 });
