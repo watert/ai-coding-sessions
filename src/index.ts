@@ -51,35 +51,89 @@ export * from './sources/antigravity-source';
 export {
   initAiCodingStats,
   closeAiCodingStats,
-  listSessions,
-  convertSessionsByIds,
   getSessionDetail as getSessionDetailLive,
   OpenCodeSessionInfoSchema,
   OpenCodeMessageSchema,
   OpenCodeSessionExportSchema,
 } from './sources/index';
 
+export {
+  configureUserPromptFilter,
+  hasUserPromptFilter,
+  matchUserPromptFilter,
+  applyUserPromptFilterToSession,
+  applyUserPromptFilterToDetail,
+  isSyntheticUserMessage,
+  type UserPromptFilterRule,
+  type UserPromptFilterConfig,
+  type UserPromptFilterHit,
+} from './core/user-prompt-filter';
+
 import {
+  listSessions as listSessionsLiveFn,
+  convertSessionsByIds as convertSessionsByIdsLiveFn,
   getSessionDetail as getSessionDetailLiveFn,
 } from './sources/index';
-import type { GetSessionDetailOptions, UnifiedSessionDetail } from './sources/types';
+import type {
+  GetSessionDetailOptions,
+  ListSessionsOptions,
+  ListSessionsResult,
+  UnifiedSessionDetail,
+  UnifiedSessionInfo,
+} from './sources/types';
+import type { SourceId } from './store/schema';
 import { overlaySessionDetail } from './store/session-title';
 import { initStoreDb, isStoreDbReady } from './store/db';
+import {
+  applyUserPromptFilterToDetail,
+  applyUserPromptFilterToSession,
+} from './core/user-prompt-filter';
 
-/** live detail + 缓存 custom_title overlay（显式 init，避免误开默认库） */
+/** 去掉 sync 内部字段（完整 prompts 只用于落 prompts 表，不进 live API 返回） */
+function stripInternalPromptFields(s: UnifiedSessionInfo): UnifiedSessionInfo {
+  if (!('allUserParts' in s)) return s;
+  const { allUserParts: _a, ...rest } = s as UnifiedSessionInfo & { allUserParts?: unknown };
+  return rest as UnifiedSessionInfo;
+}
+
+/** live list：套用宿主配置的 user prompt 过滤（sync 走 sources 原函数，缓存存原文） */
+export async function listSessions(options?: ListSessionsOptions): Promise<ListSessionsResult> {
+  const result = await listSessionsLiveFn(options);
+  return {
+    ...result,
+    sessions: result.sessions.map((s) =>
+      applyUserPromptFilterToSession(stripInternalPromptFields(s)),
+    ),
+  };
+}
+
+/** 按 id 增量 convert：同样套用过滤（宿主调用时与 listSessions 同口径） */
+export async function convertSessionsByIds(
+  source: SourceId,
+  ids: string[],
+): Promise<UnifiedSessionInfo[]> {
+  const sessions = await convertSessionsByIdsLiveFn(source, ids);
+  return sessions.map((s) =>
+    applyUserPromptFilterToSession(stripInternalPromptFields(s)),
+  );
+}
+
+/** live detail + 缓存 custom_title overlay + user prompt 过滤（显式 init，避免误开默认库） */
 export async function getSessionDetail(
   options: GetSessionDetailOptions,
 ): Promise<UnifiedSessionDetail | null> {
   const detail = await getSessionDetailLiveFn(options);
   if (!detail) return null;
+  let out = detail;
   if (!isStoreDbReady()) {
     try {
       await initStoreDb();
     } catch {
-      return detail;
+      return applyUserPromptFilterToDetail(out);
     }
   }
-  return overlaySessionDetail(detail);
+  out = await overlaySessionDetail(out);
+  return applyUserPromptFilterToDetail(out);
 }
 
 // M3 store：sync / queryCached / meta / listRefs

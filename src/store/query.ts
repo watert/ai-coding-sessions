@@ -15,6 +15,11 @@ import {
 import { matchesCwd } from './session-resolve';
 import { isWeakTitle, overlaySessionFields } from './session-title';
 import { modelsUsedMatches } from './session-stats';
+import {
+  applyUserPromptFilterToSession,
+  hasUserPromptFilter,
+  matchUserPromptFilter,
+} from '../core/user-prompt-filter';
 import dayjs from 'dayjs';
 
 export interface QueryCachedOptions {
@@ -71,6 +76,60 @@ function parseCachedRow(row: CachedRawRow): UnifiedSessionInfo | null {
   } catch {
     return null;
   }
+}
+
+type PromptFilterRowLite = { text: string; created_at: number | null };
+
+/** 仅对 userParts 被采样截断的 session 补查完整 prompts 行（其他 session 直接看 userParts 即可） */
+function needsFullPrompts(session: UnifiedSessionInfo): boolean {
+  return (
+    typeof session.total_user_messages === 'number' &&
+    session.total_user_messages > (session.userParts?.length || 0)
+  );
+}
+
+/** 批量读取被截断 session 的完整 prompts 行（过滤在读时计算，不落库任何命中结果） */
+function loadFullPromptsMap(sessions: UnifiedSessionInfo[]): Map<string, PromptFilterRowLite[]> {
+  const map = new Map<string, PromptFilterRowLite[]>();
+  if (!hasUserPromptFilter()) return map;
+  const db = getStoreDb();
+  const bySource = new Map<string, string[]>();
+  for (const s of sessions) {
+    if (!needsFullPrompts(s)) continue;
+    const src = String(s.source || 'unknown');
+    const ids = bySource.get(src) || [];
+    ids.push(s.id);
+    bySource.set(src, ids);
+  }
+  for (const [src, allIds] of bySource) {
+    const ids = Array.from(new Set(allIds));
+    for (let i = 0; i < ids.length; i += 400) {
+      const chunk = ids.slice(i, i + 400);
+      const ph = chunk.map(() => '?').join(',');
+      const rows = db
+        .prepare(
+          `SELECT session_id, text, created_at FROM prompts
+           WHERE synthetic IS NULL AND source = ? AND session_id IN (${ph})`,
+        )
+        .all(src, ...chunk) as Array<{ session_id: string; text: string; created_at: number | null }>;
+      for (const r of rows) {
+        const key = `${src}\u0000${r.session_id}`;
+        const arr = map.get(key) || [];
+        arr.push({ text: r.text, created_at: r.created_at });
+        map.set(key, arr);
+      }
+    }
+  }
+  return map;
+}
+
+function applyPromptFilter(sessions: UnifiedSessionInfo[]): UnifiedSessionInfo[] {
+  if (!hasUserPromptFilter() || sessions.length === 0) return sessions;
+  const promptMap = loadFullPromptsMap(sessions);
+  return sessions.map((s) => {
+    const key = `${String(s.source || 'unknown')}\u0000${s.id}`;
+    return applyUserPromptFilterToSession(s, promptMap.get(key));
+  });
 }
 
 /** SQL 预筛边界（放宽）；精确重叠在 payload 层用 filterActivityOverlap */
@@ -177,11 +236,12 @@ export function queryCached(options?: QueryCachedOptions): ListSessionsResult {
       )
       .all(...params, limit, off) as CachedRawRow[];
 
-    const sessions: UnifiedSessionInfo[] = [];
+    const collected: UnifiedSessionInfo[] = [];
     for (const row of fastRows) {
       const s = parseCachedRow(row);
-      if (s) sessions.push(s);
+      if (s) collected.push(s);
     }
+    const sessions = applyPromptFilter(collected);
 
     const countRows = db
       .prepare(`SELECT source, COUNT(*) AS c FROM sessions${whereSql} GROUP BY source`)
@@ -257,8 +317,9 @@ export function queryCached(options?: QueryCachedOptions): ListSessionsResult {
   }
 
   const off = offset || 0;
-  const sliced =
+  const slicedRaw =
     limit != null ? sessions.slice(off, off + limit) : off ? sessions.slice(off) : sessions;
+  const sliced = applyPromptFilter(slicedRaw);
 
   // bySource 按 slice 前统计更符合 total；保持与 live listSessions 一致用过滤后全集
   const meta = loadMeta();
@@ -283,7 +344,19 @@ export function getCachedSession(
     const s = JSON.parse(row.payload) as UnifiedSessionInfo;
     if (!s.source) s.source = source;
     if (!s.id) s.id = sessionId;
-    return overlaySessionFields(s, row.custom_title);
+    const overlaid = overlaySessionFields(s, row.custom_title);
+    if (!hasUserPromptFilter()) return overlaid;
+    let fullPrompts: PromptFilterRowLite[] | undefined;
+    if (needsFullPrompts(overlaid)) {
+      fullPrompts = db
+        .prepare(
+          `SELECT text, created_at FROM prompts
+           WHERE synthetic IS NULL AND source = ? AND session_id = ?
+           ORDER BY idx ASC`,
+        )
+        .all(source, sessionId) as PromptFilterRowLite[];
+    }
+    return applyUserPromptFilterToSession(overlaid, fullPrompts);
   } catch {
     return null;
   }
@@ -294,13 +367,18 @@ export function getSessionPrompts(
   sessionId: string,
 ): SessionPromptRow[] {
   const db = getStoreDb();
-  return db
+  const rows = db
     .prepare(
       `SELECT idx, created_at, text, origin, synthetic, synthetic_kind FROM prompts
        WHERE source = ? AND session_id = ?
        ORDER BY idx ASC`,
     )
     .all(source, sessionId) as SessionPromptRow[];
+  if (!hasUserPromptFilter()) return rows;
+  // 规则命中项不返回（源侧原生 synthetic 行保留，供 UI 显示徽标）
+  return rows.filter(
+    (row) => row.synthetic || !matchUserPromptFilter(row.text, { source }),
+  );
 }
 
 /** 批量 prompts 导出条目（单条含全量 prompts，与 cmdPrompts 单条形状对齐） */
