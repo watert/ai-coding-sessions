@@ -106,9 +106,10 @@ export function stripPricingForPayload(session: UnifiedSessionInfo): Record<stri
     session.active_duration_ms == null
       ? activeDurationFromSession(session, { inProgress: false })
       : null;
-  const { pricing: _p, textParts: _t, ...rest } = session as UnifiedSessionInfo & {
+  const { pricing: _p, textParts: _t, allUserParts: _a, ...rest } = session as UnifiedSessionInfo & {
     pricing?: unknown;
     textParts?: unknown;
+    allUserParts?: unknown;
   };
   const usage_by_model = extractUsageByModel(session);
   return {
@@ -170,7 +171,7 @@ export function contentFingerprint(session: UnifiedSessionInfo): string {
 }
 
 function promptSketch(session: UnifiedSessionInfo): string {
-  const parts = session.userParts || [];
+  const parts = session.allUserParts || session.userParts || [];
   let totalLen = 0;
   let first = '';
   let last = '';
@@ -183,7 +184,7 @@ function promptSketch(session: UnifiedSessionInfo): string {
   return `${parts.length}:${totalLen}:${first}:${last}`;
 }
 
-/** 从 userParts 提取完整 prompts */
+/** 从 userParts（优先 sync 内部的 allUserParts 完整列表）提取完整 prompts */
 export function extractPrompts(
   session: UnifiedSessionInfo,
 ): Array<{
@@ -194,7 +195,7 @@ export function extractPrompts(
   synthetic?: number;
   synthetic_kind?: string;
 }> {
-  const parts = session.userParts || [];
+  const parts = session.allUserParts || session.userParts || [];
   const out: Array<{
     idx: number;
     created_at: number | null;

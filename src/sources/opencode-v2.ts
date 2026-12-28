@@ -1020,6 +1020,7 @@ export function getSessionListV2(
         usage_by_day: post.activity?.usage_by_day,
         userParts: userPayload.parts,
         user_messages_by_day: userPayload.byDay,
+        ...(userPayload.allParts ? { allUserParts: userPayload.allParts } : {}),
         avg_tps: post.timing.avg_tps,
         avg_latency_ms: post.timing.avg_latency_ms,
         avg_prefill_tps: post.timing.avg_prefill_tps,
@@ -1033,7 +1034,8 @@ export function getSessionListV2(
       } as SessionListItem;
     }
 
-    const userParts = buildUserPartsPayload(b.userTextParts).parts;
+    const userPayload = buildUserPartsPayload(b.userTextParts);
+    const userParts = userPayload.parts;
     const post = buildOpencodeListPost({
       toolParts: b.textToolParts,
       userParts,
@@ -1051,6 +1053,7 @@ export function getSessionListV2(
       last_active_at: post.lastActiveIso,
       textParts: toTextParts(b),
       userParts,
+      ...(userPayload.allParts ? { allUserParts: userPayload.allParts } : {}),
       avg_tps: post.timing.avg_tps,
       avg_latency_ms: post.timing.avg_latency_ms,
       avg_prefill_tps: post.timing.avg_prefill_tps,

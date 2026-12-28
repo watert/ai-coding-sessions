@@ -760,6 +760,8 @@ export type SessionUserPartsPayload = {
   parts: z.infer<typeof TextPartSchema>[];
   /** 按日条数（仅 compact 分支产出） */
   byDay?: Record<string, number>;
+  /** 采样前完整列表（仅 compact 且发生截断时产出，供 sync 落完整 prompts 表） */
+  allParts?: z.infer<typeof TextPartSchema>[];
 };
 
 /** 按 session 批量获取用户文本 parts，compact 模式下避免加载所有 text parts */
@@ -845,9 +847,12 @@ export function buildUserPartsPayload(
     });
   }
   const deduped = mapped.filter((r, i) => (i > 0 ? mapped[i - 1].text !== r.text : true));
+  const capped = opts.cap ? capUserParts(deduped) : deduped;
   return {
-    parts: opts.cap ? capUserParts(deduped) : deduped,
+    parts: capped,
     ...(opts.byDay ? { byDay: countUserPartsByDay(deduped) } : {}),
+    // 完整未去重列表：与 total_user_messages（SQL 行数口径）对齐，只用于落 prompts 表
+    ...(capped.length < mapped.length ? { allParts: mapped } : {}),
   };
 }
 
@@ -1398,6 +1403,7 @@ export function getSessionList(
         usage_by_day: activity?.usage_by_day,
         userParts,
         user_messages_by_day,
+        ...(userPayload?.allParts ? { allUserParts: userPayload.allParts } : {}),
         avg_tps: timing.avg_tps,
         avg_latency_ms: timing.avg_latency_ms,
         avg_prefill_tps: timing.avg_prefill_tps,
@@ -1492,7 +1498,7 @@ export function getSessionList(
       }));
     });
     // user 预览（与 compact / v2 共用内核）：去注入 → 丢空文本 → 相邻去重；full 分支不做按日采样
-    const userParts = buildUserPartsPayload(
+    const userPayload = buildUserPartsPayload(
       textParts
         .filter(part => part.role === 'user')
         .map(part => ({
@@ -1501,7 +1507,8 @@ export function getSessionList(
           tool: part.tool,
           time: { start: part.startTime, end: part.endTime },
         } as OpenCodePart)),
-    ).parts;
+    );
+    const userParts = userPayload.parts;
     // 计算延迟数据和 TPS（统一口径见 lib/timing-stats.ts；全部 assistant 采样）
     // 按时间顺序遍历消息
     const sortedMessages = messageIds
@@ -1558,6 +1565,7 @@ export function getSessionList(
       last_active_at: post.lastActiveIso,
       textParts, 
       userParts,
+      ...(userPayload.allParts ? { allUserParts: userPayload.allParts } : {}),
       avg_tps: timing.avg_tps,
       avg_latency_ms: timing.avg_latency_ms,
       avg_prefill_tps: timing.avg_prefill_tps,

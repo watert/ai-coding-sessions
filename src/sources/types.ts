@@ -92,6 +92,8 @@ export interface UnifiedSessionInfo {
   userParts?: any[];
   /** 按自然日统计的真人 user prompt 条数（列表预览隐藏计数；opencode 源直出） */
   user_messages_by_day?: Record<string, number>;
+  /** sync 内部：列表采样前的完整 user prompts（只用于落 prompts 表，不写入 payload/API） */
+  allUserParts?: any[];
   avg_tps?: number;
   avg_latency_ms?: number;
   avg_prefill_tps?: number;
