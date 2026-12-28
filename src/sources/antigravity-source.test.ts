@@ -345,6 +345,82 @@ describe('antigravity source', () => {
     }
   });
 
+  test('subagent title 优先用父会话 invoke_subagent 的 Role', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-ag-role-'));
+    const prevHome = process.env.ANTIGRAVITY_HOME;
+    try {
+      process.env.ANTIGRAVITY_HOME = root;
+      const db = new Database(path.join(root, 'conversation_summaries.db'));
+      db.run(`CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT "",
+        preview TEXT NOT NULL DEFAULT "",
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time DATETIME NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT "",
+        source TEXT NOT NULL DEFAULT "",
+        project_id TEXT NOT NULL DEFAULT "",
+        agent_name TEXT NOT NULL DEFAULT "",
+        parent_conversation_id TEXT NOT NULL DEFAULT "",
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        last_user_input_time DATETIME NOT NULL
+      )`);
+      db.run(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+        'conv-sub-role',
+        '',
+        '',
+        2,
+        '2026-12-05T08:30:00Z',
+        '[]',
+        'IDLE',
+        '',
+        'proj-1',
+        'self',
+        'parent-role',
+        1,
+        '0001-01-01 00:00:00+00:00',
+      ]);
+      db.close();
+
+      const logsDir = path.join(root, 'brain', 'conv-sub-role', '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript_full.jsonl'),
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            created_at: '2026-12-05T08:24:36Z',
+            content:
+              '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T08:24:36Z sender=parent-role priority=MESSAGE_PRIORITY_HIGH content=只做本件事，发现其他问题只回报不越界；这一整段是很长的父会话任务指令\n</SYSTEM_MESSAGE>',
+          }),
+        ].join('\n'),
+      );
+      // 父会话 brain 下 invoke_subagent 写入的 subagent 描述文件
+      const subDir = path.join(root, 'brain', 'parent-role', '.system_generated', 'subagents');
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(subDir, 'conv-sub-role.json'),
+        JSON.stringify({
+          conversationId: 'conv-sub-role',
+          subagentDescriptor: { typeName: 'self', role: 'Telegram Recovery Fixer' },
+          state: 'SUBAGENT_STATE_ALIVE',
+        }),
+      );
+
+      const list = await listAntigravitySessions();
+      const info = await convertAntigravitySession(list[0]);
+      expect(info.title).toBe('Telegram Recovery Fixer');
+    } finally {
+      closeAntigravityDb();
+      if (prevHome === undefined) delete process.env.ANTIGRAVITY_HOME;
+      else process.env.ANTIGRAVITY_HOME = prevHome;
+      rmTmpDir(root);
+    }
+  });
+
   test('DB + brain 双源扫描与详情转换', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acs-ag-'));
     const prevHome = process.env.ANTIGRAVITY_HOME;

@@ -649,9 +649,10 @@ const isMonitorName = (name?: string) => /^monitor(?:-\d+)?$/i.test(name || '');
 export function resolveAntigravitySubagentStatus(
   item: AntigravitySessionItem,
   steps: AntigravityTranscriptStep[],
+  preloadedSwarm?: AntigravitySwarmParentInfo,
 ): 'done' | undefined {
   const parentBrainDir = resolveParentBrainDir(item);
-  const swarm = readParentSwarmInfo(parentBrainDir, item.sessionId);
+  const swarm = preloadedSwarm ?? readParentSwarmInfo(parentBrainDir, item.sessionId);
   if (swarm.subagentState === 'SUBAGENT_STATE_KILLED' || swarm.memberKilled) return 'done';
 
   const calls = collectAntigravityToolCalls(steps);
@@ -730,6 +731,11 @@ export async function convertAntigravitySession(
   // subagent 会话 DB title/preview 为空且无 USER_INPUT：退到父会话指令 / 首条合成消息
   const firstUserTitle = userParts[0]?.text?.slice(0, 80)
     || textParts.find((p: any) => p.synthetic)?.text?.slice(0, 80);
+  // 父会话 invoke_subagent 的 Role（subagents/<child>.json）语义更像标题，优先于长指令截断；
+  // 同时复用给状态判定，避免重复读父 brain 元数据
+  const parentSwarm = readParentSwarmInfo(resolveParentBrainDir(item), item.sessionId);
+  const subagentRole = parentSwarm.subagentRole?.trim();
+  const dbTitle = item.title !== item.sessionId ? item.title : '';
 
   return {
     id: item.sessionId,
@@ -737,7 +743,7 @@ export async function convertAntigravitySession(
     parent_id: item.parentId,
     slug: item.sessionId,
     directory: item.directory,
-    title: item.title !== item.sessionId ? item.title : (firstUserTitle || item.sessionId),
+    title: subagentRole || dbTitle || firstUserTitle || item.sessionId,
     version: 'antigravity',
     time_created,
     time_updated,
@@ -764,7 +770,7 @@ export async function convertAntigravitySession(
     usage_by_day: activity.usage_by_day,
     models_used: Array.from(models).join(','),
     ...thinkingEffortFields(unifiedMessages),
-    session_status: resolveAntigravitySubagentStatus(item, steps) ?? checkSessionStatus(unifiedMessages),
+    session_status: resolveAntigravitySubagentStatus(item, steps, parentSwarm) ?? checkSessionStatus(unifiedMessages),
     last_message_tokens: (lastWithTokens?.info as any)?.tokens?.total,
     max_context_tokens: maxContextFromUnifiedMessages(unifiedMessages) || undefined,
     last_message: lastWithTokens?.info,
