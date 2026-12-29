@@ -437,6 +437,9 @@ export function convertPiEventsToMessages(
         messageInfo.finish = m.stopReason;
         lastStopReason = m.stopReason;
       }
+      // pi 把 provider 错误原文落 errorMessage；透传为 info.error，
+      // 否则空 content 的 error step 会被详情页过滤掉，末组状态被误判 in-progress。
+      if (m.errorMessage) messageInfo.error = m.errorMessage;
       if (m.api) messageInfo.api = m.api;
       if (m.responseId) messageInfo.responseId = m.responseId;
 

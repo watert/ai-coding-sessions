@@ -89,6 +89,8 @@ export type PiMessageEnvelope = {
     model?: string;
     stopReason?: string;
     rawStopReason?: string;
+    /** provider 报错原文（如 429 rate limit）；stopReason=error 时落盘 */
+    errorMessage?: string;
     responseId?: string;
     timestamp?: number;
     usage?: {
