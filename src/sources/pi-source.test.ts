@@ -492,6 +492,46 @@ describe('convertPiSession / getPiSessionDetail', () => {
     });
   });
 
+  test('stopReason=error + errorMessage → status error 且 info.error 透传错误原文', async () => {
+    const tmp = mkFixtureDir('acs-pi-error-');
+    const fx = writePiSample(tmp, {
+      rows: [
+        { type: 'session', version: 3, id: 'pi-err', timestamp: new Date(T0).toISOString(), cwd: '/tmp/p' },
+        {
+          type: 'message',
+          id: 'u1',
+          parentId: null,
+          timestamp: new Date(T0 + 100).toISOString(),
+          message: { role: 'user', content: [{ type: 'text', text: 'do it' }] },
+        },
+        {
+          type: 'message',
+          id: 'a1',
+          parentId: 'u1',
+          timestamp: new Date(T0 + 1000).toISOString(),
+          message: {
+            role: 'assistant',
+            content: [],
+            provider: 'opencode-go',
+            model: 'kimi-k2.6',
+            timestamp: T0 + 900,
+            stopReason: 'error',
+            errorMessage: '429: rate_limit_error',
+          },
+        },
+      ],
+    });
+    withEnv({ PI_SESSIONS_DIR: fx.root }, async () => {
+      const list = await listPiCodeSessions();
+      const info = await convertPiSession(list[0]);
+      expect(info.session_status).toBe('error');
+      const detail = await getPiSessionDetail('pi-err');
+      const last = detail!.messages[detail!.messages.length - 1];
+      expect(last.info.finish).toBe('error');
+      expect(last.info.error).toBe('429: rate_limit_error');
+    });
+  });
+
   test('reported-cost rescale overrides table price', () => {
     const tmp = mkFixtureDir('acs-pi-cost-');
     const fx = writePiSample(tmp, {
