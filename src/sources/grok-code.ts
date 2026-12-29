@@ -1428,7 +1428,8 @@ export function isGrokSyntheticUserText(text: string): boolean {
   const t = (text || '').trim();
   if (!t) return true;
   if (t === '[system]') return true;
-  if (t.includes('<user_info>') || t.includes('<system-reminder>')) return true;
+  // 仅匹配开头注入标签（允许可选属性），避免误杀正文中讨论这些标签的真人消息
+  if (/^<(?:user_info|system-reminder)(?:[\s>])/i.test(t)) return true;
   return false;
 }
 
