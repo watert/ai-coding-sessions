@@ -32,6 +32,7 @@ export const COMMANDS = [
   'texts',
   'perf',
   'sync',
+  'sweep',
   'refs',
   'schema',
   'help',
@@ -1024,6 +1025,16 @@ Options:
   --days=N --limit=N
   --all               Scan all sessions in window for detail timing`,
 
+  sweep: `Usage: ai-coding-sessions sweep [options]
+
+Lightweight orphan reconciliation: list all live refs and mark cached sessions
+that no longer exist at the source as orphaned (no convert; virtual subagent
+sessions are kept while their parent is alive).
+
+Options:
+  --source=NAME       all|${ALL_SOURCES.join('|')}
+  --json | --pretty`,
+
   sync: `Usage: ai-coding-sessions sync [options]
 
 Incremental sync from sources into SQLite cache.
@@ -1077,6 +1088,7 @@ Commands:
   texts         Export/materialize assistant texts (--build/--per=part|session)
   perf          Benchmark list/detail/extract latency
   sync          Incremental sync -> SQLite (--full; --reconcile)
+  sweep         Mark source-deleted sessions as orphaned (lightweight, no convert)
   refs          List lightweight session refs
   schema        Inspect SQLite schema & query rules (--table=)
   help [cmd]    Show global or command-specific help

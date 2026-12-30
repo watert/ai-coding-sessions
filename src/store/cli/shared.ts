@@ -74,6 +74,7 @@ export async function maybeEnsureFresh(args: CliArgs): Promise<void> {
   if (!args.fresh) return;
   const res = await ensureFresh({
     minIntervalMs: 0,
+    orphanSweepForce: true,
     sync: {
       days: args.days ?? 7,
       startDate: args.startDate,

@@ -188,6 +188,7 @@ describe('ensureFresh minInterval', () => {
       minIntervalMs: 30_000,
       maxAgeMs: 6 * 3600_000,
       checkDirty: false,
+      orphanSweep: false,
       sync: { source: 'all', dbPath, metaPath },
     });
     expect(r.synced).toBe(false);
@@ -201,6 +202,7 @@ describe('ensureFresh minInterval', () => {
       minIntervalMs: 30_000,
       maxAgeMs: 6 * 3600_000,
       checkDirty: false,
+      orphanSweep: false,
       sync: { source: 'all', dbPath, metaPath },
     });
     expect(r.synced).toBe(false);
@@ -219,6 +221,7 @@ describe('ensureFresh 耗时日志（可注入，默认关）', () => {
     minIntervalMs: 30_000,
     maxAgeMs: 6 * 3600_000,
     checkDirty: false,
+    orphanSweep: false,
     sync: { source: 'all' as const, dbPath, metaPath },
   };
 

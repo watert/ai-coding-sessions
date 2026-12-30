@@ -230,6 +230,24 @@ export function markOrphans(source: SourceId, liveIds: Set<string>, now = Date.n
   return n;
 }
 
+/** 按 id 批量标 orphan（轻量对账用；只标确认消失的 id，不动虚拟子 session） */
+export function markOrphanIds(source: SourceId, ids: string[], now = Date.now()): number {
+  if (!ids.length) return 0;
+  const db = getStoreDb();
+  const mark = db.prepare(
+    `UPDATE sessions SET orphaned_at = ? WHERE source = ? AND session_id = ? AND orphaned_at IS NULL`,
+  );
+  let n = 0;
+  const tx = db.transaction(() => {
+    for (const id of ids) {
+      const r = mark.run(now, source, id);
+      n += (r as { changes?: number })?.changes ?? 0;
+    }
+  });
+  tx();
+  return n;
+}
+
 export function countStats(): {
   session_count: number;
   prompt_count: number;

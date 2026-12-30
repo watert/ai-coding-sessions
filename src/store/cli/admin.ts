@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { isSourceId, type SourceId } from '../schema';
 import { syncSessions, reconcileSessions } from '../sync';
+import { sweepOrphans } from '../orphan-sweep';
 import { listRefs } from '../list-refs';
 import { initStoreDb, closeStoreDb, getStoreDb } from '../db';
 import { initAiCodingStats, closeAiCodingStats } from '../../sources/index';
@@ -311,6 +312,21 @@ export async function cmdRefs(args: CliArgs) {
     );
   } finally {
     closeAiCodingStats();
+  }
+}
+
+export async function cmdSweep(args: CliArgs) {
+  await initAiCodingStats();
+  try {
+    const result = await sweepOrphans({
+      source: args.source,
+      dbPath: args.dbPath,
+      metaPath: args.metaPath,
+    });
+    printJson(result, args.pretty, args.sparse);
+  } finally {
+    closeAiCodingStats();
+    closeStoreDb();
   }
 }
 

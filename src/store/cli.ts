@@ -34,6 +34,7 @@ import {
   cmdRefs,
   cmdSchema,
   cmdSetTitle,
+  cmdSweep,
   cmdSync,
   cmdTitleReview,
 } from './cli/admin';
@@ -134,6 +135,9 @@ async function main() {
       break;
     case 'sync':
       await cmdSync(args);
+      break;
+    case 'sweep':
+      await cmdSweep(args);
       break;
     default:
       usage();

@@ -70,7 +70,14 @@ const SEMANTICS: Partial<Record<SourceId, string>> = {
   antigravity: 'conversation_summaries.db + brain/<id>/.system_generated/logs/transcript_full.jsonl mtime:size',
 };
 
-export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]> {
+export interface ListRefsDetailedResult {
+  refs: SessionRef[];
+  /** 扫描失败的源（空 refs 不等于源侧为空；orphan 判定必须跳过失败源） */
+  errors: Partial<Record<SourceId, string>>;
+}
+
+/** 严格版：逐源收集扫描错误，不把异常吞成空数组 */
+export async function listRefsDetailed(options?: ListRefsOptions): Promise<ListRefsDetailedResult> {
   const source = options?.source || 'all';
   const since = options?.since;
   const light = !!options?.light;
@@ -81,22 +88,34 @@ export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]>
   const batches = await Promise.all(
     sources.map(async (s) => {
       try {
-        return await listRefsForSource(s, light, since);
+        return { source: s, refs: await listRefsForSource(s, light, since) };
       } catch (e) {
-        console.warn(`[listRefs] ${s} failed:`, e);
-        return [] as SessionRef[];
+        const msg = e instanceof Error ? e.message : String(e);
+        return { source: s, refs: [] as SessionRef[], error: msg };
       }
     }),
   );
 
   const out: SessionRef[] = [];
-  for (const refs of batches) {
-    for (const r of refs) {
+  const errors: Partial<Record<SourceId, string>> = {};
+  for (const batch of batches) {
+    if ('error' in batch && batch.error) errors[batch.source] = batch.error;
+    for (const r of batch.refs) {
       if (since != null && r.time_updated != null && r.time_updated < since) continue;
       out.push(r);
     }
   }
-  return out;
+  return { refs: out, errors };
+}
+
+export async function listRefs(options?: ListRefsOptions): Promise<SessionRef[]> {
+  const source = options?.source || 'all';
+  const { refs, errors } = await listRefsDetailed(options);
+  for (const [s, msg] of Object.entries(errors)) {
+    console.warn(`[listRefs] ${s} failed:`, msg);
+  }
+  if (source !== 'all' && Object.keys(errors).length) return [];
+  return refs;
 }
 
 async function listRefsForSource(source: SourceId, light = false, since?: number): Promise<SessionRef[]> {
@@ -355,7 +374,8 @@ function listOpencodeRefs(since?: number): SessionRef[] {
       dirty_semantics: SEMANTICS.opencode,
     }));
   } catch (e) {
+    // 抛给 listRefsDetailed 记录为源扫描失败，避免 orphan 判定把异常当「源为空」
     console.warn('[listRefs] opencode SQL failed:', e);
-    return [];
+    throw e;
   }
 }

@@ -315,8 +315,8 @@ function readHeader(filePath: string): PiSessionHeader | null {
   try {
     const fd = fs.openSync(filePath, 'r');
     try {
-      const buf = Buffer.alloc(HEADER_BYTES);
-      const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+      const buf = sharedHeaderBuf;
+      const bytes = fs.readSync(fd, buf, 0, HEADER_BYTES, 0);
       const chunk = buf.subarray(0, bytes).toString('utf-8');
       // 仅取首条非空行
       for (const line of splitLines(chunk)) {
@@ -339,6 +339,38 @@ function readHeader(filePath: string): PiSessionHeader | null {
     /* ignore */
   }
   return null;
+}
+
+/** 复用读 header 的缓冲，避免每次 Buffer.alloc(8KB) */
+const sharedHeaderBuf = Buffer.alloc(8192);
+
+/** sessionId → jsonl 路径（listRefs 扫描时顺带维护；供按 id 快速确认存活，免整目录 walk） */
+const piPathById = new Map<string, string>();
+
+export function getPiSessionPath(sessionId: string): string | undefined {
+  return piPathById.get(sessionId);
+}
+
+/**
+ * header 解析缓存：key = filePath，按 mtime+size 失效。
+ * 热路径（sweep 每 2min / 脏检每 90s）绝大多数文件未变，省掉 2300+ 次 open+read+close。
+ */
+const headerCache = new Map<string, { mtimeMs: number; size: number; header: PiSessionHeader | null }>();
+const HEADER_CACHE_MAX = 20_000;
+
+function readHeaderCached(
+  filePath: string,
+  stat: { mtimeMs: number; size: number },
+): PiSessionHeader | null {
+  const hit = headerCache.get(filePath);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.header;
+  const header = readHeader(filePath);
+  headerCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, header });
+  if (headerCache.size > HEADER_CACHE_MAX) {
+    const oldest = headerCache.keys().next();
+    if (!oldest.done) headerCache.delete(oldest.value);
+  }
+  return header;
 }
 
 /** 文件 stat → dirty mark 与 mtime */
@@ -542,9 +574,10 @@ function loadPiSessionItems(opts?: { peekUser?: boolean; since?: number; light?:
     if (opts?.light && opts?.since != null && stat.mtimeMs > 0 && stat.mtimeMs < opts.since) {
       continue;
     }
-    const header = readHeader(file.filePath);
+    const header = readHeaderCached(file.filePath, stat);
     if (!header?.id) continue;
     idByFile.set(path.resolve(file.filePath), header.id);
+    piPathById.set(header.id, file.filePath);
     pending.push({ file, header, stat });
   }
   const out: PiSessionItem[] = [];
@@ -578,8 +611,9 @@ function loadPiSessionItems(opts?: { peekUser?: boolean; since?: number; light?:
     if (opts?.light && opts?.since != null && stat.mtimeMs > 0 && stat.mtimeMs < opts.since) {
       continue;
     }
-    const header = readHeader(hit.filePath);
+    const header = readHeaderCached(hit.filePath, stat);
     if (!header?.id) continue;
+    piPathById.set(header.id, hit.filePath);
     const cwd = header.cwd || '';
     // 标题用任务元数据里的 name；首条 user text 是 81KB 的 TASK SEED，取之无意义
     const titleHint = opts?.light ? undefined : readDelegateTaskName(runtimeRoot, hit.runDir, hit.taskId);

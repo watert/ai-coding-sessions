@@ -33,6 +33,13 @@ import {
 } from './upsert';
 import { queryCached, getCachedSession } from './query';
 import { extractSkillReads, replaceSkillReads, getSkillReadsBuiltAt } from './session-skill-reads';
+import {
+  sweepOrphans,
+  shouldSweepOrphans,
+  ORPHAN_SWEEP_INTERVAL_MS,
+  FULL_ORPHAN_SWEEP_INTERVAL_MS,
+  IN_PROGRESS_SWEEP_WINDOW_MS,
+} from './orphan-sweep';
 
 /**
  * 脏 session 超过此数量（或 refs 的 50%）时回退全量 convert。
@@ -505,12 +512,20 @@ export async function ensureFresh(opts?: {
   minIntervalMs?: number;
   /** 默认 true：TTL 内做 listRefs 脏检测 */
   checkDirty?: boolean;
+  /** 默认 true：按间隔做轻量 orphan 对账（检测源侧已删除的 session） */
+  orphanSweep?: boolean;
+  /** orphan 对账间隔，默认 2min */
+  orphanSweepIntervalMs?: number;
+  /** 手动 fresh/reconvert：无视间隔立刻做轻量对账（in-progress + 24h），且不吃 grace */
+  orphanSweepForce?: boolean;
   sync?: SyncOptions;
 }): Promise<{
   synced: boolean;
   ageMs: number | null;
   reason?: 'min_interval' | 'clean' | 'dirty' | 'ttl' | 'never';
   result?: SyncResult;
+  /** 本轮 orphan 对账新标 orphan 的数量（宿主据此清结果缓存） */
+  orphaned?: number;
 }> {
   const t0 = Date.now();
   const maxAgeMs = opts?.maxAgeMs ?? 6 * 60 * 60 * 1000;
@@ -527,6 +542,57 @@ export async function ensureFresh(opts?: {
   }
   const plan = planEnsureFresh({ sources, meta, now: Date.now(), maxAgeMs, minIntervalMs, checkedAt });
 
+  let orphaned = 0;
+  /**
+   * 两档 orphan 对账（失败不阻塞 ensureFresh）：
+   * - 轻量档（手动 fresh/reconvert 立刻跑，或 2min 到期）：只判 in-progress 且 24h 内有活动的缓存行，
+   *   只扫有候选的源；手动 fresh 不吃 grace（本轮 sync 完再扫，无并发竞态）
+   * - 全量档（5min 到期）：全源全量兜底，清 done / 历史被删行（手动 fresh 不再触发全量）
+   */
+  const maybeSweepOrphans = async () => {
+    if (opts?.orphanSweep === false) return;
+    try {
+      const forced = !!opts?.orphanSweepForce;
+      let fast = false;
+      if (forced) {
+        fast = true;
+      } else {
+        const cur = loadMeta(paths.metaPath);
+        const now = Date.now();
+        const fullDue = shouldSweepOrphans(
+          { last_orphan_sweep_at: cur.last_full_orphan_sweep_at },
+          now,
+          FULL_ORPHAN_SWEEP_INTERVAL_MS,
+        );
+        if (fullDue) {
+          fast = false;
+        } else {
+          const fastInterval = opts?.orphanSweepIntervalMs ?? ORPHAN_SWEEP_INTERVAL_MS;
+          if (!shouldSweepOrphans(cur, now, fastInterval)) return;
+          fast = true;
+        }
+      }
+      const tSweep = Date.now();
+      // 始终全源对账：meta 的 sweep 时间戳是全局的，按单源扫会饿死其它源
+      const r = await sweepOrphans({
+        source: 'all',
+        dbPath: opts?.sync?.dbPath,
+        metaPath: paths.metaPath,
+        onlyInProgress: fast,
+        withinMs: fast ? IN_PROGRESS_SWEEP_WINDOW_MS : undefined,
+        graceMs: forced ? 0 : undefined,
+      });
+      orphaned = r.orphaned;
+      freshDur('orphan-sweep', Date.now() - tSweep, {
+        orphaned: r.orphaned,
+        forced,
+        scope: fast ? 'in-progress-24h' : 'full',
+      });
+    } catch (e) {
+      console.warn('[ensureFresh] orphan sweep failed:', e);
+    }
+  };
+
   /** 统一出口打点，避免每个 return 重复计时 */
   const done = (
     synced: boolean,
@@ -539,15 +605,17 @@ export async function ensureFresh(opts?: {
       plan: plan.reason,
       check: plan.checkSources.length,
     });
-    return { synced, ageMs: plan.ageMs, reason, result };
+    return { synced, ageMs: plan.ageMs, reason, result, orphaned };
   };
 
   if (plan.reason === 'never' || plan.reason === 'ttl_all') {
     const result = await syncSessions({ days: 7, ...(opts?.sync || {}) });
     freshDur('sync', result.duration_ms, { source: 'all', path: plan.reason });
+    await maybeSweepOrphans();
     return done(true, plan.reason === 'never' ? 'never' : 'ttl', result);
   }
   if (plan.reason === 'min_interval') {
+    await maybeSweepOrphans();
     return done(false, 'min_interval');
   }
 
@@ -570,11 +638,13 @@ export async function ensureFresh(opts?: {
 
   const toSync = [...new Set([...plan.staleSources, ...dirtySources])];
   if (!toSync.length) {
+    await maybeSweepOrphans();
     return done(false, 'clean');
   }
 
   const result = await syncDirtySources(toSync, opts?.sync);
   const reason = plan.staleSources.length ? 'ttl' : 'dirty';
+  await maybeSweepOrphans();
   return done(true, reason, result);
 }
 

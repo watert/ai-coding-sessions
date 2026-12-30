@@ -37,6 +37,10 @@ export interface StoreMeta {
     ok: boolean;
     summary?: string;
   };
+  /** 上次 orphan 对账时间（in-progress 快速对账也刷新） */
+  last_orphan_sweep_at?: number | null;
+  /** 上次全量 orphan 对账时间（低频兜底；手动 fresh 也会刷新） */
+  last_full_orphan_sweep_at?: number | null;
 }
 
 export function emptyMeta(): StoreMeta {
