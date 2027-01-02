@@ -16,6 +16,7 @@ import { initSqliteDb, getSqliteDb, closeSqliteDb } from '../lib/sqlite';
 import { splitLines } from '../lib/jsonl-cache';
 import { resolveDataRoot, resolveHomeDir } from '../lib/home-paths';
 import { listAgentHostSessions, getAgentHostSession } from './cursor-agent-host';
+import { getCursorBillingFingerprintForSession } from './cursor-billing';
 
 const SQLITE_INSTANCE = 'cursor-state';
 
@@ -435,6 +436,16 @@ export async function listCursorSessions(): Promise<CursorSessionItem[]> {
   }
 
   const out = Array.from(byId.values());
+  for (const s of out) {
+    const bf = getCursorBillingFingerprintForSession({
+      startMs: s.createdAt,
+      endMs: s.updatedAt,
+      modelHint: s.modelId,
+    });
+    if (bf) {
+      s.dirtyMark = `${s.dirtyMark || `vscdb:${s.updatedAt || 0}`}:${bf}`;
+    }
+  }
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return out;
 }

@@ -27,6 +27,7 @@ export * from './sources/zcode-code';
 export * from './sources/workbuddy-code';
 export * from './sources/cursor-code';
 export * from './sources/cursor-agent-host';
+export * from './sources/cursor-billing';
 export * from './sources/pi-code';
 export * from './sources/dsh-code';
 export * from './sources/mmx-code';

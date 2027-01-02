@@ -25,6 +25,7 @@ import {
   readAgentHostSessionData,
   convertAgentHostSessionData,
 } from './cursor-agent-host';
+import { applyCursorBillingToMessages } from './cursor-billing';
 import { checkSessionStatus } from './opencode';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage } from './types';
@@ -647,8 +648,17 @@ async function loadCursorMessages(
         formatToolResult: cursorToolResultText,
       });
       const resolvedComposer = composer ?? converted.composer;
+      const modelHint =
+        resolvedComposer?.modelConfig?.modelName ||
+        resolvedComposer?.modelConfig?.selectedModels?.[0]?.modelId ||
+        session.modelId;
+      const billed = applyCursorBillingToMessages(converted.messages, {
+        sessionStartMs: session.createdAt,
+        sessionEndMs: session.updatedAt,
+        modelHint,
+      });
       const messages = applyCursorContextEstimateToMessages(
-        converted.messages,
+        billed.messages,
         resolvedComposer,
       ).messages;
       return { messages, from: 'agent-host', composer: resolvedComposer };
@@ -685,7 +695,12 @@ async function loadCursorMessages(
       from = 'transcript';
     }
   }
-  // context 快照 → last assistant（estimate）
+  // 优先叠加 Dashboard 精确账单 4 项 token；未命中再回退 context 快照 estimate
+  messages = applyCursorBillingToMessages(messages, {
+    sessionStartMs: session.createdAt,
+    sessionEndMs: session.updatedAt,
+    modelHint,
+  }).messages;
   messages = applyCursorContextEstimateToMessages(messages, composer).messages;
   return { messages, from, composer: composer ?? null };
 }
@@ -826,6 +841,8 @@ async function getCursorSessionStats(
     const timingLists = createTimingLists();
     let lastUserTs: number | null = null;
     let anyRealTokens = false;
+    let assistantCount = 0;
+    let assistantWithRealTokens = 0;
 
     for (const um of unifiedMessages) {
       const role = um.info.role;
@@ -834,6 +851,7 @@ async function getCursorSessionStats(
         stats.total_user_messages++;
         lastUserTs = created;
       }
+      if (role === 'assistant') assistantCount++;
       for (const part of um.parts || []) {
         if (part.type !== 'tool') continue;
         stats.total_tool_calls++;
@@ -844,15 +862,20 @@ async function getCursorSessionStats(
       if (um.info.tokens) {
         const tin = um.info.tokens.input || 0;
         const tout = um.info.tokens.output || 0;
+        const tcr = um.info.tokens.cache?.read || 0;
+        const tcw = um.info.tokens.cache?.write || 0;
         // context estimate 挂在 last asst，不算 real billed
         const isCtxEst = !!(um.info as any).cursorContextEstimate;
-        if (!isCtxEst && (tin || tout)) anyRealTokens = true;
+        if (!isCtxEst && (tin || tout || tcr || tcw)) {
+          anyRealTokens = true;
+          if (role === 'assistant') assistantWithRealTokens++;
+        }
         if (!isCtxEst) {
           stats.total_input += tin;
           stats.total_output += tout;
           stats.total_reasoning += um.info.tokens.reasoning || 0;
-          stats.total_cache_read += um.info.tokens.cache?.read || 0;
-          stats.total_cache_write += um.info.tokens.cache?.write || 0;
+          stats.total_cache_read += tcr;
+          stats.total_cache_write += tcw;
         }
       }
       const mk = um.info.modelID || um.info.model?.modelID;
@@ -884,7 +907,7 @@ async function getCursorSessionStats(
       }
     }
 
-    stats.total_tokens = stats.total_input + stats.total_cache_read + stats.total_output;
+    stats.total_tokens = stats.total_input + stats.total_cache_read + stats.total_cache_write + stats.total_output;
     const modelFromConfig =
       composer?.modelConfig?.modelName ||
       composer?.modelConfig?.selectedModels?.[0]?.modelId;
@@ -898,13 +921,18 @@ async function getCursorSessionStats(
     const maxFromMsgs = maxContextFromUnifiedMessages(unifiedMessages);
     stats.max_context_tokens = maxFromMsgs || breakdownTotal || undefined;
 
+    const pricing = anyRealTokens
+      ? calculateSessionPricingFromUnifiedMessages(unifiedMessages)
+      : { usd: 0, cny: 0 }; // context estimate 不计费
+
     if (anyRealTokens) {
       stats.usage_source = 'real';
-      // Cursor 订阅价不可从本地还原
-      stats.cost_is_partial = true;
-      stats.usage_is_incomplete = false;
+      const fullCoverage = assistantCount > 0 && assistantWithRealTokens >= assistantCount;
+      // 全部 assistant 步均拿到真实 4 项 token 时不再标 partial（由宿主/定价表按单价算）
+      stats.cost_is_partial = !fullCoverage;
+      stats.usage_is_incomplete = !fullCoverage;
     } else {
-      // 无 bubble token：仅 context 快照 → estimate
+      // 无 real token：仅 context 快照 → estimate
       // 故意不把 used 写入 total_tokens（那是窗口占用，不是累计消耗；token-stats 会虚高）
       stats.usage_source = 'estimate';
       stats.cost_is_partial = true;
@@ -921,10 +949,6 @@ async function getCursorSessionStats(
       stats.total_reasoning = 0;
       stats.total_tokens = 0;
     }
-
-    const pricing = anyRealTokens
-      ? calculateSessionPricingFromUnifiedMessages(unifiedMessages)
-      : { usd: 0, cny: 0 }; // context estimate 不计费
     const timingSummary = summarizeTimingLists(timingLists);
 
     let userParts = sanitizeUserTextParts(textParts.filter((p) => p.role === 'user'));
