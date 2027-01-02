@@ -21,6 +21,10 @@ import {
   type CursorComposerData,
   type CursorTranscriptLine,
 } from './cursor-code';
+import {
+  readAgentHostSessionData,
+  convertAgentHostSessionData,
+} from './cursor-agent-host';
 import { checkSessionStatus } from './opencode';
 import { calculateSessionPricingFromUnifiedMessages, type SessionPricing } from '../pricing';
 import type { UnifiedSessionInfo, UnifiedSessionDetail, UnifiedMessage } from './types';
@@ -628,10 +632,33 @@ export function applyCursorContextEstimateToMessages(
 async function loadCursorMessages(
   session: CursorSessionItem,
   composer?: CursorComposerData | null,
-): Promise<{ messages: UnifiedMessage[]; from: 'bubbles' | 'transcript' | 'empty' }> {
+): Promise<{
+  messages: UnifiedMessage[];
+  from: 'agent-host' | 'bubbles' | 'transcript' | 'empty';
+  composer: CursorComposerData | null;
+}> {
+  if (session.storage === 'agent-host') {
+    const data = await readAgentHostSessionData(session.sessionId);
+    if (data) {
+      const converted = convertAgentHostSessionData(session.sessionId, data, {
+        fallbackCwd: session.cwd,
+        fallbackModel: session.modelId,
+        normalizeToolName: normalizeCursorToolName,
+        formatToolResult: cursorToolResultText,
+      });
+      const resolvedComposer = composer ?? converted.composer;
+      const messages = applyCursorContextEstimateToMessages(
+        converted.messages,
+        resolvedComposer,
+      ).messages;
+      return { messages, from: 'agent-host', composer: resolvedComposer };
+    }
+  }
+
   const modelHint =
     composer?.modelConfig?.modelName ||
     composer?.modelConfig?.selectedModels?.[0]?.modelId ||
+    session.modelId ||
     'default';
   const bubbles = await getCursorBubbles(session.sessionId);
   const hasSubstance = bubbles.some(
@@ -660,7 +687,7 @@ async function loadCursorMessages(
   }
   // context 快照 → last assistant（estimate）
   messages = applyCursorContextEstimateToMessages(messages, composer).messages;
-  return { messages, from };
+  return { messages, from, composer: composer ?? null };
 }
 
 // ==================== stats ====================
@@ -774,12 +801,20 @@ async function getCursorSessionStats(
   };
 
   try {
-    const composer = preComposer !== undefined
-      ? preComposer
-      : await getCursorComposerData(session.sessionId);
-    const { messages: unifiedMessages } = preloaded
-      ? { messages: preloaded }
-      : await loadCursorMessages(session, composer);
+    let composer =
+      preComposer !== undefined
+        ? preComposer
+        : session.storage === 'agent-host'
+          ? null
+          : await getCursorComposerData(session.sessionId);
+    let unifiedMessages: UnifiedMessage[];
+    if (preloaded) {
+      unifiedMessages = preloaded;
+    } else {
+      const loaded = await loadCursorMessages(session, composer);
+      unifiedMessages = loaded.messages;
+      if (!composer && loaded.composer) composer = loaded.composer;
+    }
 
     const stats = { ...emptyStats };
     stats.total_messages = unifiedMessages.length;
@@ -938,10 +973,12 @@ function deriveProjectName(cwd: string): string {
 export async function convertCursorSession(
   session: CursorSessionItem,
   preloaded?: UnifiedMessage[],
+  preComposer?: CursorComposerData | null,
 ): Promise<UnifiedSessionInfo> {
   const { stats, unifiedMessages, pricing, composer } = await getCursorSessionStats(
     session,
     preloaded,
+    preComposer,
   );
 
   const session_status = mapCursorStatus(composer?.status, unifiedMessages);
@@ -964,7 +1001,10 @@ export async function convertCursorSession(
     slug: session.sessionId,
     directory: session.cwd,
     title,
-    version: session.unifiedMode || composer?.unifiedMode || composer?.agentBackend || 'cursor',
+    version:
+      session.storage === 'agent-host'
+        ? 'grok-build-desktop'
+        : session.unifiedMode || composer?.unifiedMode || composer?.agentBackend || 'cursor',
     time_created: session.createdAt,
     time_updated: session.updatedAt,
     project_name: session.cwd ? deriveProjectName(session.cwd) : undefined,
@@ -1021,16 +1061,16 @@ export async function getCursorSessionDetail(
   const session = await getCursorSession(sessionId);
   if (!session) return null;
 
-  const composer = await getCursorComposerData(sessionId);
-  const { messages } = await loadCursorMessages(session, composer);
-  const { stats, pricing } = await getCursorSessionStats(session, messages, composer);
-  const info = await convertCursorSession(session, messages);
+  const baseComposer =
+    session.storage === 'agent-host' ? null : await getCursorComposerData(sessionId);
+  const { messages, composer } = await loadCursorMessages(session, baseComposer);
+  const info = await convertCursorSession(session, messages, composer);
 
   return {
     info,
     messages,
-    editDiffs: stats.editDiffs,
-    pricing,
+    editDiffs: info.editDiffs || { additions: 0, deletions: 0, filesChanged: 0 },
+    pricing: info.pricing || { usd: 0, cny: 0 },
   };
 }
 

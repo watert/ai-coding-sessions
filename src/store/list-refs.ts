@@ -61,7 +61,7 @@ const SEMANTICS: Partial<Record<SourceId, string>> = {
   kimi: 'wire.jsonl mtime:size (+ state.json mtime floor)',
   opencode: 'v1: session.time_updated; v2: max(time_updated, time_idle, msg_time)',
   codex: 'thread updatedAt',
-  cursor: 'composerHeaders lastUpdatedAt; activity prefers bubbles',
+  cursor: 'agent-host-daemon meta+root+wal (ahd:*) or legacy composerHeaders lastUpdatedAt (vscdb:*)',
   pi: 'jsonl mtime:size (cwd-slug/*.jsonl + sidecar <stem>/<runId>/run-N/session.jsonl + forks/*.jsonl)',
   dsh: 'session.vN.jsonl(.zstd) mtime:size (highest generation per session dir)',
   mmx: 'messages.jsonl mtime:size:cwd + user-message-locators.jsonl mtime:size + snapshots/g*.jsonl count:size:mtime (v2/sessions/<Y>/<M>/<D>/<dir>/manifest.json + runtime-state.sqlite)',
@@ -196,7 +196,7 @@ async function listRefsForSource(source: SourceId, light = false, since?: number
       return list.map((s) => ({
         source,
         session_id: s.sessionId,
-        dirty_mark: String(s.updatedAt || 0),
+        dirty_mark: s.dirtyMark || `vscdb:${s.updatedAt || 0}`,
         time_updated: s.updatedAt || 0,
         title: s.title,
         dirty_semantics: sem,

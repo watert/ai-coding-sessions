@@ -15,6 +15,7 @@ import path from 'path';
 import { initSqliteDb, getSqliteDb, closeSqliteDb } from '../lib/sqlite';
 import { splitLines } from '../lib/jsonl-cache';
 import { resolveDataRoot, resolveHomeDir } from '../lib/home-paths';
+import { listAgentHostSessions, getAgentHostSession } from './cursor-agent-host';
 
 const SQLITE_INSTANCE = 'cursor-state';
 
@@ -224,6 +225,16 @@ export type CursorSessionItem = {
   unifiedMode?: string;
   subtitle?: string;
   workspaceId?: string;
+  /** 存储后端：vscdb（旧 Cursor state.vscdb）| agent-host（新版 Grok Build Desktop ~/.grok/agent-host-daemon） */
+  storage?: 'vscdb' | 'agent-host';
+  /** agent-host origin（host-native / migrated-from-renderer-cas） */
+  origin?: string;
+  /** 缓存增量脏标记（含来源前缀，避免迁移切换漏刷） */
+  dirtyMark?: string;
+  /** data.sqlite requestedModel 解码得到的模型 ID */
+  modelId?: string;
+  /** data.sqlite requestedModel 解码得到的 reasoning effort */
+  reasoningEffort?: string;
   header: CursorHeaderValue;
 };
 
@@ -340,80 +351,99 @@ function numTs(v: unknown): number {
 // ==================== List ====================
 
 export async function listCursorSessions(): Promise<CursorSessionItem[]> {
-  if (!(await ensureDb())) return [];
-  const db = getCursorDb();
-
-  let rows: Array<{
-    composerId: string;
-    workspaceId?: string;
-    createdAt?: number;
-    lastUpdatedAt?: number;
-    isArchived?: number;
-    isSubagent?: number;
-    recency?: number;
-    value?: unknown;
-  }> = [];
-
-  try {
-    rows = db
-      .prepare(
-        `SELECT composerId, workspaceId, createdAt, lastUpdatedAt, isArchived, isSubagent, recency, value
-         FROM composerHeaders`,
-      )
-      .all() as typeof rows;
-  } catch (e) {
-    // 旧版可能无 composerHeaders 表
-    console.warn('[cursor-code] composerHeaders 读取失败:', e);
-    return [];
+  // 新版 Grok Build Desktop (molten / agent-host-daemon) 优先，按 sessionId 合并旧 state.vscdb
+  const byId = new Map<string, CursorSessionItem>();
+  const agentHostList = await listAgentHostSessions();
+  for (const s of agentHostList) {
+    byId.set(s.sessionId, s);
   }
 
-  const out: CursorSessionItem[] = [];
-  for (const row of rows) {
-    const id = String(row.composerId || '');
-    if (!id || id === 'empty-state-draft') continue;
-    if (row.isArchived) continue;
+  if (await ensureDb()) {
+    const db = getCursorDb();
+    let rows: Array<{
+      composerId: string;
+      workspaceId?: string;
+      createdAt?: number;
+      lastUpdatedAt?: number;
+      isArchived?: number;
+      isSubagent?: number;
+      recency?: number;
+      value?: unknown;
+    }> = [];
 
-    const header = (decodeJsonish(row.value) || {}) as CursorHeaderValue;
-    if (header.isArchived) continue;
+    try {
+      rows = db
+        .prepare(
+          `SELECT composerId, workspaceId, createdAt, lastUpdatedAt, isArchived, isSubagent, recency, value
+           FROM composerHeaders`,
+        )
+        .all() as typeof rows;
+    } catch (e) {
+      // 旧版可能无 composerHeaders 表
+      console.warn('[cursor-code] composerHeaders 读取失败:', e);
+    }
 
-    const createdAt =
-      numTs(row.createdAt) || numTs(header.createdAt) || 0;
-    // lastUpdatedAt 常停在首条 user；checkpoint 时间更接近真实结束
-    const updatedAt = Math.max(
-      numTs(row.lastUpdatedAt),
-      numTs(row.recency),
-      numTs(header.conversationCheckpointLastUpdatedAt),
-      numTs(header.lastUpdatedAt),
-      createdAt,
-    );
+    for (const row of rows) {
+      const id = String(row.composerId || '');
+      if (!id || id === 'empty-state-draft') continue;
+      if (row.isArchived) continue;
 
-    const cwd = extractCwd(header);
-    const title =
-      (typeof header.name === 'string' && header.name.trim()) ||
-      (typeof header.subtitle === 'string' && header.subtitle.trim()) ||
-      id.slice(0, 8);
+      const header = (decodeJsonish(row.value) || {}) as CursorHeaderValue;
+      if (header.isArchived) continue;
 
-    out.push({
-      sessionId: id,
-      title,
-      cwd,
-      createdAt,
-      updatedAt,
-      isSubagent: Boolean(row.isSubagent || header.isSubagent || header.isBestOfNSubcomposer),
-      isArchived: false,
-      isDraft: Boolean(header.isDraft),
-      unifiedMode: header.unifiedMode,
-      subtitle: header.subtitle,
-      workspaceId: row.workspaceId || header.workspaceIdentifier?.id,
-      header,
-    });
+      const cwd = extractCwd(header);
+      const existing = byId.get(id);
+      if (existing) {
+        // agent-host 优先；仅在其缺 cwd 时用旧 header 兜底
+        if (!existing.cwd && cwd) existing.cwd = cwd;
+        continue;
+      }
+
+      const createdAt =
+        numTs(row.createdAt) || numTs(header.createdAt) || 0;
+      // lastUpdatedAt 常停在首条 user；checkpoint 时间更接近真实结束
+      const updatedAt = Math.max(
+        numTs(row.lastUpdatedAt),
+        numTs(row.recency),
+        numTs(header.conversationCheckpointLastUpdatedAt),
+        numTs(header.lastUpdatedAt),
+        createdAt,
+      );
+
+      const title =
+        (typeof header.name === 'string' && header.name.trim()) ||
+        (typeof header.subtitle === 'string' && header.subtitle.trim()) ||
+        id.slice(0, 8);
+
+      byId.set(id, {
+        sessionId: id,
+        title,
+        cwd,
+        createdAt,
+        updatedAt,
+        isSubagent: Boolean(row.isSubagent || header.isSubagent || header.isBestOfNSubcomposer),
+        isArchived: false,
+        isDraft: Boolean(header.isDraft),
+        unifiedMode: header.unifiedMode,
+        subtitle: header.subtitle,
+        workspaceId: row.workspaceId || header.workspaceIdentifier?.id,
+        storage: 'vscdb',
+        dirtyMark: `vscdb:${updatedAt}`,
+        header,
+      });
+    }
   }
 
+  const out = Array.from(byId.values());
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return out;
 }
 
 export async function getCursorSession(sessionId: string): Promise<CursorSessionItem | null> {
+  // 优先查新版 agent-host-daemon（含 archived）
+  const fromHost = await getAgentHostSession(sessionId);
+  if (fromHost) return fromHost;
+
   const list = await listCursorSessions();
   const hit = list.find((s) => s.sessionId === sessionId);
   if (hit) return hit;
@@ -450,6 +480,8 @@ export async function getCursorSession(sessionId: string): Promise<CursorSession
       unifiedMode: header.unifiedMode,
       subtitle: header.subtitle,
       workspaceId: row.workspaceId || header.workspaceIdentifier?.id,
+      storage: 'vscdb',
+      dirtyMark: `vscdb:${updatedAt}`,
       header,
     };
   } catch {
@@ -631,6 +663,8 @@ export function normalizeCursorToolName(name: string | undefined): string {
     edit_file_v2: 'Edit',
     edit_file: 'Edit',
     search_replace: 'Edit',
+    StrReplace: 'Edit',
+    str_replace: 'Edit',
     ApplyPatch: 'Edit',
     apply_patch: 'Edit',
     write_file: 'Write',
