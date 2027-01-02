@@ -757,7 +757,7 @@ export async function convertAntigravitySession(
     summary_deletions: editDiffs.deletions,
     summary_files: editDiffs.filesChanged,
     total_messages: unifiedMessages.length,
-    total_user_messages: userParts.length,
+    total_user_messages: userParts.filter((p: any) => !p.synthetic).length,
     total_tool_calls: totalToolCalls,
     total_tool_calls_success: totalToolSuccess,
     total_tool_calls_failed: totalToolFailed,

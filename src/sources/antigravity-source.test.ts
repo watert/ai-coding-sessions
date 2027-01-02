@@ -335,7 +335,10 @@ describe('antigravity source', () => {
       const list = await listAntigravitySessions();
       const info = await convertAntigravitySession(list[0]);
       expect(info.title).toBe('评估 Kimi K3.1 Pro 额度');
-      expect(info.total_user_messages).toBe(1);
+      // 源侧 synthetic 父会话指令保留在 userParts 供 UI 显示徽标，但不计入真人 total_user_messages
+      expect(info.userParts).toHaveLength(1);
+      expect(info.userParts?.[0]?.synthetic).toBe(true);
+      expect(info.total_user_messages).toBe(0);
       expect(info.parent_id).toBe('parent-1');
     } finally {
       closeAntigravityDb();
