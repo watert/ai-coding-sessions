@@ -4,7 +4,7 @@
 
 import type { OpenCodeMessage } from './opencode';
 import type { SessionPricing } from '../pricing';
-import type { BashSignals, DeliverableSignals, TokenUsageBreakdown } from '../core';
+import type { BashSignals, DeliverableSignals, SessionKind, TokenUsageBreakdown } from '../core';
 
 /**
  * 统一的 Session 信息 (基于 OpenCode 协议，添加 source 字段)
@@ -13,6 +13,10 @@ export interface UnifiedSessionInfo {
   id: string;
   project_id: string;
   parent_id?: string | null;
+  /** 会话分类（配置 sessionRules 后在读时计算；parent_id 非空固定为 subagent，未命中为 human） */
+  session_kind?: SessionKind;
+  /** 命中的 sessionRule id（仅命中宿主自定义分类规则时存在） */
+  session_kind_rule?: string;
   /**
    * subagent 并发轮次分组键：
    * - OpenCode: 父 session 中 task 工具所在 message_id（同 message 多 task = 一轮并发）

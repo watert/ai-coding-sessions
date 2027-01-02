@@ -6,6 +6,7 @@
  */
 
 import { setSqliteQuiet } from '../lib/sqlite';
+import { loadDefaultUserPromptFilterConfig } from './filter-config';
 import {
   formatSubcommandHelp,
   isCommand,
@@ -69,6 +70,9 @@ async function main() {
     usage(targetCmd);
     return;
   }
+
+  // CLI 入口自动发现默认过滤配置（与宿主注入保持同口径）
+  loadDefaultUserPromptFilterConfig();
 
   switch (args.cmd) {
     case 'list':

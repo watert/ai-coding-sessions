@@ -17,6 +17,7 @@ import { isWeakTitle, overlaySessionFields } from './session-title';
 import { modelsUsedMatches } from './session-stats';
 import {
   applyUserPromptFilterToSession,
+  hasSessionKindRules,
   hasUserPromptFilter,
   matchUserPromptFilter,
 } from '../core/user-prompt-filter';
@@ -80,12 +81,17 @@ function parseCachedRow(row: CachedRawRow): UnifiedSessionInfo | null {
 
 type PromptFilterRowLite = { text: string; created_at: number | null };
 
-/** 仅对 userParts 被采样截断的 session 补查完整 prompts 行（其他 session 直接看 userParts 即可） */
+/** 对 userParts 被采样截断（或分类时缺非 synthetic 候选）的 session 补查完整 prompts 行 */
 function needsFullPrompts(session: UnifiedSessionInfo): boolean {
-  return (
-    typeof session.total_user_messages === 'number' &&
-    session.total_user_messages > (session.userParts?.length || 0)
-  );
+  const parts = Array.isArray(session.userParts) ? session.userParts : [];
+  const totalUser = session.total_user_messages;
+  if (typeof totalUser === 'number' && totalUser > parts.length) return true;
+  if (hasSessionKindRules()) {
+    const nonSyntheticCount = parts.filter((p) => p && !p.synthetic).length;
+    if (typeof totalUser === 'number' && totalUser > nonSyntheticCount) return true;
+    if (nonSyntheticCount === 0 && (totalUser ?? 0) > 0) return true;
+  }
+  return false;
 }
 
 /** 批量读取被截断 session 的完整 prompts 行（过滤在读时计算，不落库任何命中结果） */

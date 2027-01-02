@@ -98,6 +98,8 @@ export function compactSession(s: UnifiedSessionInfo) {
     project_name: s.project_name ?? s.project_id ?? null,
     directory: s.directory || null,
     parent_id: s.parent_id ?? null,
+    session_kind: s.session_kind ?? null,
+    session_kind_rule: s.session_kind_rule ?? null,
     spawn_group_id: s.spawn_group_id ?? null,
     session_status: s.session_status ?? null,
     models_used: s.models_used ?? null,
