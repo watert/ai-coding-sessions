@@ -191,7 +191,9 @@ export function buildActivitySpanFromUnifiedMessages(
     const info = msg?.info || msg || {};
     const created = info.time?.created ?? info.time?.start ?? 0;
     if (!created) continue;
-    const extracted = extractMessagePricingInput(msg);
+    // Cursor 末次上下文窗口快照（非累计 billed usage）不计入按日消耗/成本，仅保留活跃时间
+    const isCtxEstimate = Boolean((info as any).cursorContextEstimate);
+    const extracted = isCtxEstimate ? null : extractMessagePricingInput(msg);
     if (extracted) {
       timed.push({ ...extracted, created });
     } else {
